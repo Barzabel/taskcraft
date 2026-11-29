@@ -160,3 +160,40 @@ store (схема из п.1) → mcp и cli (п.2–3, README, probe) → ui (п
 5. Несуществующий проект: ошибка (те же проверки, что в task_create), НЕ создавать.
 6. Журнал: одна запись в JOURNAL.md на импорт (создано/пропущено, author); --dry-run — не пишет.
 7. Модульные тесты парсера/импорта в cargo test — обязательны: CRLF, BOM, кириллица, вложенный отступ, номер строки ошибки.
+
+## 9. Дельта v0.2: priority + статус testing + колонка «В разработке» (лидер-анализ, 2026-11-29; перекрывает conflicting места §1–6)
+
+### 9.1. Priority
+- Новое поле Task `priority` (snake_case в файле), позиция после `status`. Значения: `low | medium | high | critical`, по умолчанию `medium`.
+- Обратная совместимость: `#[serde(default)]` (Default = Medium) — старые tasks.json без priority читаются без ошибок; при следующей записи поле появляется.
+- `Priority` enum по образцу `Status` (as_str/parse/Display, serde snake_case). Ошибка: `invalid priority: '<v>' (allowed: low, medium, high, critical)` (StoreError::InvalidPriority).
+- store: `task_create(..., priority: Option<&str>)` (None → medium), `task_update(..., priority: Option<&str>)` (отсутствует = без изменений), `task_list(..., priority: Option<&str>)` фильтр.
+- MCP: `TaskCreateArgs.priority`, `TaskUpdateArgs.priority`, `TaskListArgs.priority` — Option<String>, serde(default), doc-комментарии для inputSchema; handlers пробрасывают. Число инструментов НЕ меняется (8).
+- CLI: `--priority <p>` для task create/update/list.
+- UI: чип приоритета на карточке (нейтральный, в graphite-системе, без новых оттенков — семантические цвета зарезервированы за статусами); сортировка внутри колонки: critical > high > medium > low, затем id по возрастанию.
+
+### 9.2. Статус testing
+- Новое значение статуса `testing` («На тестировании») между `in_progress` и `blocked`. Итого 8 значений с deleted: backlog, refinement, pending, in_progress, testing, blocked, completed, deleted.
+- Обновить: Status enum, ALLOWED_STATUSES, тексты ошибок invalid status, UI-колонки.
+- Колонка in_progress переименовывается: «В работе» → «В разработке» (значение статуса НЕ меняется).
+- UI 7 колонок: Бэклог → В проработке → Очередь → В разработке → На тестировании → Заблокированы → Готово.
+
+### 9.3. Критерии приёмки дельты (дополняют §6)
+7. cargo build --release → 0; cargo test — все проходят + новые тесты: priority default/invalid/update/фильтр/старый файл без priority; статус testing create/update/list.
+8. probe_mcp.py → PROBE OK, probe_parallel.py → PARALLEL OK, probe_ui.py → UI PROBE OK (регрессия).
+9. MCP: task_create priority=high → high; без priority → medium; invalid → isError с точным текстом; task_update меняет priority; task_list фильтрует по priority; testing создаётся/обновляется/фильтруется.
+10. UI: чип приоритета + сортировка в колонке; 7 колонок, «В разработке» и «На тестировании».
+11. Старый tasks.json без priority читается без ошибок (тест).
+- Коммит локальный, БЕЗ push. README обновляет лидер после приёмки.
+
+## 10. Дельта v0.3: поле result — ответ исполнителя (лидер-анализ, 2026-11-29; таска #14)
+
+- Новое поле Task `result: String` (свободный текст, итог исполнителя для последующего изучения), позиция после `description`. Default "" ; `#[serde(default)]` — старые tasks.json без result читаются без ошибок.
+- `task_create` result НЕ принимает (всегда "" при создании). `task_update(..., result: Option<&str>)`: отсутствует = без изменений, "" = очистить; изменение result обновляет updated_at и участвует в no-op правиле.
+- MCP: `TaskUpdateArgs.result` Option<String>, serde(default), doc-комментарий «Executor's final answer: files, evidence, commands (absent = unchanged, "" = clear)»; handler пробрасывает. Число инструментов не меняется (8).
+- CLI: `task update <project> <id> --result <text>`; `task get` печатает result после description (пустой — не печатается); `task list` без изменений.
+- UI: секция drawer «Ответ исполнителя» — уже в docs/ui-spec.md §4.2/§6 (после description, pre-wrap, пустой result — секция скрыта, на карточке ничего).
+- Новых ошибок нет (result — свободный текст).
+- Тесты: default "", update/clear через MCP и CLI, старый файл без result, updated_at/no-op.
+- Критерии приёмки: cargo build --release 0; cargo test все + result-тесты; probe_mcp PROBE OK / probe_parallel PARALLEL OK / probe_ui UI PROBE OK; drawer показывает result (проверяет лидер). Коммит локальный, БЕЗ push.
+- Дисциплина workflow (скилл product-team, действует сразу): description = полная постановка, owner = конкретный агент, итог в result при завершении (до внедрения поля — journal_append).
