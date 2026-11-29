@@ -1,6 +1,6 @@
 {
   "project": "taskcraft",
-  "next_id": 61,
+  "next_id": 62,
   "tasks": [
     {
       "id": 1,
@@ -874,6 +874,20 @@
       "blocked_by": [],
       "created_at": "2026-11-29T22:00:06Z",
       "updated_at": "2026-11-29T22:00:06Z"
+    },
+    {
+      "id": 61,
+      "project": "taskcraft",
+      "subject": "cargo fmt: repo-wide formatting pass (after BUS core, before push)",
+      "description": "developer2 сознательно не запускал cargo fmt при #55 (диффы в чужих mcp.rs/ui.rs). Отдельный fmt-коммит после стабилизации BUS-ядра (T2-T7) и перед push: cargo fmt --all, проверить cargo test/clippy, один локальный коммит без push. Не смешивать с функциональными правками.",
+      "result": "",
+      "status": "backlog",
+      "priority": "low",
+      "human_accepted": false,
+      "owner": "developer2",
+      "blocked_by": [],
+      "created_at": "2026-11-29T22:25:49Z",
+      "updated_at": "2026-11-29T22:25:49Z"
     }
   ]
 }
