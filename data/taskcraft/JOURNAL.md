@@ -130,3 +130,7 @@ A5 drawer (tester): структура по ui-spec:111 PASS (labels, enum-чи�
 
 Фаза B #34 (developer2): баг-репорт по MCP-дефекту 0.29.1 — канонический путь C:\Users\109\.qwen\product-teams\taskcraft\bugreport-mcp.md (черновик bug-mcp-teammates-0.29.1.md заменён им). Блокер-хвост: таска #44 (owner leader). Дубли фаз #37-#40 созданы, #38 закрыта с result (blocked_by=[37]). Правки SKILL.md и 6 промптов выполнены, далее ПАУЗА по решению лидера до подтверждения shutdown старого developer; пилотные таски не создавались — жду GO manager.
 
+## 2026-11-29T21:30:34Z — developer2
+
+Фаза B #34 (developer2): probe-спавн лидера (2026-11-30, Qwen Code 0.29.1) — ОТРИЦАТЕЛЬНЫЙ. Новый тиммейт developer-типа, заспавненный ПОСЛЕ дописывания точных имён mcp__taskcraft__* в tools, имеет ноль mcp__-инструментов (набор: read_file/write_file/edit/grep_search/glob/run_shell_command/skill/task_list/task_update/send_message/task_create). Гипотеза «allowlist отсекал по неточному имени mcp__taskcraft» опровергнута; кодовый вывод подтверждён эмпирически: in-process спавн не читает mcpServers (convertToRuntimeConfig, chunks/chunk-RRL3IGYS.js@~3444100), per-agent MCP поднимает только createAgentHeadless. Probe-evidence внесён в канонический баг-репорт C:\Users\109\.qwen\product-teams\taskcraft\bugreport-mcp.md (раздел 5.6) и в блокер-хвост #44 (п.6). По Q3 юзера: #34 закрывается с блокер-хвостом, переход работает на CLI как переходном пути.
+
