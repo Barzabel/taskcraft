@@ -1,6 +1,6 @@
 {
   "project": "taskcraft",
-  "next_id": 55,
+  "next_id": 58,
   "tasks": [
     {
       "id": 1,
@@ -541,7 +541,7 @@
       "project": "taskcraft",
       "subject": "[PT#34-C] C tester — независимая проверка AC перехода (#34)",
       "description": "ФАЗА C прогона #34 (родитель #7). НАЧИНАТЬ ТОЛЬКО после отчёта developer'а (фаза B завершена). Вход: numbered binary AC от analyst (фаза A) — передам manager'ом в wake-up сообщении.\n\nЗАДАЧА — независимая проверка по AC:\n1) MCP-экспозиция: либо подтвердить, что роль реально видит mcp__taskcraft__* (probe-спавн роли с taskcraft MCP / проверка frontmatter + факта экспозиции в живой сессии), либо воспроизвести задокументированный CLI-fallback (taskcraft-cli.exe task create/list/get/update) и подтвердить, что он работает как заявлено.\n2) Консистентность SKILL.md (~/.qwen/skills/product-team/SKILL.md) и промптов ролей (~/.qwen/agents/*.md): правила «таски только в taskcraft», «нативный лист не создаётся», «manager ставит owner + пишет исполнителю», «роли читают task_list/task_get», дисциплина description/owner/result — проверить фактическим чтением файлов, не по отчёту developer'а.\n3) Пилот: прогон небольшой фичи ЦЕЛИКОМ в taskcraft без нативного таск-листа — проверить, что таски пилота живут в трекере (записи, статусы, result), данные трекера закоммичены локально, доска 127.0.0.1:7878 не убита.\n\nЗАПРЕТЫ: ничего не исправлять в коде/файлах (только прогоны/тесты в TEMP); push/merge запрещены; живую доску не останавливать.\nОТЧЁТ: send_message(to:\"manager\") — вердикт PASS/FAIL по каждому AC с доказательством (команда + вывод), плюс сводка. FAIL — конкретная причина и где воспроизводится.",
-      "result": "",
+      "result": "# Фаза C, проход 1 — независимая приёмка tester2 (прогон #34)\n\nЗаписано лидером по дословным сообщениям tester2 (роль tester ограничивает shell верификацией, file writes запрещены — запись файла делегирована лидеру; источник: сообщения tester2 лидеру 2026-11-30 00:18–00:22 local).\n\nВердикт: 8 PASS / 1 FAIL из проверяемых в этом проходе (AC 2a, 2b, 2c, 3, 4, 5, 6, 10, 12). AC 1 = FAIL-блокер (внешний дефект рантайма, #44 открыт). Основа — файлы/git/трекер, отчёт developer2 независимо перепроверен.\n\n## PASS\n- AC 2b — таблица роль→MCP/shell в bug-mcp-teammates-0.29.1.md:131-141; блокер записан в трекере #44 [backlog] (owner leader), в description явно «analyst, designer — без shell и без MCP», «ВЛИЯНИЕ: AC 1, 2a, 2b».\n- AC 2c — SKILL.md:22 трёхходовая развилка (MCP → CLI → «нет ни того, ни shell → таску НЕ брать, сообщить manager'у») + список ролей с shell.\n- AC 3 — grep `\\btask_(create|update|list)\\b`: 0 совпадений в C:\\Users\\109\\.qwen\\agents\\*.md (11 файлов) и 0 в SKILL.md.\n- AC 4 — grep «единственный трекер» = 1 (SKILL.md:20), «дублировать в taskcraft» = 0.\n- AC 5 — manager.md:19 run_shell_command в tools; шаги :39 (task_create, полный description, owner явно), :40 (send_message project+id), :41 (task_list/task_get, итог в result), :42 (закрытие родительской со result); ограничение shell :47.\n- AC 6 — task_get: analyst:25/40, designer:31/47, developer:29/44, developer-free:29/44, tester:30/46, manager:26/41; result: analyst:41, designer:48, developer:45, developer-free:45, tester:47, manager:42.\n- AC 10 — git log --oneline -- data/taskcraft/tasks.json: e65cf21 (дубли #37–#40), 6c976ee (result #38); HEAD содержит subject+result #38 (git show | findstr); git diff --stat HEAD -- data пусто; status -sb: ahead 28, push нет. Повторная сверка 00:20–00:21: HEAD 796b4f6 (00:19:08 +0300), ahead 28, записи фазы B в HEAD — PASS. УТОЧНЕНИЕ (лидер, по проверке tester2 git log -S + чтение JSON): формулировка «diff пусто» относится к сверке 00:18; пост-#38 ребро (blocked_by 38→[37], 00:20:16) было впоследствии ОТКАЧЕНО — текущее состояние #38: blocked_by=[], updated_at 21:15:54Z, ни один коммит правку 00:20 не содержит (git log -S\"2026-11-29T21:20:16Z\" пусто). DEF-8 переквалифицирован: косметическое ребро утрачено при откате, функционального влияния нет (гейты #39 blocked_by [38], #40 blocked_by [39] целы). Восстановление ребра — опционально, только по GO manager'а.\n- AC 12 — правки физически в файлах (чтением), mtime manager.md 00:06, developer-free.md 00:07, analyst/designer/developer/tester.md 00:08, SKILL.md 00:09; скриптов-обходников записи в файлы нет.\n- Собственный путь трекера для роли tester доказан живым `taskcraft-cli.exe --data-dir B:\\code\\taskcraft\\data task list taskcraft` → exit 0, 46 записей.\n\n## FAIL\n- AC 2a — проверенный путь зафиксирован только для developer и tester; manager и developer-free — shell объявлен, но живого вывода команды из сессий нет (правка действует со следующего спавна; переспавн невозможен — лимит 10 тиммейтов); analyst и designer — ни MCP, ни shell (grep run_shell_command = 0 в их файлах). Классификация: FAIL-external (блокер #44), не дефект работ developer2. Закрывается только вариантами A/B/C из #44.\n\n## Дефекты\n- DEF-1 (blocker, внешний): per-agent mcpServers не поднимается in-process тиммейтам → AC 1/2a. Баг-репорт bug-mcp-teammates-0.29.1.md, трекер #44.\n- DEF-2 (med): AC 2a для manager/developer-free не доказан живым выводом (лимит тиммейтов).\n- DEF-3 (med): рантайм принудительно инжектирует тиммейтам task_list/task_update/task_create + preamble «CHECK TASKS FIRST» — нативный лист физически доступен независимо от промпта (сработало: автозахват #8/#9); компенсатор в SKILL.md (developer2, ДО пилота), иначе AC 7 под риском.\n- DEF-4 (low): CLI без --data-dir → «project not found» exit 1 (тихая ошибка) — backlog.\n- DEF-5 (low): буквально «при пробуждении» только в manager.md:40-41 — литерал в 6 промптах (developer2).\n- DEF-6 (low, документация): устаревшая оговорка в баг-репорте:75 — ИСПРАВЛЕНА лидером (гипотеза точных имён опровергнута probe-mcp после правки; повторные пробы не требуются).\n- DEF-7 (high, окружение): живая доска 7878 дважды падала (PID 21996, 28900). ПРИЧИНА УСТАНОВЛЕНА (признание developer-free): taskkill /F /IM taskcraft-cli.exe + cargo build --release (os error 5 до kill). ЗАЩИТА: доска перезапущена лидером из переименованной копии taskcraft-live.exe, PID 23624, HTTP 200; baseline AC 11/A17 = 23624. Трекер #54 (backlog high). Инцидент окружения, не дефект продукта.\n- DEF-8 (наблюдение, переквалифицировано): правка #38 blocked_by→[37] (00:20:16) НЕ закоммичена и впоследствии ОТКАЧЕНА (текущее #38: blocked_by=[], updated_at 21:15:54Z; git log -S по метке времени пусто — проверка tester2, подтверждена лидером чтением JSON). Косметика, гейты цепочки #39←38, #40←39 целы; восстановление опционально по GO manager'а. Data чистое (HEAD 76fe3a5, ahead 32).\n\n## Risks\n«push нет» доказан по локальному ref (fetch не выполнялся); метод правок наблюдаем только по содержимому/mtime; следов коллизии двух developer в финальном состоянии нет, история перезаписей непроверяема.\n\n## Передано в проход 2\nAC 7–9, 11, 13–16 + P1–P15 — после пилота; независимая браузерная приёмка #36 (baseline доски PID 23624, taskcraft-live.exe). Нативная #10 in_progress до прохода 2.",
       "status": "pending",
       "priority": "medium",
       "human_accepted": false,
@@ -550,7 +550,7 @@
         38
       ],
       "created_at": "2026-11-29T20:43:02Z",
-      "updated_at": "2026-11-29T20:43:02Z"
+      "updated_at": "2026-11-29T21:33:09Z"
     },
     {
       "id": 40,
@@ -784,6 +784,52 @@
       "blocked_by": [],
       "created_at": "2026-11-29T21:23:36Z",
       "updated_at": "2026-11-29T21:23:36Z"
+    },
+    {
+      "id": 55,
+      "project": "taskcraft",
+      "subject": "[PT#34-PILOT] task import (§8.1 срез 1): парсер markdown-чеклиста, атомарная запись, CLI",
+      "description": "ПИЛОТНАЯ DEV-ТАСКА прогона #34 (родитель #40 «D пилот», umbrella #34). Первая таска конвейера, которая ведётся ЦЕЛИКОМ в трекере taskcraft: нативный таск-лист Qwen не создаётся и не меняется (AC 7). Скоуп утверждён юзером (Q4): только `task import`, экспорт — отдельная backlog-таска.\n\nФИЧА: трекер taskcraft #3 «task import + --markdown экспорт (§8)», срез 1 = ТОЛЬКО `task import`. Источник правды: B:\\code\\taskcraft\\docs\\storage-and-tools-spec.md §8/§8.1 (7 граничных решений лидера + 5 проверок приёмки) и декомпозиция в C:\\Users\\109\\.qwen\\product-teams\\taskcraft\\phaseA-package.md (разделы 2, 3).\n\nЧТО РЕАЛИЗОВАТЬ:\n1) Парсер markdown-чеклиста: UTF-8 strict (ошибка на невалидных байтах), BOM пропускается, CRLF и LF, вложенный отступ сохраняется как есть, номер строки в ошибке — `line N`.\n2) Атомарная запись tasks.json под блокировкой каталога (тот же механизм, что в task_create): параллельный task_create во время импорта не теряется (P12).\n3) Skip дублей по subject (в т.ч. внутри одного файла — ссылка на строку первого вхождения), флаг --no-skip-duplicates.\n4) Флаги: --dry-run (вывод тот же, файлы не меняются), --status, --owner, --no-skip-duplicates; источник — файл-путь или stdin `-` (UTF-8).\n5) Умолчания импортированной таски: status=backlog, owner=null, blocked_by=[], result=\"\", created_at/updated_at = время импорта.\n6) Одна запись в B:\\code\\taskcraft\\data\\taskcraft\\JOURNAL.md на импорт (создано/пропущено, author); --dry-run не пишет.\n7) Вывод: `imported N tasks: #a–#b` и по строке `skipped: line N → #id` на каждый пропуск; при ошибке — exit ≠ 0 и stderr `import failed: line N: <причина>`, tasks.json байт-в-байт прежний.\n8) Модульные тесты парсера: CRLF, BOM, кириллица, вложенный отступ, номер строки ошибки, пустой файл.\n9) MCP НЕ меняется (инструментов остаётся 8), UI не трогается — живая доска 127.0.0.1:7878 вне риска.\n\nКРИТЕРИИ (полный список P1–P15 — phaseA-package.md раздел 3; реализация закрывает P1–P13 и P15):\nP1 25 пунктов → 25 тасок, id подряд, одна запись tasks.json, `imported 25 tasks: #a–#b`, exit 0. P2 повторный импорт → 0 создано/25 пропущено, файл не вырос. P3 ошибка в строке 17 → exit ≠ 0, stderr `import failed: line 17: ...`, sha256 tasks.json до = после. P4 кириллица/CRLF/BOM/вложенный отступ без искажений. P5 --dry-run: sha256 и mtime не меняются. P6 умолчания полей. P7 дубль внутри файла. P8 несуществующий проект → ошибка, каталог не создан. P9 пустой файл → `imported 0 tasks`, exit 0. P10 stdin `-` с UTF-8. P11 cargo build --release → 0, cargo test зелёный + новые тесты. P12 параллельный task_create не теряется. P13 одна запись JOURNAL.md. P15 --markdown экспорт НЕ реализуется, создана backlog-таска с blocked_by на id импорта (в этом прогоне она уже создана — см. таску C, id сообщит manager).\n\nПРАВИЛА РАБОТЫ (новые, действуют с пилота): ТЗ читается из этого description (taskcraft), сообщение manager'а — только указатель (project + id). По завершении итог пишется В RESULT этой таски (что сделано, файлы file:line, команды проверок и их ФАКТИЧЕСКИЙ вывод: cargo build/test, sha256 до/после, строка `imported N tasks: #a–#b`) + статус, затем send_message manager'у. MCP у тиммейтов в 0.29.1 не экспонируется → работать через CLI: B:\\code\\taskcraft\\target\\release\\taskcraft-cli.exe --data-dir B:\\code\\taskcraft\\data task get|update taskcraft <id> ... (кириллица/длинные тексты — python + subprocess со списком аргументов, UTF-8).\n\nОГРАНИЧЕНИЯ: все прогоны в TEMP (--data-dir %TEMP%\\tc-pilot-import-N), живую доску 127.0.0.1:7878 не останавливать и не перезапускать (PID зафиксирован: 21996), live data\\ менять только через CLI/MCP; коммиты локальные, push/merge ЗАПРЕЩЕНЫ; модели ролей не менять; питфаль sccache stale include_str! — пересборка без wrapper + байт-проверка. human_accepted на пилотных тасках не выставлять (Q6).",
+      "result": "",
+      "status": "pending",
+      "priority": "high",
+      "human_accepted": false,
+      "owner": "developer2",
+      "blocked_by": [],
+      "created_at": "2026-11-29T21:33:10Z",
+      "updated_at": "2026-11-29T21:33:10Z"
+    },
+    {
+      "id": 56,
+      "project": "taskcraft",
+      "subject": "[PT#34-PILOT] Приёмка task import: независимый прогон P1–P15 в TEMP + регрессия probe_*",
+      "description": "ПИЛОТНАЯ TEST-ТАСКА прогона #34 (родитель #40). Blocked_by = id dev-таски импорта (AC 8): стартовать ТОЛЬКО после того, как developer2 закроет её и напишет result.\n\nЗАДАЧА — независимая приёмка фичи `task import` (срез 1 §8.1) и проверка того, что пилот прошёл ЦЕЛИКОМ в трекере:\n1) Прогон P1–P15 (phaseA-package.md раздел 3) СОБСТВЕННОРУЧНО в TEMP через --data-dir (%TEMP%\\tc-pilot-accept-N): свои артефакты (файлы, sha256, логи, время выполнения ПОСЛЕ завершения dev-таски), отчёту developer'а не доверять, ничего не чинить (AC 9).\n2) Регрессия: probe_mcp.py → PROBE OK (MCP-инструментов по-прежнему 8), probe_parallel.py → PARALLEL OK, probe_ui.py → UI PROBE OK.\n3) Сборка/тесты: cargo build --release → 0; cargo test — зелёный, включая новые модульные тесты парсера (CRLF, BOM, кириллица, вложенный отступ, номер строки ошибки, пустой файл).\n4) Живая доска не тронута: GET http://127.0.0.1:7878/api/projects → 200, PID тот же (baseline 21996); пилотные таски видны в GET /api/tasks?project=taskcraft (AC 11, 15).\n5) Дисциплина пилота: description пилотных тасок непустой и полный, owner — конкретный агент, у этой таски blocked_by = id dev-таски, result заполнен и developer'ом, и tester'ом (AC 8); нативный таск-лист Qwen за окно пилота не изменился — снять snapshot до старта и после закрытия (AC 7).\n6) Экспорт --markdown НЕ реализован, но backlog-таска с blocked_by на импорт существует (AC 14/P15); JOURNAL.md — одна запись на импорт, без копии постановки (AC 16).\n\nОГРАНИЧЕНИЯ: ничего не исправлять в коде/файлах (только прогоны в TEMP), push/merge запрещены, живую доску не останавливать, порт 7878 не занимать (конфликт — через manager'а), кириллицу через PowerShell не гонять, байты декодировать UTF-8 явно. MCP у тиммейтов 0.29.1 не экспонируется → трекер через CLI (taskcraft-cli.exe --data-dir B:\\code\\taskcraft\\data task get|update taskcraft <id> ...).\n\nОТЧЁТ: вердикт PASS/FAIL по каждому P с доказательством (команда + ключевые строки вывода) — в result этой таски И send_message manager'у; дефекты: severity, repro, ожидание/факт. При FAIL ничего не чинить — manager заводит fix-таску на developer2.",
+      "result": "",
+      "status": "pending",
+      "priority": "high",
+      "human_accepted": false,
+      "owner": "tester2",
+      "blocked_by": [
+        55
+      ],
+      "created_at": "2026-11-29T21:33:10Z",
+      "updated_at": "2026-11-29T21:33:10Z"
+    },
+    {
+      "id": 57,
+      "project": "taskcraft",
+      "subject": "[PT#34-PILOT] --markdown экспорт (§8) — backlog, после импорта",
+      "description": "BACKLOG (не делается в пилоте). Выделена отдельной таской по решению юзера Q4 и AC 14/P15: пилот #34 реализует только срез 1 — `task import`.\n\nСОДЕРЖАНИЕ (когда возьмём в работу): экспорт тасок проекта в markdown-чеклист (§8 storage-and-tools-spec.md) — флаг `--markdown` у команды экспорта, обратная совместимость с форматом импорта (round-trip: экспорт → импорт без дублей и потерь), кириллица/BOM/CRLF, вложенный отступ, стабильный порядок (id), поведение для пустого проекта и несуществующего проекта, одна запись JOURNAL.md на экспорт, модульные тесты + регрессия probe_mcp/probe_parallel/probe_ui (число MCP-инструментов меняется осознанно и фиксируется в спеке).\n\nblocked_by = id таски импорта: не стартовать до её закрытия. Owner назначается при старте (сейчас намеренно не назначен).",
+      "result": "",
+      "status": "backlog",
+      "priority": "medium",
+      "human_accepted": false,
+      "owner": null,
+      "blocked_by": [
+        55
+      ],
+      "created_at": "2026-11-29T21:33:10Z",
+      "updated_at": "2026-11-29T21:33:10Z"
     }
   ]
 }
