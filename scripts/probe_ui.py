@@ -267,7 +267,8 @@ def main():
               body == src_html, (len(body), len(src_html)))
         check("HTML вшит, внешних хостов нет",
               html.lstrip().lower().startswith("<!doctype html>")
-              and "http://" not in html and "https://" not in html)
+              and "http://" not in html.replace("http://www.w3.org/2000/svg", "")
+              and "https://" not in html)
         check("7 колонок-статусов в HTML", all(label in html for label in LABELS))
         check("HTML: «Ответ исполнителя» ровно один раз (drawer, не карточка)",
               html.count("Ответ исполнителя") == 1)
@@ -296,12 +297,23 @@ def main():
               and "/accept?project=" in html
               and ".accept-label { display: flex; align-items: center; gap: 8px; "
               "cursor: pointer; }" in html
-              and '.accept-label input[type="checkbox"] { width: 16px; height: 16px; '
-              'margin: 0; accent-color: var(--accent); }' in html)
+              and ".accept-box { display: inline-flex; width: 18px; height: 18px; "
+              "flex-shrink: 0; align-items: center; justify-content: center; "
+              "border-radius: var(--radius-chip); border: 1.5px solid var(--border); "
+              "background: var(--surface); transition: border-color 120ms ease, "
+              "background-color 120ms ease; }" in html
+              and ".accept-flag:checked + .accept-box { border-color: var(--accent); "
+              "background: var(--accent); }" in html
+              and ".accept-flag:focus-visible + .accept-box { outline: 2px solid var(--accent); "
+              "outline-offset: 2px; }" in html
+              and ".accept-flag:disabled + .accept-box { opacity: .55; cursor: default; }" in html)
         check("HTML: бейдж «подтверждено человеком» только при human_accepted=true (§4.1)",
               "card-accepted" in html and "подтверждено человеком" in html
               and ".card-accepted { display: inline-block; margin-top: 8px; "
-              "margin-right: 4px; }" in html
+              "margin-right: 4px; padding: 1px 6px 2px; border-radius: 4px; "
+              "border: 1px solid var(--border); background: transparent; "
+              "font-family: var(--mono); font-variant-numeric: tabular-nums; "
+              "font-size: 12px; color: var(--text-2); }" in html
               and "t.human_accepted !== true" in html)
         check("HTML: клавиатурный контракт v0.4 — карточка не role=button, цель .card-subject (§4.1)",
               "role: 'button'" not in html and 'role="button"' not in html
