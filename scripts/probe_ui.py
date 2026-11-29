@@ -1,9 +1,13 @@
-"""taskcraft ui probe: Кр.6 и Р.9 из docs/storage-and-tools-spec.md.
+"""taskcraft ui probe: Кр.6 и Р.9 из docs/storage-and-tools-spec.md + §11 (v0.4).
 
 Запускает `taskcraft-cli ui` с временным каталогом данных (через --data-dir),
 готовит данные обычным CLI и проверяет HTTP-API доски, привязку к 127.0.0.1
-и остановку сервера. Браузерную часть (отрисовку, drawer, polling) probe не
-заменяет — её смотрят глазами на той же странице.
+и остановку сервера. С v0.4 (§11) также проверяет три write-маршрута
+(create/transfer/accept), security-отказы 415/403 с точными текстами и
+транспорт: тела >1 КБ (кириллица), Expect: 100-continue, второй запрос на
+том же соединении, «висящий» клиент не блокирует остальных.
+Браузерную часть (отрисовку, drawer, polling) probe не заменяет — её смотрят
+глазами на той же странице.
 
     python scripts/probe_ui.py [--exe <taskcraft-cli.exe>] [--port 7878] [--keep-data]
 
@@ -32,6 +36,12 @@ TASK_KEYS = {
     "human_accepted", "owner", "blocked_by", "created_at", "updated_at", "blocks",
 }
 RES_TEXT = "Итог: строка 1\nстрока 2"
+# §11: точные тексты security-ошибок (assert'ы на полное равенство)
+ERR_MEDIA_TYPE = "unsupported media type: Content-Type must be application/json"
+ERR_ORIGIN = "forbidden Origin: only http://127.0.0.1:7878 and http://localhost:7878 are allowed"
+ERR_HOST = "forbidden Host: only 127.0.0.1:7878 and localhost:7878 are allowed"
+# Host-allowlist (§11) фиксирован и не зависит от фактического --port
+ALLOWED_HOST = "127.0.0.1:7878"
 
 results = []
 
@@ -57,14 +67,95 @@ def run_cli(exe, data_dir, *args):
     return p.stdout.decode("utf-8")
 
 
-def http(method, path, port):
+def http(method, path, port, data=None, headers=None):
     """(status, headers, body) — тело как bytes, декодируем UTF-8 явно."""
-    req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", method=method)
+    req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", method=method,
+                                 data=data, headers=headers or {})
     try:
         with urllib.request.urlopen(req, timeout=5) as r:
             return r.status, dict(r.headers), r.read()
     except urllib.error.HTTPError as e:
         return e.code, dict(e.headers), e.read()
+
+
+def raw_request(port, request_bytes, timeout=5):
+    """Raw-сокет: отправить всё, прочитать ответ до закрытия соединения."""
+    s = socket.create_connection(("127.0.0.1", port), timeout=timeout)
+    try:
+        s.sendall(request_bytes)
+        chunks = []
+        while True:
+            b = s.recv(65536)
+            if not b:
+                break
+            chunks.append(b)
+        return b"".join(chunks)
+    finally:
+        s.close()
+
+
+def raw_request_expect_continue(port, head_bytes, body_bytes, timeout=10):
+    """Отправить заголовки с Expect: 100-continue, дождаться interim, отправить тело."""
+    s = socket.create_connection(("127.0.0.1", port), timeout=timeout)
+    try:
+        s.sendall(head_bytes)
+        interim = b""
+        while b"100 Continue" not in interim:
+            b = s.recv(4096)
+            if not b:
+                raise AssertionError("connection closed before 100 Continue")
+            interim += b
+        s.sendall(body_bytes)
+        chunks = [interim]
+        while True:
+            b = s.recv(65536)
+            if not b:
+                break
+            chunks.append(b)
+        return b"".join(chunks)
+    finally:
+        s.close()
+
+
+def parse_response(raw):
+    """(status, headers, body-bytes) из raw-ответа; interim 100 Continue пропускается."""
+    while raw.startswith(b"HTTP/1.1 100 Continue"):
+        raw = raw.split(b"\r\n\r\n", 1)[1]
+    head, _, body = raw.partition(b"\r\n\r\n")
+    lines = head.decode("utf-8", "replace").split("\r\n")
+    status = int(lines[0].split()[1])
+    headers = {}
+    for line in lines[1:]:
+        k, _, v = line.partition(":")
+        headers[k.strip().lower()] = v.strip()
+    return status, headers, body
+
+
+def build_post(path, body_obj, extra_headers=(), expect_continue=False, host=ALLOWED_HOST):
+    """(head_bytes, body_bytes) POST-запроса; Host по умолчанию из allowlist §11."""
+    body = json.dumps(body_obj, ensure_ascii=False).encode("utf-8")
+    lines = [
+        f"POST {path} HTTP/1.1",
+        f"Host: {host}",
+        "Content-Type: application/json",
+        f"Content-Length: {len(body)}",
+        "Connection: close",
+        *extra_headers,
+    ]
+    if expect_continue:
+        lines.insert(4, "Expect: 100-continue")
+    head = ("\r\n".join(lines) + "\r\n\r\n").encode("utf-8")
+    return head, body
+
+
+def post_json(port, path, body_obj, **kw):
+    """POST через raw-сокет -> (status, parsed-json-or-None, raw-body-bytes)."""
+    head, body = build_post(path, body_obj, **kw)
+    st, _, rb = parse_response(raw_request(port, head + body))
+    try:
+        return st, json.loads(rb.decode("utf-8")), rb
+    except ValueError:
+        return st, None, rb
 
 
 def listeners(port):
@@ -230,10 +321,16 @@ def main():
         st, _, body = http("GET", "/api/projects", port)
         check("селектор работает при битом проекте (/api/projects -> 200)",
               st == 200 and "broken" in {p["name"] for p in json_body(body)})
-        for m in ("POST", "PUT", "DELETE", "PATCH"):
+        for m in ("PUT", "DELETE", "PATCH"):
             st, hd, body = http(m, "/api/tasks?project=alpha", port)
-            check(f"{m} -> 405, Allow: GET, {{error}}",
-                  st == 405 and hd.get("Allow") == "GET" and "error" in json_body(body), (st, hd))
+            check(f"{m} /api/tasks -> 405, Allow: GET, POST, {{error}}",
+                  st == 405 and hd.get("Allow") == "GET, POST" and "error" in json_body(body), (st, hd))
+        st, hd, body = http("POST", "/api/projects", port)
+        check("POST /api/projects (не write-путь) -> 405, Allow: GET, {error}",
+              st == 405 and hd.get("Allow") == "GET" and "error" in json_body(body), (st, hd))
+        st, hd, body = http("POST", "/nope", port)
+        check("POST /nope -> 405, Allow: GET (как раньше)",
+              st == 405 and hd.get("Allow") == "GET" and "error" in json_body(body), (st, hd))
         st, hd, body = http("HEAD", "/", port)
         check("HEAD -> 405, Allow: GET", st == 405 and hd.get("Allow") == "GET", (st, hd))
         st, _, body = http("GET", "/nope", port)
@@ -254,6 +351,172 @@ def main():
             time.sleep(0.25)
         check("задача из CLI видна серверу <= 6 с (доска опрашивает раз в 5 с)", seen is not None)
         print(f"     задача #6 видна в API через {seen} с; polling доски -- 5 с")
+
+        # --- §11 write API: create / transfer / accept + security + транспорт ---
+        run_cli(exe, data_dir, "project", "create", "w")
+        wfile = data_dir / "w" / "tasks.json"
+
+        st, t, _ = post_json(port, "/api/tasks",
+                             {"project": "w", "subject": "из UI", "description": "d"})
+        check("POST /api/tasks -> 200: backlog, owner null, human_accepted false, priority medium",
+              st == 200 and t.get("status") == "backlog" and t.get("owner") is None
+              and t.get("human_accepted") is False and t.get("priority") == "medium"
+              and t.get("id") == 1, (st, t))
+
+        sha_before = hashlib.sha256(wfile.read_bytes()).hexdigest()
+        st, t, _ = post_json(port, "/api/tasks",
+                             {"project": "w", "subject": "x", "status": "completed"})
+        check("create с запрещённым ключом status -> 400 unknown field",
+              st == 400 and (t or {}).get("error", "").startswith("unknown field `status`"), (st, t))
+        st, t, _ = post_json(port, "/api/tasks",
+                             {"project": "w", "subject": "x", "human_accepted": True})
+        check("create с запрещённым ключом human_accepted -> 400 unknown field",
+              st == 400 and (t or {}).get("error", "").startswith("unknown field `human_accepted`"),
+              (st, t))
+        st, t, _ = post_json(port, "/api/tasks", {"project": "w", "subject": "   "})
+        check("create пустой subject -> 400 точная ошибка store",
+              st == 400 and t == {"error": "task subject must not be empty"}, (st, t))
+        st, t, _ = post_json(port, "/api/tasks",
+                             {"project": "w", "subject": "x", "priority": "urgent"})
+        check("create невалидный priority -> 400 точная ошибка store",
+              st == 400 and t == {"error": "invalid priority: 'urgent' "
+                                           "(allowed: low, medium, high, critical)"}, (st, t))
+        st, t, _ = post_json(port, "/api/tasks", {"project": "ghost-x", "subject": "x"})
+        check("create несуществующий проект -> 404 точная ошибка store",
+              st == 404 and t == {"error": "project not found: 'ghost-x'"}, (st, t))
+        check("отклонённые create не мутировали tasks.json (sha256)",
+              hashlib.sha256(wfile.read_bytes()).hexdigest() == sha_before)
+
+        # transfer: успех, только backlog, owner trim, точные ошибки, без мутаций
+        st, t, _ = post_json(port, "/api/tasks/1/transfer?project=w", {"owner": "  dev  "})
+        check("transfer backlog -> 200: in_progress + owner 'dev' (trim)",
+              st == 200 and t.get("status") == "in_progress" and t.get("owner") == "dev", (st, t))
+        sha_before = hashlib.sha256(wfile.read_bytes()).hexdigest()
+        st, t, _ = post_json(port, "/api/tasks/1/transfer?project=w", {"owner": "x"})
+        check("transfer не-backlog -> 409 точная ошибка",
+              st == 409 and t == {"error": "task #1 must be in backlog to transfer "
+                                           "(current status: 'in_progress')"}, (st, t))
+        st, t, _ = post_json(port, "/api/tasks/1/transfer?project=w", {"owner": "   "})
+        check("transfer пустой owner -> 400 точная ошибка",
+              st == 400 and t == {"error": "transfer owner must not be empty"}, (st, t))
+        st, t, _ = post_json(port, "/api/tasks/9/transfer?project=w", {"owner": "x"})
+        check("transfer несуществующая задача -> 404 точная ошибка store",
+              st == 404 and t == {"error": "task not found: #9 in project 'w'"}, (st, t))
+        check("отклонённые transfer не мутировали tasks.json (sha256)",
+              hashlib.sha256(wfile.read_bytes()).hexdigest() == sha_before)
+
+        # accept: только completed, no-op, успех виден в GET
+        run_cli(exe, data_dir, "task", "update", "w", "1", "--status", "completed")
+        st, t, _ = post_json(port, "/api/tasks", {"project": "w", "subject": "вторая"})
+        check("create второй задачи -> 200, id=2", st == 200 and t.get("id") == 2, (st, t))
+        st, t, _ = post_json(port, "/api/tasks/2/accept?project=w", {"accepted": True})
+        check("accept не-completed -> 409 точная ошибка",
+              st == 409 and t == {"error": "task #2 must be completed to change human_accepted "
+                                           "(current status: 'backlog')"}, (st, t))
+        st, t, _ = post_json(port, "/api/tasks/1/accept?project=w", {"accepted": True})
+        check("accept completed -> 200 human_accepted=true",
+              st == 200 and t.get("human_accepted") is True, (st, t))
+        st, _, gb = http("GET", "/api/tasks?project=w", port)
+        check("GET /api/tasks отдаёт human_accepted=true после accept",
+              st == 200 and any(x["id"] == 1 and x["human_accepted"] is True
+                                for x in json_body(gb).get("tasks", [])), gb[:200])
+        sha_before = hashlib.sha256(wfile.read_bytes()).hexdigest()
+        st, t, _ = post_json(port, "/api/tasks/1/accept?project=w", {"accepted": True})
+        check("accept no-op (то же значение) -> 200, файл не изменён (sha256)",
+              st == 200 and t.get("human_accepted") is True
+              and hashlib.sha256(wfile.read_bytes()).hexdigest() == sha_before, (st, t))
+        st, t, _ = post_json(port, "/api/tasks/1/accept?project=w", {})
+        check("accept без accepted -> 400 missing field",
+              st == 400 and "missing field `accepted`" in (t or {}).get("error", ""), (st, t))
+        st, t, _ = post_json(port, "/api/tasks/1/accept?project=w", {"accepted": True, "x": 1})
+        check("accept с лишним ключом -> 400 unknown field, файл не изменён (sha256)",
+              st == 400 and (t or {}).get("error", "").startswith("unknown field `x`")
+              and hashlib.sha256(wfile.read_bytes()).hexdigest() == sha_before, (st, t))
+
+        # security: 415 / 403 с точными текстами; отказ не мутирует файл
+        sha_before = hashlib.sha256(wfile.read_bytes()).hexdigest()
+        payload = json.dumps({"project": "w", "subject": "s"}).encode("utf-8")
+        no_ct = (b"POST /api/tasks HTTP/1.1\r\nHost: " + ALLOWED_HOST.encode()
+                 + b"\r\nContent-Length: " + str(len(payload)).encode()
+                 + b"\r\nConnection: close\r\n\r\n" + payload)
+        st, _, rb = parse_response(raw_request(port, no_ct))
+        check("POST без Content-Type -> 415 точная ошибка",
+              st == 415 and json.loads(rb.decode("utf-8")) == {"error": ERR_MEDIA_TYPE}, rb[:120])
+        text_ct = (b"POST /api/tasks HTTP/1.1\r\nHost: " + ALLOWED_HOST.encode()
+                   + b"\r\nContent-Type: text/plain\r\nContent-Length: "
+                   + str(len(payload)).encode() + b"\r\nConnection: close\r\n\r\n" + payload)
+        st, _, rb = parse_response(raw_request(port, text_ct))
+        check("POST с Content-Type: text/plain -> 415 точная ошибка",
+              st == 415 and json.loads(rb.decode("utf-8")) == {"error": ERR_MEDIA_TYPE}, rb[:120])
+        st, t, _ = post_json(port, "/api/tasks", {"project": "w", "subject": "s"},
+                             extra_headers=["Origin: http://evil.example"])
+        check("чужой Origin -> 403 точная ошибка", st == 403 and t == {"error": ERR_ORIGIN}, (st, t))
+        st, t, _ = post_json(port, "/api/tasks", {"project": "w", "subject": "s"},
+                             host="evil.com:7878")
+        check("чужой Host -> 403 точная ошибка", st == 403 and t == {"error": ERR_HOST}, (st, t))
+        check("security-отказы не мутировали tasks.json (sha256)",
+              hashlib.sha256(wfile.read_bytes()).hexdigest() == sha_before)
+        st, t, _ = post_json(port, "/api/tasks", {"project": "w", "subject": "s"},
+                             extra_headers=["Origin: http://localhost:7878"],
+                             host="localhost:7878")
+        check("разрешённые Origin+Host (localhost:7878) -> 200",
+              st == 200 and t.get("subject") == "s", (st, t))
+
+        # транспорт (a): тело >1 КБ, кириллица, UTF-8 байты
+        long_desc = "длинное описание — кириллица " * 100  # >4 КБ в UTF-8
+        head, body = build_post("/api/tasks",
+                                {"project": "w", "subject": "длинная", "description": long_desc})
+        st, _, rb = parse_response(raw_request(port, head + body))
+        tid = json.loads(rb.decode("utf-8")).get("id")
+        _, _, gb = http("GET", "/api/tasks?project=w", port)
+        saved = next((x for x in json_body(gb).get("tasks", []) if x.get("id") == tid), {})
+        check("тело >1 КБ (кириллица) принято целиком, description побайтно равен",
+              st == 200 and len(body) > 1024
+              and saved.get("description", "").encode("utf-8") == long_desc.encode("utf-8"),
+              (st, tid, len(body)))
+
+        # транспорт (b): Expect: 100-continue — interim + финальный ответ, без зависания
+        head, body = build_post("/api/tasks",
+                                {"project": "w", "subject": "expect", "description": long_desc},
+                                expect_continue=True)
+        st, _, rb = parse_response(raw_request_expect_continue(port, head, body))
+        t = json.loads(rb.decode("utf-8"))
+        check("Expect: 100-continue -> interim + финальный 200, тело >1 КБ прочитано",
+              st == 200 and t.get("subject") == "expect" and t.get("description") == long_desc,
+              (st, rb[:80]))
+
+        # транспорт (c1): второй запрос на том же соединении — сервер закрыл, зависания нет
+        s = socket.create_connection(("127.0.0.1", port), timeout=5)
+        try:
+            s.sendall(b"GET /api/projects HTTP/1.1\r\nHost: " + ALLOWED_HOST.encode()
+                      + b"\r\nConnection: close\r\n\r\n")
+            resp1 = b""
+            while True:
+                b = s.recv(65536)
+                if not b:
+                    break
+                resp1 += b
+            try:
+                s.sendall(b"GET /api/projects HTTP/1.1\r\nHost: " + ALLOWED_HOST.encode()
+                          + b"\r\n\r\n")
+                after = s.recv(65536)
+            except OSError:
+                after = b""  # соединение закрыто сервером — второй запрос отбит сразу
+            check("два запроса на одном соединении: после ответа сервер закрыл, зависания нет",
+                  resp1.startswith(b"HTTP/1.1 200") and after == b"", (resp1[:40], after[:40]))
+        finally:
+            s.close()
+
+        # транспорт (c2): «висящий» клиент без данных не блокирует остальных
+        hang = socket.create_connection(("127.0.0.1", port), timeout=5)
+        try:
+            t0 = time.time()
+            st, _, _ = http("GET", "/", port)
+            dt = time.time() - t0
+            check("«висящий» клиент без данных не блокирует остальных (GET / -> 200 быстро)",
+                  st == 200 and dt < 3, (st, round(dt, 2)))
+        finally:
+            hang.close()
 
         rows = listeners(port)
         own = [r for r in rows if r[2] == str(proc.pid)]
