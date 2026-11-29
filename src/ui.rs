@@ -337,6 +337,7 @@ mod tests {
         assert_eq!(v["tasks"][0]["subject"], "Схема");
         assert_eq!(v["tasks"][0]["owner"], "dev");
         assert_eq!(v["tasks"][0]["priority"], "medium");
+        assert_eq!(v["tasks"][0]["human_accepted"].as_bool(), Some(false));
         assert!(v["tasks"][0]["blocks"].is_array());
         assert!(v.get("skipped").is_none());
         store

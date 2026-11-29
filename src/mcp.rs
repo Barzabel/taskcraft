@@ -87,6 +87,10 @@ pub struct TaskUpdateArgs {
     /// Replacement blocked_by list (absent = unchanged).
     #[serde(default)]
     pub blocked_by: Option<Vec<u64>>,
+    /// Human confirmation (§11) — NOT settable via MCP: any explicit value (even false)
+    /// is rejected with an error; only a human sets it via the UI.
+    #[serde(default)]
+    pub human_accepted: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -190,6 +194,13 @@ impl TaskCraftServer {
         &self,
         Parameters(args): Parameters<TaskUpdateArgs>,
     ) -> CallToolResult {
+        // §11: the field is explicit in the schema so an agent gets a refusal
+        // instead of serde silently dropping an unknown key. Nothing is applied.
+        if args.human_accepted.is_some() {
+            return CallToolResult::error(vec![ContentBlock::text(
+                "human_accepted can only be set by human via UI",
+            )]);
+        }
         match self.store.task_update(
             &args.project,
             args.id,
@@ -639,5 +650,63 @@ mod tests {
             error_text(&s.task_list(Parameters(args))),
             "invalid priority: 'urgent' (allowed: low, medium, high, critical)"
         );
+    }
+
+    #[test]
+    fn tool_task_update_rejects_human_accepted() {
+        let (_dir, s) = server();
+        s.task_create(Parameters(TaskCreateArgs {
+            project: "p".into(),
+            subject: "t".into(),
+            description: None,
+            status: Some("completed".into()),
+            priority: None,
+            owner: None,
+            blocked_by: None,
+        }));
+        // explicit true (plus another field) → exact error, nothing at all changes
+        let args: TaskUpdateArgs = serde_json::from_value(
+            json!({"project": "p", "id": 1, "human_accepted": true, "subject": "t2"}),
+        )
+        .unwrap();
+        assert_eq!(
+            error_text(&s.task_update(Parameters(args))),
+            "human_accepted can only be set by human via UI"
+        );
+        let v = structured(&s.task_get(Parameters(TaskGetArgs {
+            project: "p".into(),
+            id: 1,
+        })));
+        assert_eq!(v["human_accepted"], json!(false));
+        assert_eq!(v["subject"], "t");
+        // explicit false is rejected too
+        let args: TaskUpdateArgs =
+            serde_json::from_value(json!({"project": "p", "id": 1, "human_accepted": false}))
+                .unwrap();
+        assert_eq!(
+            error_text(&s.task_update(Parameters(args))),
+            "human_accepted can only be set by human via UI"
+        );
+        // absent → normal update path works
+        let args: TaskUpdateArgs =
+            serde_json::from_value(json!({"project": "p", "id": 1, "subject": "t3"})).unwrap();
+        assert!(args.human_accepted.is_none());
+        let v = structured(&s.task_update(Parameters(args)));
+        assert_eq!(v["subject"], "t3");
+        assert_eq!(v["human_accepted"], json!(false));
+        // read paths expose the field as bool
+        let lst = structured(&s.task_list(Parameters(TaskListArgs {
+            project: "p".into(),
+            status: None,
+            owner: None,
+            priority: None,
+        })));
+        assert_eq!(lst[0]["human_accepted"], json!(false));
+        // create never accepts the field: extra key silently ignored, always false
+        let args: TaskCreateArgs =
+            serde_json::from_value(json!({"project": "p", "subject": "c", "human_accepted": true}))
+                .unwrap();
+        let v = structured(&s.task_create(Parameters(args)));
+        assert_eq!(v["human_accepted"], json!(false));
     }
 }

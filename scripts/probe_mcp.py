@@ -2,10 +2,10 @@
 """MCP stdio probe for taskcraft-cli (docs/storage-and-tools-spec.md §5, Р.2–Р.7).
 
 Scenario: initialize -> tools/list (exactly 8) -> project_create -> task_create
--> task_get -> task_list (same subject) -> journal roundtrip -> on-disk UTF-8
-checks -> project isolation -> cwd independence -> cross-process persistence
-(same data dir) -> domain error -> corrupt-file safety -> stdout purity +
-clean EOF exit.
+-> task_get -> task_list (same subject) -> §11 human_accepted read-only checks
+-> journal roundtrip -> on-disk UTF-8 checks -> project isolation -> cwd
+independence -> cross-process persistence (same data dir) -> domain error ->
+corrupt-file safety -> stdout purity + clean EOF exit.
 
 The probe sets a temporary TASKCRAFT_DATA_DIR for the server itself and never
 touches the repository data\\ directory. All pipe IO is bytes decoded as UTF-8
@@ -47,6 +47,7 @@ CYR_DESC = "Описание: проверка UTF-8 и точного раве�
 CYR_JOURNAL = "решение: кириллическая запись журнала"
 CYR_RESULT = "Итог исполнителя: файлы src/store.rs, доказательства cargo test"
 RESULT_DOC = 'Executor\'s final answer: files, evidence, commands (absent = unchanged, "" = clear)'
+HUMAN_ACCEPTED_DENIAL = "human_accepted can only be set by human via UI"
 
 
 class ProbeError(Exception):
@@ -303,6 +304,32 @@ def main() -> int:
             "result: get/list JSON contain result key",
             "result" in g and all("result" in x for x in lst),
             str(g),
+        )
+
+        # §11 human_accepted: read paths expose the boolean; MCP write is always
+        # rejected with the exact denial, and a rejected call changes nothing.
+        check(
+            "human_accepted: get/list JSON contain boolean field (false)",
+            g.get("human_accepted") is False
+            and all(x.get("human_accepted") is False for x in lst),
+            str(g),
+        )
+        check("human_accepted: task_create defaults to false", t.get("human_accepted") is False, str(t))
+        client.expect_tool_error(
+            "task_update",
+            {"project": "probe", "id": 1, "human_accepted": True, "subject": "попытка агента"},
+            HUMAN_ACCEPTED_DENIAL,
+        )
+        client.expect_tool_error(
+            "task_update",
+            {"project": "probe", "id": 1, "human_accepted": False},
+            HUMAN_ACCEPTED_DENIAL,
+        )
+        g2 = client.call_tool("task_get", {"project": "probe", "id": 1})
+        check(
+            "human_accepted: rejected update changed nothing (flag and subject intact)",
+            g2.get("human_accepted") is False and g2.get("subject") == CYR_SUBJECT,
+            str(g2),
         )
 
         j = client.call_tool(
