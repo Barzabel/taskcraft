@@ -241,3 +241,15 @@ UI: см. дельту ui-spec.md (форма создания в backlog, де�
 20. §11 и дельта ui-spec записаны в docs/ ДО кода; README обновлён; коммит локальный БЕЗ push; git status чист.
 Дисциплина workflow: сабтаски дублировать в taskcraft (description=полная постановка, owner=конкретный агент); итог таски — в result (после внедрения §10), journal_append — для журнала проекта.
 Out of scope (deferred): полное UI-редактирование subject/description/priority/status/blocked_by, удаление, drag-n-drop (трекер «UI-редактирование v0.2»); создание проекта из UI; установка human_accepted через MCP/CLI (никогда — семантика человеческого подтверждения); авторизация/многопользовательность; WebSocket; внешние сервисы. V2-кандидат (отложено юзером, НЕ требование): автоподхват таски менеджером из «готово к работе».
+
+## 12. Дельта v0.5: шина координации агентов — claim, комментарии, long-poll (спека #45, umbrella #42)
+
+Полный документ: docs/bus-spec.md. Здесь — только машинные контракты, меняющие §1–§4.
+12.1. Task: новые поля `claimed_by`, `claimed_at`, `lease_until` (все `Option`, `#[serde(default)]`), позиции: после `owner`, до `blocked_by`. Финальный key order: `id, project, subject, description, result, status, priority, human_accepted, owner, claimed_by, claimed_at, lease_until, blocked_by, created_at, updated_at`. При записи недостающие новые ключи пишутся как `null`.
+12.2. Новые статусные правила: `task_claim` переводит pending→in_progress и ставит claimed_by/claimed_at/lease_until; `task_release` возвращает in_progress→pending и чистит все три; смена статуса через `task_update` НЕ трогает claimed_* (кроме перевода в completed/deleted — тогда claimed_* чистятся той же записью).
+12.3. MCP: +7 инструментов (итог 15): task_claim, task_release, task_next (#46), task_comment_add, task_comments_read (#47), task_wait (#49), task_heartbeat (#50). Точные inputSchema — в bus-spec §3–§5. Ошибки — по таблицам bus-spec §3, добавляются к списку §2.
+12.4. CLI: `task claim|release|next|heartbeat|wait`, `task comment add|list` (флаги — bus-spec §5.2; коды 0/1/2).
+12.5. Хранилище: новый каталог `data/<project>/comments/` с файлами `<task_id>.json` `{task_id, next_id, comments[]}`; запись под локом каталога проекта, tmp+rename, append-only; отсутствие файла = пустой список; комментарии не меняют updated_at задачи.
+12.6. API UI: +`GET /api/tasks/{id}/comments`, +`POST /api/tasks/{id}/comments` (write, security §11). В GET /api/tasks поля claimed_* отдаются аддитивно.
+12.7. Обратная совместимость: старый tasks.json без новых полей читается; отсутствие comments/ = пусто; v0.1-потребители не ломаются.
+12.8. Критерии приёмки дельты (по фазам): #46 — build 0, cargo test + ≥6 новых тестов, 2 конкурентных claim → 1 успех, probe_mcp=11, probe_parallel OK; #47 — комментарии с ролью, append-only, probe_mcp=13; #49 — task_wait таймаут/появление задачи из второго процесса, probe_mcp=14; #50 — lease/перезахват/heartbeat, probe_mcp=15; #52 — сквозной сценарий + все probe зелёные + живой data/ не изменён.
