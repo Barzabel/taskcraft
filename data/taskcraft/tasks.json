@@ -1,6 +1,6 @@
 {
   "project": "taskcraft",
-  "next_id": 34,
+  "next_id": 35,
   "tasks": [
     {
       "id": 1,
@@ -455,8 +455,8 @@
       "project": "taskcraft",
       "subject": "[#6 v0.4] tester — независимая приёмка 20 AC §11",
       "description": "Независимая приёмка фичи #6 human-in-the-loop v0.4: 20 бинарных AC из docs/storage-and-tools-spec.md §11 + docs/ui-spec.md §8. Состав: cargo build --release; cargo test; probe_mcp (PROBE OK, ровно 8 инструментов), probe_parallel (PARALLEL OK), probe_ui (UI PROBE OK: create/transfer/accept + security-отказы 415/403); CLI-смоук (task get печатает human_accepted, флага установки нет); HTTP write + security на сервере с временным data-dir (sha256 файла при отказах неизменен, netstat только 127.0.0.1:7878); браузерная проверка headless (форма создания, «Передать в разработку», чекбокс + бейдж, клавиатурный контракт, регрессии #10/#17: 7 колонок, чипы priority, сортировка critical>low, drawer); чистота репо: git status чист, коммиты локальные, без push, README без локальных путей. Только проверка — без правок и коммитов; все прогоны во временных каталогах, data\\ не трогать.",
-      "result": "",
-      "status": "pending",
+      "result": "Независимая приёмка #6 HITL v0.4 (20 AC §11 + ui-spec §8): PASS 20/20, дефектов нет. Доказательства: cargo build --release exit 0 (без sccache), cargo test 63 passed/0 failed (тесты модель/route/security/MCP-reject/UI), probe_mcp PROBE OK (tools/list ровно 8), probe_parallel PARALLEL OK, probe_ui UI PROBE OK (78 checks, served HTML побайтно == src/ui/index.html). Свои прогоны в TEMP: legacy tasks.json без поля читается (false, sha при чтении неизменен), после записи поле у всех тасок с key order priority→human_accepted→owner, кириллица UTF-8 без BOM побайтно; MCP task_update с human_accepted → точная ошибка «human_accepted can only be set by human via UI» без изменения значения, read-пути содержат поле, CLI help без флага; HTTP: 3 write-маршрута, строгие payload (400 missing/unknown field), тексты store 400/404/409, 415/403 по Content-Type/Origin/Host с неизменным sha256, 405/404 прежние, netstat — только 127.0.0.1:7878; параллельно 6 UI + 6 CLI записей → 12 уникальных id, файл валиден; auto-reset при уходе из completed. Браузер (headless chromium, свой контекст, порт 7878): метка «запись: человек», форма создания (dialog/aria-modal, disabled до trim, Esc, default medium) → карточка в «Бэклоге» <0.1 с, transfer с обязательным owner и текстом store в .form-error, чекбокс «Подтверждено человеком» + бейдж, у не-completed чекбокса нет, всё переживает reload и рестарт сервера, клавиатурный контракт v0.4 (.card не role=button, цель .card-subject, Enter/Space/Esc с возвратом фокуса), регрессий #10 нет, console 0 ошибок. После проверок: сервер остановлен, TEMP удалён, git status чист, data\\ не тронут, push не было (ahead 15). Риски: гранулярность updated_at 1 с; временный ERROR_ACCESS_DENIED у стороннего читателя во время atomic rename; write без авторизации (принятый риск §11).",
+      "status": "completed",
       "priority": "medium",
       "human_accepted": false,
       "owner": "tester",
@@ -464,7 +464,21 @@
         32
       ],
       "created_at": "2026-11-29T15:15:52Z",
-      "updated_at": "2026-11-29T15:15:52Z"
+      "updated_at": "2026-11-29T20:16:50Z"
+    },
+    {
+      "id": 34,
+      "project": "taskcraft",
+      "subject": "Полный переход продуктовой группы на taskcraft (единый трекер тасок)",
+      "description": "Полный переход продуктовой группы на taskcraft: таски конвейера ведутся ТОЛЬКО в taskcraft, нативный таск-лист Qwen (task_create/task_list/task_update) перестаёт использоваться. Команда Qwen остаётся транспортом: спавн ролей + send_message. Решение юзера 2026-11-29 (после приёмки #6 HITL PASS 20/20). План: (1) расследовать, почему mcp__taskcraft не экспонирован у ролей (прописан во frontmatter всех 5 агентов в ~/.qwen/agents; фактически manager/tester его не видели; fallback — CLI taskcraft-cli.exe); (2) лидер и роли создают/ведут таски только в taskcraft (проект = проект команды), дисциплина сохраняется: description = полная постановка, owner = конкретный агент, итог в result; (3) компенсировать потерю автоназначения нативного листа: manager явно ставит owner + шлёт сообщение исполнителю, роли при пробуждении читают task_list/task_get; (4) обновить скилл product-team (~/.qwen/skills/product-team/SKILL.md) и промпты ролей; JOURNAL.md остаётся нарративом лидера (опционально — перенос в journal_append трекера); (5) проверить полноту полей MCP task_list (полные ТЗ через task_get). Критерии готовности: MCP-экспозиция починена или задокументирован рабочий CLI-fallback; скилл и роли обновлены; пилотный прогон новой фичи целиком в taskcraft без нативного таск-листа; данные трекера коммитятся локально, push по явной команде юзера.",
+      "result": "",
+      "status": "backlog",
+      "priority": "medium",
+      "human_accepted": false,
+      "owner": "leader",
+      "blocked_by": [],
+      "created_at": "2026-11-29T20:16:50Z",
+      "updated_at": "2026-11-29T20:16:50Z"
     }
   ]
 }
