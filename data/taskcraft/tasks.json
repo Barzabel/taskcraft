@@ -658,18 +658,18 @@
       "id": 47,
       "project": "taskcraft",
       "subject": "[BUS] Комментарии к задачам (#41): back-end — модель, MCP, CLI",
-      "description": "Реализовать #41 в back-end части по §12: комментарий = {task_id, author, role, text, created_at}, хранение отдельным файлом comments/<task_id>.json (не в tasks.json), запись под тем же локом каталога, append-only + атомарный rename; контракт: author свободная строка, role из фиксированного набора (человек/leader/manager/analyst/designer/developer/tester/agent/system), text непустой, created_at UTC; правка/удаление не поддерживаются (append-only, решение Q5). MCP: task_comment_add, task_comments_read (порядок по created_at, limit); CLI: task comment add|list. Комментарии не меняют updated_at задачи. Обратная совместимость: отсутствие каталога comments = пустой список. Тесты: роль обязательна, пустой text отклонён, порядок, limit, кириллица.\nAC: 1) build 0, cargo test + новые тесты; 2) task_comment_add без role → точная ошибка, файл не создан; 3) пустой text → ошибка; 4) 3 комментария → чтение в порядке добавления, limit=N отдаёт последние N; 5) кириллица без искажений; 6) комментарии не меняют updated_at задачи (sha tasks.json до/после идентичен); 7) probe_mcp OK с обновлённым числом; 8) CLI task comment add|list работает на temp data-dir.",
+      "description": "Реализовать #41 в back-end части по §12: комментарий = {task_id, author, role, text, created_at}, хранение отдельным файлом comments/<task_id>.json (не в tasks.json), запись под тем же локом каталога, append-only + атомарный rename; контракт: author свободная строка, role из фиксированного набора (человек/leader/manager/analyst/designer/developer/tester/agent/system), text непустой, created_at UTC; правка/удаление не поддерживаются (append-only, решение Q5). MCP: task_comment_add, task_comments_read (порядок по created_at, limit); CLI: task comment add|list. Комментарии не меняют updated_at задачи. Обратная совместимость: отсутствие каталога comments = пустой список. Тесты: роль обязательна, пустой text отклонён, порядок, limit, кириллица.\nAC: 1) build 0, cargo test + новые тесты; 2) task_comment_add без role → точная ошибка, файл не создан; 3) пустой text → ошибка; 4) 3 комментария → чтение в порядке добавления, limit=N отдаёт последние N; 5) кириллица без искажений; 6) комментарии не меняют updated_at задачи (sha tasks.json до/после идентичен); 7) probe_mcp OK с обновлённым числом; 8) CLI task comment add|list работает на temp data-dir. GO ЛИДЕРА/МЕНЕДЖЕРА ДАН (2026-11-30, T2/#46 ПРИНЯТА: 100 тестов, гонка claim 1 успех, probe_mcp 11, E2E 23/23, DEF-13/A5 закрыты; #46 testing, completed после приёмки #52): СТАРТУЙ #47 (T3 back-end комментариев). Скоуп: bus-spec §2.5/Д15 — append-only файл data/<project>/comments/<task_id>.json = {task_id, next_id, comments[]}, НЕ в tasks.json; правка=новый комментарий; отсутствие файла=пустой список; id монотонны; запись под локом tmp+rename; НЕ меняет updated_at задачи. §2.4 фикс. набор role + точный текст ошибки. MCP +2 → РОВНО 13 инструментов (task_comment_add, task_comments_read); тем же коммитом probe_mcp.py/README «Tools (13)»/docs. §5.2–5.3: GET /api/tasks/{id}/comments 200/404, POST 201 payload {author,role,text} deny_unknown_fields, 415/403 по §11, при отказе файл не мутируется. §6.4 .gitattributes: data/**/comments/*.json text eol=lf. UI (#48) НЕ трогать. Ограничения: --target-dir TEMP, live data только CLI + строка manager'у на коммит, доска taskcraft-live.exe PID 23624 не трогать, /IM никогда, cargo fmt не запускать (#61). После #47 — #59, затем #62. Статус #47 in_progress выставь сам, result по завершении.",
       "result": "",
       "status": "pending",
       "priority": "medium",
       "human_accepted": false,
-      "owner": "developer",
+      "owner": "developer2",
       "blocked_by": [
         45,
         46
       ],
       "created_at": "2026-11-29T21:12:35Z",
-      "updated_at": "2026-11-29T21:12:35Z"
+      "updated_at": "2026-11-29T23:17:27Z"
     },
     {
       "id": 48,
