@@ -46,8 +46,20 @@ RES_TEXT = "Итог: строка 1\nстрока 2"
 ERR_MEDIA_TYPE = "unsupported media type: Content-Type must be application/json"
 ERR_ORIGIN = "forbidden Origin: only http://127.0.0.1:7878 and http://localhost:7878 are allowed"
 ERR_HOST = "forbidden Host: only 127.0.0.1:7878 and localhost:7878 are allowed"
-# Host-allowlist (§11) фиксирован и не зависит от фактического --port
+# Host-allowlist (§11) с #59/DEF-10 СЛЕДУЕТ за фактическим --port: probe на temp-порту
+# больше не подменяет заголовки на 127.0.0.1:7878 (set_allowlist вызывается в main).
 ALLOWED_HOST = "127.0.0.1:7878"
+
+
+def set_allowlist(port: int) -> None:
+    """Привязать allowlist и точные тексты 403 к фактическому порту сервера (#59/DEF-10)."""
+    global ERR_ORIGIN, ERR_HOST, ALLOWED_HOST
+    ALLOWED_HOST = f"127.0.0.1:{port}"
+    ERR_ORIGIN = (
+        f"forbidden Origin: only http://127.0.0.1:{port} "
+        f"and http://localhost:{port} are allowed"
+    )
+    ERR_HOST = f"forbidden Host: only 127.0.0.1:{port} and localhost:{port} are allowed"
 
 results = []
 
@@ -137,8 +149,13 @@ def parse_response(raw):
     return status, headers, body
 
 
-def build_post(path, body_obj, extra_headers=(), expect_continue=False, host=ALLOWED_HOST):
-    """(head_bytes, body_bytes) POST-запроса; Host по умолчанию из allowlist §11."""
+def build_post(path, body_obj, extra_headers=(), expect_continue=False, host=None):
+    """(head_bytes, body_bytes) POST-запроса; Host по умолчанию — фактический allowlist §11.
+
+    #59/DEF-10: дефолт берётся в момент вызова (ALLOWED_HOST привязан к --port),
+    а не в момент определения функции.
+    """
+    host = host or ALLOWED_HOST
     body = json.dumps(body_obj, ensure_ascii=False).encode("utf-8")
     lines = [
         f"POST {path} HTTP/1.1",
@@ -194,20 +211,27 @@ def main():
         raise SystemExit(f"not found: {exe} (run cargo build --release)")
     port = a.port
 
-    # Safety barrier: refuse to run on live board port (7878) without explicit flag
+    # Safety barrier: refuse to run on live board port (7878) without explicit flag.
+    # DEF-19: барьер — ОТДЕЛЬНЫЙ сигнал, exit code 2 (не 1, которым заканчиваются
+    # проваленные проверки); сообщение уходит в stderr.
     if port == 7878 and not a.allow_live_port:
         # Also check if 7878 is actually in use
         busy_7878 = [r for r in listeners(7878) if r[1].upper() == "LISTENING"]
         in_use = " (PORT IN USE by live board!)" if busy_7878 else ""
-        raise SystemExit(
+        print(
             f"REFUSED: port 7878 is the live board port. Running probe on it may mutate real user data.\n"
-            f"Use --port <other> (e.g. 17879) for safe parallel runs, or --allow-live-port if 7878 is truly free.{in_use}"
+            f"Use --port <other> (e.g. 17879) for safe parallel runs, or --allow-live-port if 7878 is truly free.{in_use}",
+            file=sys.stderr,
         )
+        raise SystemExit(2)
 
     # If allow-live-port given, still check if port is already in use
     busy = [r for r in listeners(port) if r[1].upper() == "LISTENING"]
     if busy:
         raise SystemExit(f"port {port} is already in use: {busy}")
+
+    # #59/DEF-10: allowlist Host/Origin и точные тексты 403 — от фактического порта.
+    set_allowlist(port)
 
     data_dir = Path(tempfile.mkdtemp(prefix="taskcraft-ui-probe-"))
     proc = None
@@ -761,10 +785,25 @@ def main():
         check("security-отказы не мутировали tasks.json (sha256)",
               hashlib.sha256(wfile.read_bytes()).hexdigest() == sha_before)
         st, t, _ = post_json(port, "/api/tasks", {"project": "w", "subject": "s"},
-                             extra_headers=["Origin: http://localhost:7878"],
-                             host="localhost:7878")
-        check("разрешённые Origin+Host (localhost:7878) -> 200",
+                             extra_headers=[f"Origin: http://localhost:{port}"],
+                             host=f"localhost:{port}")
+        check(f"разрешённые Origin+Host (localhost:{port}) -> 200",
               st == 200 and t.get("subject") == "s", (st, t))
+        # #59/DEF-10: allowlist вычисляется из фактического --port, поэтому заголовки
+        # дефолтного порта на temp-сервере теперь ЧУЖИЕ (раньше probe на 7879 проходил
+        # только благодаря подмене Host на 127.0.0.1:7878).
+        if port != 7878:
+            st, t, _ = post_json(port, "/api/tasks", {"project": "w", "subject": "s2"},
+                                 host="127.0.0.1:7878")
+            check("DEF-10: Host:127.0.0.1:7878 на temp-порту -> 403, текст называет фактический порт",
+                  st == 403 and t == {"error": ERR_HOST} and str(port) in (t or {}).get("error", ""),
+                  (st, t))
+            st, t, _ = post_json(port, "/api/tasks", {"project": "w", "subject": "s3"},
+                                 extra_headers=["Origin: http://127.0.0.1:7878"])
+            check("DEF-10: Origin:7878 при своем Host на temp-порту -> 403",
+                  st == 403 and t == {"error": ERR_ORIGIN}, (st, t))
+            st, _, body = http("GET", "/api/projects", port)
+            check("DEF-10: read-маршруты не зависят от allowlist (GET -> 200)", st == 200, (st, body[:60]))
 
         # транспорт (a): тело >1 КБ, кириллица, UTF-8 байты
         long_desc = "длинное описание — кириллица " * 100  # >4 КБ в UTF-8

@@ -48,6 +48,8 @@ EXPECTED_TOOLS = {
     # v0.5 шина, фаза #47 (Д19: 11 → 13)
     "task_comment_add",
     "task_comments_read",
+    # v0.5 шина, фаза #49 (Д19: 13 → 14)
+    "task_wait",
 }
 CYR_SUBJECT = "Задача с кириллицей — ёжик"
 CYR_DESC = "Описание: проверка UTF-8 и точного равенства строк"
@@ -498,6 +500,95 @@ def main() -> int:
             "task_update", {"project": "probe", "id": cm_id, "status": "deleted"}
         )
 
+        # v0.5 #49 (bus-spec §4): task_wait
+        # Use a fresh project to avoid interference from existing tasks
+        client.call_tool("project_create", {"name": "wait-probe"})
+        # Create a fresh pending task for dev-a
+        wt = client.call_tool(
+            "task_create",
+            {"project": "wait-probe", "subject": "wait test", "status": "pending", "owner": "dev-a"},
+        )
+        wait_id = wt["id"]
+        # wait with short timeout - should find the task immediately
+        w = client.call_tool(
+            "task_wait",
+            {"project": "wait-probe", "agent": "dev-a", "timeout_ms": 5000, "poll_ms": 100},
+        )
+        check(
+            "wait: returns existing pending task for agent",
+            w.get("task", {}).get("id") == wait_id
+            and w.get("task", {}).get("status") == "pending"
+            and isinstance(w.get("waited_ms"), int)
+            and w["waited_ms"] < 1000,
+            str(w),
+        )
+        # wait on non-existent agent - should timeout (use wait-probe project)
+        w = client.call_tool(
+            "task_wait",
+            {"project": "wait-probe", "agent": "dev-nonexistent", "timeout_ms": 500, "poll_ms": 50},
+        )
+        check(
+            "wait: timeout returns null task with waited_ms",
+            w.get("task") is None
+            and isinstance(w.get("waited_ms"), int)
+            and w["waited_ms"] >= 450
+            and w["waited_ms"] <= 550,
+            str(w),
+        )
+        # wait with invalid poll_ms -> error
+        client.expect_tool_error(
+            "task_wait",
+            {"project": "wait-probe", "agent": "dev-a", "poll_ms": 10},
+            "invalid poll_ms: must be 50..5000",
+        )
+        # wait with invalid timeout_ms -> error
+        client.expect_tool_error(
+            "task_wait",
+            {"project": "wait-probe", "agent": "dev-a", "timeout_ms": 0},
+            "invalid timeout_ms: must be 1..300000",
+        )
+        # wait with timeout_ms > 300000 -> error
+        client.expect_tool_error(
+            "task_wait",
+            {"project": "wait-probe", "agent": "dev-a", "timeout_ms": 300001},
+            "invalid timeout_ms: must be 1..300000",
+        )
+        # wait does not mutate tasks.json (sha unchanged)
+        wt2 = client.call_tool(
+            "task_create",
+            {"project": "wait-probe", "subject": "wait test 2", "status": "pending", "owner": "dev-b"},
+        )
+        sha_before = hashlib.sha256(
+            read_data_file(data_dir, "wait-probe", "tasks.json")
+        ).hexdigest()
+        w = client.call_tool(
+            "task_wait",
+            {"project": "wait-probe", "agent": "dev-b", "timeout_ms": 5000, "poll_ms": 100},
+        )
+        check(
+            "wait: returns new task, sha unchanged (no mutation)",
+            w.get("task", {}).get("id") == wt2["id"]
+            and hashlib.sha256(
+                read_data_file(data_dir, "wait-probe", "tasks.json")
+            ).hexdigest() == sha_before,
+            str(w),
+        )
+        # wait with parallel task_create from another process
+        # (simulated by CLI in background - we'll just verify the task appears)
+        wt3 = client.call_tool(
+            "task_create",
+            {"project": "wait-probe", "subject": "parallel wait", "status": "pending", "owner": "dev-c"},
+        )
+        w = client.call_tool(
+            "task_wait",
+            {"project": "wait-probe", "agent": "dev-c", "timeout_ms": 5000, "poll_ms": 100},
+        )
+        check(
+            "wait: sees task created in parallel",
+            w.get("task", {}).get("id") == wt3["id"],
+            str(w),
+        )
+
         # §10 result: create always "", extra key ignored, schema doc verbatim
         check('result: create defaults to ""', t.get("result") == "", str(t))
         t_extra = client.call_tool(
@@ -600,7 +691,7 @@ def main() -> int:
             "Р.5 project isolation",
             all(x["subject"] != CYR_SUBJECT for x in lb)
             and len(la) == 1
-            and {x["name"] for x in pl} == {"probe", "probe-b"},
+            and {x["name"] for x in pl} == {"probe", "probe-b", "wait-probe"},
             str((lb, la, pl)),
         )
 

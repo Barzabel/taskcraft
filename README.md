@@ -104,7 +104,7 @@ taskcraft-cli mcp
 
 Newline-delimited JSON-RPC over stdio; stdout carries protocol only, logs go to stderr; clean exit on stdin EOF. Built on [rmcp](https://crates.io/crates/rmcp).
 
-**Tools (13):** `project_list`, `project_create`, `task_create`, `task_update`, `task_list`, `task_get`, `journal_append`, `journal_read`, `task_claim`, `task_release`, `task_next`, `task_comment_add`, `task_comments_read`.
+**Tools (14):** `project_list`, `project_create`, `task_create`, `task_update`, `task_list`, `task_get`, `journal_append`, `journal_read`, `task_claim`, `task_release`, `task_next`, `task_wait`, `task_comment_add`, `task_comments_read`.
 
 Success: `isError: false`, `structuredContent` + same JSON in `content[0].text`. Domain errors: `isError: true` with actionable messages. Invalid arguments: JSON-RPC `-32602`.
 

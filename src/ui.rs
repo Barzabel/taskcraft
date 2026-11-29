@@ -10,8 +10,11 @@
 //!   POST /api/tasks/{id}/accept?project=<n>    -> set/unset human_accepted (completed only)
 //!   POST /api/tasks/{id}/status?project=<n>    -> manual status change (payload {status, owner?})
 //! Write security (checked BEFORE the payload is parsed): Content-Type must be
-//! application/json (else 415); Origin (if present) and Host must be
-//! 127.0.0.1:7878 / localhost:7878 (else 403). Rejected requests never mutate files.
+//! application/json (else 415); Origin (if present) and Host must match the ACTUAL
+//! bind port — `127.0.0.1:<port>` / `localhost:<port>` (else 403). Since #59/DEF-10
+//! the allowlist is derived from `--port`, not hardcoded to 7878, so an independent
+//! UI acceptance run on a temp port needs no header spoofing. Rejected requests
+//! never mutate files.
 //!   404/500 -> {"error": "<text>"}; anything but GET/POST-on-write-routes -> 405.
 
 use serde::{Deserialize, Serialize};
@@ -28,11 +31,17 @@ const MAX_HEAD_BYTES: usize = 16 * 1024;
 
 /// Exact §11 write-security and validation error texts (tests/probes assert them).
 const ERR_MEDIA_TYPE: &str = "unsupported media type: Content-Type must be application/json";
-const ERR_ORIGIN: &str =
-    "forbidden Origin: only http://127.0.0.1:7878 and http://localhost:7878 are allowed";
-const ERR_HOST: &str =
-    "forbidden Host: only 127.0.0.1:7878 and localhost:7878 are allowed";
 const ERR_EMPTY_OWNER: &str = "transfer owner must not be empty";
+
+/// §11 Origin/Host allowlist texts, parameterised by the ACTUAL bind port (#59/DEF-10).
+/// For the default port the wording is byte-identical to the previous constants.
+fn err_origin(port: u16) -> String {
+    format!("forbidden Origin: only http://127.0.0.1:{port} and http://localhost:{port} are allowed")
+}
+
+fn err_host(port: u16) -> String {
+    format!("forbidden Host: only 127.0.0.1:{port} and localhost:{port} are allowed")
+}
 
 #[derive(Serialize)]
 struct ProjectWithCount {
@@ -56,7 +65,7 @@ pub async fn serve(store: Store, port: u16) -> anyhow::Result<()> {
                 let (stream, _) = accepted?;
                 let store = store.clone();
                 tokio::spawn(async move {
-                    if let Err(e) = handle_conn(stream, store).await {
+                    if let Err(e) = handle_conn(stream, store, port).await {
                         eprintln!("taskcraft ui: connection error: {e}");
                     }
                 });
@@ -72,13 +81,20 @@ struct Request {
     /// Header names lowercased, values trimmed; duplicates preserved in order.
     headers: Vec<(String, String)>,
     body: Vec<u8>,
+    /// Port this request arrived on — NOT parsed from the wire, set by `read_request`
+    /// from the listener. Drives the §11 Host/Origin allowlist (#59/DEF-10).
+    server_port: u16,
 }
 
 /// Idle/hanging clients are dropped after READ_TIMEOUT; every connection is
 /// served in its own spawned task, so one hanging client never blocks others.
 const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
-async fn read_request<R, W>(reader: &mut BufReader<R>, writer: &mut W) -> anyhow::Result<Request>
+async fn read_request<R, W>(
+    reader: &mut BufReader<R>,
+    writer: &mut W,
+    server_port: u16,
+) -> anyhow::Result<Request>
 where
     R: tokio::io::AsyncRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin,
@@ -154,6 +170,7 @@ where
         query,
         headers,
         body,
+        server_port,
     })
 }
 
@@ -340,7 +357,9 @@ fn header_value<'a>(req: &'a Request, name: &str) -> Option<&'a str> {
 
 /// §11 write security, checked BEFORE payload parsing: media type (415), then
 /// Origin if present (403), then Host (403). Rejections never touch the store.
+/// The allowlist is derived from the port the request arrived on (#59/DEF-10).
 fn write_security(req: &Request) -> Option<Vec<u8>> {
+    let port = req.server_port;
     let media = header_value(req, "content-type")
         .unwrap_or("")
         .split(';')
@@ -352,13 +371,16 @@ fn write_security(req: &Request) -> Option<Vec<u8>> {
         return Some(json_response(415, &error_body(ERR_MEDIA_TYPE)));
     }
     if let Some(origin) = header_value(req, "origin") {
-        if origin != "http://127.0.0.1:7878" && origin != "http://localhost:7878" {
-            return Some(json_response(403, &error_body(ERR_ORIGIN)));
+        if origin != format!("http://127.0.0.1:{port}") && origin != format!("http://localhost:{port}")
+        {
+            return Some(json_response(403, &error_body(&err_origin(port))));
         }
     }
-    match header_value(req, "host") {
-        Some("127.0.0.1:7878") | Some("localhost:7878") => None,
-        _ => Some(json_response(403, &error_body(ERR_HOST))),
+    let host = header_value(req, "host").unwrap_or("");
+    if host == format!("127.0.0.1:{port}") || host == format!("localhost:{port}") {
+        None
+    } else {
+        Some(json_response(403, &error_body(&err_host(port))))
     }
 }
 
@@ -605,10 +627,11 @@ fn route(req: &Request, store: &Store) -> Vec<u8> {
     }
 }
 
-async fn handle_conn(stream: TcpStream, store: Store) -> anyhow::Result<()> {
+async fn handle_conn(stream: TcpStream, store: Store, port: u16) -> anyhow::Result<()> {
     let (rd, mut wr) = stream.into_split();
     let mut reader = BufReader::new(rd);
-    let req = tokio::time::timeout(READ_TIMEOUT, read_request(&mut reader, &mut wr)).await??;
+    let req =
+        tokio::time::timeout(READ_TIMEOUT, read_request(&mut reader, &mut wr, port)).await??;
     let response = route(&req, &store);
     wr.write_all(&response).await?;
     wr.flush().await?;
@@ -620,6 +643,11 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
+    /// Bind port used by the test helpers: the default one, so the existing
+    /// Host/Origin fixtures (`127.0.0.1:7878`) stay valid. #59 is covered by
+    /// `security_allowlist_follows_the_bind_port` below.
+    const TEST_PORT: u16 = DEFAULT_PORT;
+
     fn req(method: &str, path: &str, query: &str) -> Request {
         Request {
             method: method.into(),
@@ -627,6 +655,7 @@ mod tests {
             query: query.into(),
             headers: Vec::new(),
             body: Vec::new(),
+            server_port: TEST_PORT,
         }
     }
 
@@ -650,6 +679,7 @@ mod tests {
                 .map(|(k, v)| (k.to_ascii_lowercase(), v.to_string()))
                 .collect(),
             body: body.to_vec(),
+            server_port: TEST_PORT,
         }
     }
 
@@ -908,6 +938,79 @@ mod tests {
         assert_eq!(status, 400);
     }
 
+    /// #59/DEF-10: the Host/Origin allowlist is derived from the ACTUAL bind port, so an
+    /// independent probe on a temp port passes WITHOUT spoofing `127.0.0.1:7878`, while a
+    /// request carrying the default-port headers against a temp-port server is rejected.
+    #[test]
+    fn security_allowlist_follows_the_bind_port() {
+        let (_dir, store) = write_store();
+        let body =
+            serde_json::to_vec(&serde_json::json!({"project": "p", "subject": "x"})).unwrap();
+
+        fn on_port(port: u16, headers: &[(&str, &str)], body: &[u8]) -> Request {
+            let mut r = write_req("/api/tasks", "", headers, body);
+            r.server_port = port;
+            r
+        }
+
+        // свой порт принимается без подмены заголовков
+        let r = on_port(
+            7919,
+            &[("content-type", "application/json"), ("host", "127.0.0.1:7919")],
+            &body,
+        );
+        assert_eq!(resp_parts(&route(&r, &store)).0, 200);
+
+        // localhost-вариант своего порта и совпадающий Origin — тоже
+        let r = on_port(
+            7919,
+            &[
+                ("content-type", "application/json"),
+                ("host", "localhost:7919"),
+                ("origin", "http://localhost:7919"),
+            ],
+            &body,
+        );
+        assert_eq!(resp_parts(&route(&r, &store)).0, 200);
+
+        // заголовок дефолтного порта на сервере 7919 — чужой, текст называет фактический порт
+        let r = on_port(
+            7919,
+            &[("content-type", "application/json"), ("host", "127.0.0.1:7878")],
+            &body,
+        );
+        let (status, _, v) = resp_parts(&route(&r, &store));
+        assert_eq!(
+            (status, v["error"].as_str()),
+            (403, Some(err_host(7919).as_str()))
+        );
+
+        let r = on_port(
+            7919,
+            &[
+                ("content-type", "application/json"),
+                ("host", "127.0.0.1:7919"),
+                ("origin", "http://127.0.0.1:7878"),
+            ],
+            &body,
+        );
+        let (status, _, v) = resp_parts(&route(&r, &store));
+        assert_eq!(
+            (status, v["error"].as_str()),
+            (403, Some(err_origin(7919).as_str()))
+        );
+
+        // для дефолтного порта тексты байт-в-байт прежние (обратная совместимость §11)
+        assert_eq!(
+            err_host(DEFAULT_PORT),
+            "forbidden Host: only 127.0.0.1:7878 and localhost:7878 are allowed"
+        );
+        assert_eq!(
+            err_origin(DEFAULT_PORT),
+            "forbidden Origin: only http://127.0.0.1:7878 and http://localhost:7878 are allowed"
+        );
+    }
+
     #[test]
     fn write_security_415_403_without_mutation() {
         let (dir, store) = write_store();
@@ -939,7 +1042,10 @@ mod tests {
             &body,
         );
         let (status, _, v) = resp_parts(&route(&r, &store));
-        assert_eq!((status, v["error"].as_str()), (403, Some(ERR_ORIGIN)));
+        assert_eq!(
+            (status, v["error"].as_str()),
+            (403, Some(err_origin(TEST_PORT).as_str()))
+        );
         // foreign Host -> 403
         let r = write_req(
             "/api/tasks",
@@ -948,11 +1054,17 @@ mod tests {
             &body,
         );
         let (status, _, v) = resp_parts(&route(&r, &store));
-        assert_eq!((status, v["error"].as_str()), (403, Some(ERR_HOST)));
+        assert_eq!(
+            (status, v["error"].as_str()),
+            (403, Some(err_host(TEST_PORT).as_str()))
+        );
         // missing Host -> 403
         let r = write_req("/api/tasks", "", &[("content-type", "application/json")], &body);
         let (status, _, v) = resp_parts(&route(&r, &store));
-        assert_eq!((status, v["error"].as_str()), (403, Some(ERR_HOST)));
+        assert_eq!(
+            (status, v["error"].as_str()),
+            (403, Some(err_host(TEST_PORT).as_str()))
+        );
         // security checks run before payload parsing: bad CT + bad JSON still 415
         let r = write_req("/api/tasks", "", &[("host", "127.0.0.1:7878")], b"{ nope");
         let (status, _, _) = resp_parts(&route(&r, &store));
