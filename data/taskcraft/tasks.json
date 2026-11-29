@@ -1,6 +1,6 @@
 {
   "project": "taskcraft",
-  "next_id": 44,
+  "next_id": 53,
   "tasks": [
     {
       "id": 1,
@@ -572,7 +572,7 @@
       "id": 41,
       "project": "taskcraft",
       "subject": "Комментарии к таскам: человек + агент, с указанием роли автора",
-      "description": "Запрос юзера 2026-11-30: «чтобы можно было писать комменты (и человек и агент — в комменте должна быть роль)». Комментарии к таскам taskcraft: обсуждение/уточнения/промежуточные отчёты в отличие от result (финальный итог исполнителя). Требования юзера: писать может и человек (через UI доски), и агент (через MCP/CLI); в каждом комментарии видна роль автора (например: человек / leader / manager / analyst / designer / developer / tester). Скоуп проработать analyst'у: модель хранения (отдельный файл comments или поле в tasks.json — решить по спеке, atomic/lock как у Store), контракт (author, role, text, created_at; порядок; правка/удаление — нужно ли), MCP-инструменты (task_comment_add / task_comments_read? число инструментов изменится — учесть в спеке и probe), CLI-подкоманды, UI (лента комментариев в drawer + форма ввода для человека, роль автора бейджем), права (агент пишет от своей роли; человек — «человек»), обратная совместимость старых файлов. Связь: result §10 (финальный итог), HITL §11 (human_accepted), UI-редактирование v0.2. При реализации: TDD, probe-регрессия, write-маршруты по §11-паттерну (security 415/403, strict payload), доска 127.0.0.1.",
+      "description": "Запрос юзера 2026-11-30: «чтобы можно было писать комменты (и человек и агент — в комменте должна быть роль)». Комментарии к таскам taskcraft: обсуждение/уточнения/промежуточные отчёты в отличие от result (финальный итог исполнителя). Требования юзера: писать может и человек (через UI доски), и агент (через MCP/CLI); в каждом комментарии видна роль автора (например: человек / leader / manager / analyst / designer / developer / tester). Скоуп проработать analyst'у: модель хранения (отдельный файл comments или поле в tasks.json — решить по спеке, atomic/lock как у Store), контракт (author, role, text, created_at; порядок; правка/удаление — нужно ли), MCP-инструменты (task_comment_add / task_comments_read? число инструментов изменится — учесть в спеке и probe), CLI-подкоманды, UI (лента комментариев в drawer + форма ввода для человека, роль автора бейджем), права (агент пишет от своей роли; человек — «человек»), обратная совместимость старых файлов. Связь: result §10 (финальный итог), HITL §11 (human_accepted), UI-редактирование v0.2. При реализации: TDD, probe-регрессия, write-маршруты по §11-паттерну (security 415/403, strict payload), доска 127.0.0.1. ВКЛЮЧЕНА в umbrella #42 [BUS]: back-end = #47 (T3), UI = #48 (T4), blocked_by T1/T2. Отдельная реализация не дублируется — закрытие через T3+T4.",
       "result": "",
       "status": "backlog",
       "priority": "medium",
@@ -580,7 +580,7 @@
       "owner": null,
       "blocked_by": [],
       "created_at": "2026-11-29T21:07:14Z",
-      "updated_at": "2026-11-29T21:07:14Z"
+      "updated_at": "2026-11-29T21:12:35Z"
     },
     {
       "id": 42,
@@ -601,14 +601,159 @@
       "project": "taskcraft",
       "subject": "[BUS] Проработка vision taskcraft-шины: анализ архитектуры + нарезка тасок под umbrella",
       "description": "Проработка vision юзера (umbrella [BUS], id будет сообщён лидером): taskcraft как шина координации нескольких независимых агент-серверов, MCP-first. Дословно юзер: «MCP предпочтительнее (представь что потом несколько отдельных серверов запущены с разными агентами и общаться они будут через шину - это приложение, и менеджер им через нее ставит задачи и они ее подхватывают) - отдай аналитику в проработку пусть нарежет тасок под общей старей». ЗАДАЧА analyst: (1) анализ архитектуры: независимые агент-процессы как MCP-клиенты taskcraft (stdio на процесс или сетевой транспорт — варианты, плюсы/минусы); постановка задач менеджером через шину и подхват агентами (claim/owner, статусы, опрос/уведомления — как агент узнаёт о новой задаче без push); комментарии/общение через шину с ролью автора (#41 — первая фича); конкурентный доступ (lock+atomic уже есть, parallel-probe зелёный); что меняется в спеке storage-and-tools-spec (новые инструменты MCP, число инструментов, CLI, UI-лента комментариев). (2) НАРЕЗАТАСOK под umbrella: список тасок с subject, полным description, ролью-исполнителем, blocked_by-зависимостями, бинарными AC каждой; порядок реализации; #41 включить как кандидата. (3) Риски и открытые вопросы юзеру. ФОРМАТ СДАЧИ: analyst read-only (нет shell/MCP) — полный текст нарезки сообщением ЛИДЕРУ (to leader), лидер создаёт таски в трекере через CLI и коммитит. Источник правды по текущему трекеру: docs/storage-and-tools-spec.md (§8.1 import/export, §10 result, §11 HITL), data/taskcraft/tasks.json (чтение read_file). Контекст дефекта MCP in-process: прогон #34, баг-репорт C:\\Users\\109\\.qwen\\product-teams\\taskcraft\\bugreport-mcp.md (если существует). Не трогать файлы, не коммитить.",
+      "result": "Проработка сдана 2026-11-30 (analyst, particle-1:free). Полный пакет (источник правды): C:\\Users\\109\\.qwen\\product-teams\\taskcraft\\bus-analysis.md — архитектурный анализ на фактах (stdio-MCP работает у независимых процессов; spawnTeammate 0.29.1 не прокидывает mcpServers; qwen serve тоже), рекомендация: stdio-first + claim-модель (task_claim/next/release) + long-poll task_wait + lease/heartbeat, комментарии отдельным файлом comments/<task_id>.json с author_role. Нарезка T1–T8 создана лидером: T1=#45, T2=#46, T3=#47, T4=#48, T5=#49, T6=#50, T7=#51, T8=#52. Граф: T1→T2→{T3→T4, T5, T6}→T7→T8. Инструменты MCP 8→15 по шагам. #41 включена как T3+T4. Риск R1: шина НЕ закрывает AC 2b прогона #34 (in-process тиммейты остаются без MCP до фикса рантайма). Q1–Q7 приняты по рекомендации analyst'а (юзер делегировал): stdio-first, python-раннер POC, свободный claim+флаг, long-poll, append-only, lease 10 мин, localhost.",
+      "status": "completed",
+      "priority": "medium",
+      "human_accepted": false,
+      "owner": "analyst",
+      "blocked_by": [],
+      "created_at": "2026-11-29T21:09:52Z",
+      "updated_at": "2026-11-29T21:12:35Z"
+    },
+    {
+      "id": 44,
+      "project": "taskcraft",
+      "subject": "[PT#34] Блокер-хвост: MCP taskcraft не экспонируется in-process тиммейтам (Qwen Code 0.29.1)",
+      "description": "БЛОКЕР-ХВОСТ трекер-таски #34 «Полный переход продуктовой группы на taskcraft» (решение юзера Q3: MCP обязателен, один CLI-fallback переход НЕ закрывает — нужен либо рабочий MCP у ролей, либо зафиксированный блокер-хвост + bug-report).\n\nФАКТ (проверено developer2, 2026-11-29/30, Qwen Code 0.29.1, команда pt-taskcraft, backendType in-process):\n1) Конфиги ролей корректны: mcpServers.taskcraft (stdio, taskcraft-cli.exe mcp, env TASKCRAFT_DATA_DIR) + ТОЧНЫЕ имена mcp__taskcraft__* в tools: присутствуют во всех 6 определениях ~/.qwen/agents/{analyst,designer,developer,developer-free,tester,manager}.md.\n2) Сервер исправен: прямой stdio-пробой (python+subprocess, TEMP data-dir) — initialize -> taskcraft 0.1.0; tools/list -> 8 инструментов (journal_append, journal_read, project_create, project_list, task_create, task_get, task_list, task_update); tools/call project_list -> {\"content\":[{\"type\":\"text\",\"text\":\"[]\"}],\"isError\":false}; exit 0.\n3) У тиммейта инструментов mcp__* НЕТ вовсе: сессия developer2 (agentType=developer) — только нативные read_file/write_file/edit/grep_search/glob/run_shell_command/skill + инжектированные team-инструменты; отсутствуют даже mcp__ast-index и mcp__context7, объявленные и в user-level ~/.qwen/settings.json, и точными именами в tools developer.md.\n4) Механизм (код бандла 0.29.1, chunks/chunk-RRL3IGYS.js): путь спавна in-process тиммейта (spawnTeammate @3441904, конфиг @~3444100) берёт из определения ТОЛЬКО promptConfig.systemPrompt, modelConfig.model, runConfig, toolConfig — subagentConfig.mcpServers в spawnConfig не передаётся и per-agent ToolRegistry не создаётся; вхождений \"mcpServers\" в регионе 3.40M-3.52M — 0. Per-agent MCP поддерживается только в пути сабагентов createAgentHeadless (@4038780 serializeSubagent пишет mcpServers; @4041635 \"per-agent ToolRegistry\"). Смежный путь resolveTurnPersona (chunks/chunk-52F7VAGU.js@83964) также возвращает только {instructions, model}. Для extension-агентов mcpServers явно отклоняется: chunks/chunk-E46VNFZM.js@25907 rejectFields([...,\"mcpServers\",...]).\n5) Обход через user-level ~/.qwen/settings.json -> mcpServers НЕ работает (п.3: сессионные MCP-серверы тиммейту тоже не передаются). settings.json не правили.\n\nПОЛНЫЙ БАГ-РЕПОРТ (repro, ожидание/факт, код-доказательства, предлагаемый фикс, обход, таблица «роль -> MCP/shell»): C:\\Users\\109\\.qwen\\product-teams\\taskcraft\\bug-mcp-teammates-0.29.1.md\n\nЧТО ЗАКРЫВАЕТ ЭТУ ТАСКУ (любой из вариантов):\nA) Фикс рантайма Qwen Code: in-process тиммейт поднимает per-agent mcpServers из определения роли (и/или наследует сессионные MCP-клиенты). Проверка: probe-спавн роли -> в инвентаре есть mcp__taskcraft__task_list И живой вызов возвращает данные проекта taskcraft.\nB) Подтверждение, что дефект снят новой версией Qwen Code: та же проверка на новой версии, номер версии + вывод вызова в result.\nC) Решение юзера/лидера о смене транспорта (например, роли работают только через CLI, MCP-требование снято явно) — с записью решения в result и правкой SKILL.md.\n\nДЕЙСТВУЮЩИЙ ОБХОД (пока блокер открыт): CLI B:\\code\\taskcraft\\target\\release\\taskcraft-cli.exe --data-dir B:\\code\\taskcraft\\data task list|get|create|update <project> ... (длинная кириллица — python+subprocess со списком аргументов, UTF-8). Роли с shell: developer, developer-free, tester, manager (shell выдан только под taskcraft-cli и read-only команды), лидер. Роли БЕЗ shell и БЕЗ MCP: analyst, designer — таску не берут, сообщают manager'у, итог передают текстом (фиксирует роль с shell или лидер).\n\nВЛИЯНИЕ НА AC #34: AC 1 (MCP у роли), AC 2a (проверенный путь для каждой из 6 ролей), AC 2b (нет роли «ни MCP, ни shell» — сейчас таких три: analyst, designer, manager до выдачи shell) не закрываются без пункта A/B/C. Смежная старая таска: #1 «Расследовать per-agent MCP chrome-devtools» — тот же класс дефекта per-agent mcpServers.\n\nПРОВЕРКА, КОТОРАЯ ЕЩЁ НЕ ВЫПОЛНЕНА (нужен лидер): probe-спавн developer-типа ПОСЛЕ правки tools (точные имена mcp__taskcraft__* дописаны 2026-11-29 23:53) — гипотеза «allowlist фильтровал инструменты по неточному имени mcp__taskcraft» не опровергнута: сессия developer2 стартовала ДО этой правки. Если probe покажет mcp__taskcraft__* — блокер снимается вариантом A без фикса рантайма.",
+      "result": "",
+      "status": "backlog",
+      "priority": "high",
+      "human_accepted": false,
+      "owner": "leader",
+      "blocked_by": [],
+      "created_at": "2026-11-29T21:10:59Z",
+      "updated_at": "2026-11-29T21:10:59Z"
+    },
+    {
+      "id": 45,
+      "project": "taskcraft",
+      "subject": "[BUS] Спека шины v0.5: транспорт, идентичность, claim-контракт, доставка событий",
+      "description": "Спроектировать шину taskcraft v0.5 под umbrella #42 ДО кода. Зафиксировать в docs/bus-spec.md: (1) транспорт — stdio-first (обоснование: работает у независимых процессов, доказано пробой) + второй режим mcp --listen 127.0.0.1:<port> как задел, decision-таблица плюсов/минусов; (2) модель идентичности агента (role, agent_id, claimed_by, claimed_at, lease) и key order в tasks.json; (3) claim-контракт: task_claim (pending→in_progress + claimed_by, отказ если уже claimed), task_next (выбрать следующую доступную задачу с учётом blocked_by), task_release (снять claim, вернуть в pending); точные тексты ошибок в стиле §2; (4) доставка: task_wait(project, agent, timeout_ms) long-poll, правило таймаута; (5) новый тул-сюрфейс: полный список инструментов и НОВОЕ число (было 8); (6) обратная совместимость старых tasks.json (serde default), влияние на MCP/CLI/UI/API; (7) обновление storage-and-tools-spec.md дельтой §12. Файлы пишет лидер по тексту analyst (read-only). Полный анализ: C:\\Users\\109\\.qwen\\product-teams\\taskcraft\\bus-analysis.md. Решения по вопросам (юзер делегировал лидеру 2026-11-30, приняты по рекомендации analyst'а): Q1 stdio-first, демон вторым шагом; Q2 (а) собственный лёгкий python MCP-раннер для POC (headless Qwen/внешние CLI — позже); Q3 свободный атомарный claim + опция «только после назначения owner» флагом; Q4 long-poll task_wait; Q5 комментарии append-only (правка = новый комментарий); Q6 lease 10 мин по умолчанию; Q7 только localhost, один data-dir.\nAC: 1) docs/bus-spec.md существует и содержит 7 разделов; 2) явно названо новое число MCP-инструментов и полный список; 3) claim/release/next/wait — таблица «состояние до → после → код ошибки»; 4) зафиксирован key order Task с новыми полями; 5) раздел «обратная совместимость: старый tasks.json без новых полей читается»; 6) дельта §12 в storage-and-tools-spec.md до начала кодирования.",
       "result": "",
       "status": "in_progress",
       "priority": "medium",
       "human_accepted": false,
       "owner": "analyst",
       "blocked_by": [],
-      "created_at": "2026-11-29T21:09:52Z",
-      "updated_at": "2026-11-29T21:09:52Z"
+      "created_at": "2026-11-29T21:12:35Z",
+      "updated_at": "2026-11-29T21:12:35Z"
+    },
+    {
+      "id": 46,
+      "project": "taskcraft",
+      "subject": "[BUS] claim/next/release: атомарный захват задач агентом (store + MCP + CLI)",
+      "description": "Реализовать по §12: поля Task claimed_by: Option<String>, claimed_at: Option<String> (serde default, key order после owner), методы store task_claim(project,id,agent)/task_release/task_next(project,agent,role?) — все под существующим локом каталога, одна атомарная запись; правила: claim только из pending; повторный claim тем же агентом — no-op без смены updated_at; claim чужой задачи → «task #N already claimed by '<agent>'»; release снимает claimed_*, возвращает pending; task_next пропускает задачи с непустым blocked_by и claimed_*. MCP: 3 новых инструмента с inputSchema и doc-комментариями; CLI: task claim/release/next с флагами --agent; обновить probe_mcp.py (ожидаемое число инструментов) и README. Тесты: race двух claim (один успех, один отказ), no-op, release, next с blocked_by, старый файл без полей. Спека: docs/bus-spec.md + bus-analysis.md (путь в T1).\nAC: 1) cargo build --release = 0, cargo test зелёные + ≥6 новых тестов; 2) 2 одновременных claim одной задачи → ровно 1 успех, второй получает точный текст ошибки, tasks.json валиден; 3) task_next не отдаёт задачу с непустым blocked_by и уже claimed; 4) release возвращает pending и чистит оба поля; 5) старый tasks.json без claimed_* читается без ошибок; 6) probe_mcp PROBE OK с новым числом, probe_parallel PARALLEL OK; 7) README/спека содержат CLI-примеры; 8) коммит локальный без push.",
+      "result": "",
+      "status": "pending",
+      "priority": "medium",
+      "human_accepted": false,
+      "owner": "developer",
+      "blocked_by": [
+        45
+      ],
+      "created_at": "2026-11-29T21:12:35Z",
+      "updated_at": "2026-11-29T21:12:35Z"
+    },
+    {
+      "id": 47,
+      "project": "taskcraft",
+      "subject": "[BUS] Комментарии к задачам (#41): back-end — модель, MCP, CLI",
+      "description": "Реализовать #41 в back-end части по §12: комментарий = {task_id, author, role, text, created_at}, хранение отдельным файлом comments/<task_id>.json (не в tasks.json), запись под тем же локом каталога, append-only + атомарный rename; контракт: author свободная строка, role из фиксированного набора (человек/leader/manager/analyst/designer/developer/tester/agent/system), text непустой, created_at UTC; правка/удаление не поддерживаются (append-only, решение Q5). MCP: task_comment_add, task_comments_read (порядок по created_at, limit); CLI: task comment add|list. Комментарии не меняют updated_at задачи. Обратная совместимость: отсутствие каталога comments = пустой список. Тесты: роль обязательна, пустой text отклонён, порядок, limit, кириллица.\nAC: 1) build 0, cargo test + новые тесты; 2) task_comment_add без role → точная ошибка, файл не создан; 3) пустой text → ошибка; 4) 3 комментария → чтение в порядке добавления, limit=N отдаёт последние N; 5) кириллица без искажений; 6) комментарии не меняют updated_at задачи (sha tasks.json до/после идентичен); 7) probe_mcp OK с обновлённым числом; 8) CLI task comment add|list работает на temp data-dir.",
+      "result": "",
+      "status": "pending",
+      "priority": "medium",
+      "human_accepted": false,
+      "owner": "developer",
+      "blocked_by": [
+        45,
+        46
+      ],
+      "created_at": "2026-11-29T21:12:35Z",
+      "updated_at": "2026-11-29T21:12:35Z"
+    },
+    {
+      "id": 48,
+      "project": "taskcraft",
+      "subject": "[BUS] Комментарии (#41): UI-лента в drawer + форма ввода для человека",
+      "description": "По docs/ui-spec.md-конвенции: лента комментариев в drawer задачи (после result), бейдж роли автора нейтральным чипом в graphite-системе, pre-wrap, время в существующем формате; форма ввода для человека (textarea + кнопка), авторизация не нужна (человек = роль «человек»), security write-маршрута строго по §11-паттерну (Content-Type 415, Origin/Host 403, deny_unknown_fields). Новый маршрут POST /api/tasks/{id}/comments — единственный; прочие 404/405. Обновить probe_ui.py. UI-спеку даёт designer (free) до кода; питфаль sccache include_str! — пересборка без wrapper + байт-проверка.\nAC: 1) в drawer у задачи с комментариями видна лента (порядок, роль бейджем, pre-wrap); 2) у задачи без комментариев секция скрыта; 3) форма добавляет комментарий, лента обновляется без перезагрузки; 4) POST без Content-Type → 415, чужой Origin → 403, лишнее поле → 400, файл не мутирован; 5) probe_ui UI PROBE OK (регрессия v0.4 не сломана); 6) доска 127.0.0.1:7878 работает, прежние 3 write-маршрута не изменились.",
+      "result": "",
+      "status": "pending",
+      "priority": "medium",
+      "human_accepted": false,
+      "owner": "developer",
+      "blocked_by": [
+        47
+      ],
+      "created_at": "2026-11-29T21:12:35Z",
+      "updated_at": "2026-11-29T21:12:35Z"
+    },
+    {
+      "id": 49,
+      "project": "taskcraft",
+      "subject": "[BUS] task_wait: long-poll ожидание новой задачи (MCP + CLI)",
+      "description": "Реализовать доставку событий без push: MCP task_wait(project, agent, timeout_ms ≤ 300000) — возвращает первую доступную задачу для агента (логика task_next) либо пустой результат по таймауту; реализация — опрос mtime/содержимого tasks.json с интервалом 200–500 мс внутри одного вызова, без блокировки каталога (читатели лок не берут); CLI: task wait <project> --agent <a> --timeout <ms>. Ограничения: не держать лок, не писать ничего при таймауте, отмена по закрытию клиента. Тесты: таймаут, появление задачи из второго процесса (parallel), не мешает параллельной записи.\nAC: 1) build 0 + тесты; 2) task_wait с пустой очередью возвращает пусто ровно по истечении timeout (±1 c); 3) создание задачи вторым процессом во время wait → wait возвращает её не позже чем через 1 c; 4) во время wait сторонний task_create не падает по лок-таймауту (parallel probe зелёный); 5) timeout_ms > 300000 и < 1 → точные ошибки; 6) probe_mcp OK с новым числом инструментов.",
+      "result": "",
+      "status": "pending",
+      "priority": "medium",
+      "human_accepted": false,
+      "owner": "developer",
+      "blocked_by": [
+        46
+      ],
+      "created_at": "2026-11-29T21:12:35Z",
+      "updated_at": "2026-11-29T21:12:35Z"
+    },
+    {
+      "id": 50,
+      "project": "taskcraft",
+      "subject": "[BUS] Живучесть агентов: lease/heartbeat и возврат брошенных задач",
+      "description": "Агент-процесс может умереть, держа claim. Добавить lease: claimed_at + lease_ttl (умолчание 10 мин, настраиваемо), task_heartbeat(project,id,agent) продлевает lease; task_next/task_claim считают задачу доступной, если lease истёк — при захвате задачи с истёкшим lease прежний claimed_by фиксируется комментарием role=system; принудительный release только при истёкшем lease или с флагом --force (лидер). CLI: task heartbeat. Тесты: истечение, перезахват, heartbeat продлевает, чужой heartbeat → ошибка.\nAC: 1) build 0 + тесты; 2) задача с истёкшим lease доступна task_next; 3) без истечения — недоступна; 4) heartbeat продлевает lease; 5) heartbeat чужой задачи → точная ошибка; 6) при перезахвате прежний владелец зафиксирован, данные не теряются; 7) parallel probe зелёный.",
+      "result": "",
+      "status": "pending",
+      "priority": "medium",
+      "human_accepted": false,
+      "owner": "developer",
+      "blocked_by": [
+        46
+      ],
+      "created_at": "2026-11-29T21:12:35Z",
+      "updated_at": "2026-11-29T21:12:35Z"
+    },
+    {
+      "id": 51,
+      "project": "taskcraft",
+      "subject": "[BUS] Агент-раннер: минимальный MCP-клиент, подхватывающий задачи из шины (POC)",
+      "description": "Proof-of-concept независимого агента: отдельный процесс по stdio-MCP подключается к taskcraft, вызывает task_next/task_wait, берёт задачу, выполняет условную работу (POC: пишет комментарий role=agent + result, закрывает в completed), не требует in-process тиммейта Qwen. Реализация (решение Q2): python-скрипт tasks/bus_agent.py на MCP-stdio без зависимостей от Qwen; headless Qwen/внешние CLI — позже. Обязательно: не трогать живые данные вне temp data-dir, логи в stderr, корректное закрытие сервера.\nAC: 1) два независимых процесса-агента одновременно подключаются к одному data-dir и не конфликтуют (handshake, tools/list = ожидаемое число); 2) агент берёт задачу из pending, переводит в in_progress с claimed_by, пишет комментарий и result, ставит completed; 3) вторая задача достаётся второму агенту (нет двойного захвата); 4) все прогоны в temp data-dir, живой data/ не изменён (sha до/после); 5) инструкция запуска в README.",
+      "result": "",
+      "status": "pending",
+      "priority": "medium",
+      "human_accepted": false,
+      "owner": "developer",
+      "blocked_by": [
+        46,
+        47,
+        49
+      ],
+      "created_at": "2026-11-29T21:12:35Z",
+      "updated_at": "2026-11-29T21:12:35Z"
+    },
+    {
+      "id": 52,
+      "project": "taskcraft",
+      "subject": "[BUS] Приёмка шины: сквозной сценарий «менеджер ставит — агенты подхватывают»",
+      "description": "Независимая приёмка всей шины на temp data-dir: сценарий 1 — человек создаёт задачу через UI (POST /api/tasks), агент-раннер подхватывает (claim), пишет комментарий, закрывает; сценарий 2 — два агента и 5 задач: каждая захвачена ровно один раз, все completed, ни одной потерянной; сценарий 3 — агент «умирает» (kill) с claim, через lease задача возвращается и её берёт второй; сценарий 4 — комментарии видны в UI-ленте с ролью автора. Регрессия: все probe зелёные, живая доска 7878 не тронута (свой сервер на другом порту, напр. 7881).\nAC: 1) сценарий 1 проходит, задачи/комментарии в трекере; 2) сценарий 2: 5/5 задач закрыты, дублей захвата нет; 3) сценарий 3: брошенная задача перезахвачена, прежний владелец зафиксирован; 4) сценарий 4: лента показывает роль автора; 5) probe_mcp/probe_parallel/probe_ui OK; 6) живой data/ не изменён (sha до/после); 7) вердикт PASS/FAIL по каждому пункту с логами.",
+      "result": "",
+      "status": "pending",
+      "priority": "medium",
+      "human_accepted": false,
+      "owner": "tester",
+      "blocked_by": [
+        48,
+        50,
+        51
+      ],
+      "created_at": "2026-11-29T21:12:35Z",
+      "updated_at": "2026-11-29T21:12:35Z"
     }
   ]
 }
