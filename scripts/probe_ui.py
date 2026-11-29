@@ -216,6 +216,11 @@ def main():
         check("CLI get: result печатается после description, пустой не печатается",
               "result:" in out1 and out1.index("result:") > out1.index("строка 1")
               and "result:" not in out2, (out1, out2))
+        help_top = run_cli(exe, data_dir, "--help")
+        help_ui = run_cli(exe, data_dir, "ui", "--help")
+        check("CLI help без «read-only» (AC17)",
+              "read-only" not in help_top and "read-only" not in help_ui,
+              (help_top[:200], help_ui[:200]))
         # legacy: файл v0.2 без ключа result — API трактует отсутствие как ""
         run_cli(exe, data_dir, "project", "create", "legacy")
         (data_dir / "legacy" / "tasks.json").write_text(
@@ -259,6 +264,14 @@ def main():
         check("7 колонок-статусов в HTML", all(label in html for label in LABELS))
         check("HTML: «Ответ исполнителя» ровно один раз (drawer, не карточка)",
               html.count("Ответ исполнителя") == 1)
+        check("HTML: кнопка «Новая таска» и метка «запись: человек» (§8.1)",
+              "Новая таска" in html and "запись: человек" in html)
+        check("HTML: без вводящего в заблуждение «read-only» (AC17)",
+              "read-only" not in html)
+        check("HTML: форма создания — dialog + поля + .form-error (§8.2)",
+              'aria-labelledby="form-title"' in html and 'id="form-subject"' in html
+              and 'id="form-description"' in html and 'id="form-priority"' in html
+              and 'class="form-error"' in html)
 
         st, _, body = http("GET", "/api/projects", port)
         projects = json_body(body)
@@ -529,7 +542,8 @@ def main():
         out, err = proc.communicate(timeout=5)
         lines = out.decode("utf-8").splitlines()
         check("stdout при старте: URL и подсказка, ничего лишнего",
-              lines[:2] == [f"taskcraft ui: http://127.0.0.1:{port}/", "read-only; Ctrl+C to stop"], lines)
+              lines[:2] == [f"taskcraft ui: http://127.0.0.1:{port}/",
+                            "write: human via UI; Ctrl+C to stop"], lines)
         check("после остановки порт свободен, висящего процесса нет",
               proc.returncode is not None and not [r for r in listeners(port) if r[2] == str(proc.pid)])
     finally:
