@@ -35,9 +35,9 @@ data/<project>/
   JOURNAL.md     append-only markdown log
 ```
 
-**Task fields:** `id`, `project`, `subject`, `description`, `status`, `owner` (nullable), `blocked_by` (stored), `created_at`, `updated_at`. Responses add computed `blocks`.
+**Task fields:** `id`, `project`, `subject`, `description`, `status`, `priority` (`low|medium|high|critical`, default `medium`), `owner` (nullable), `blocked_by` (stored), `created_at`, `updated_at`. Responses add computed `blocks`.
 
-**Statuses:** `backlog → refinement → pending → in_progress → blocked → completed`, plus hidden `deleted` (visible via `task_get` or explicit filter). Ids are sequential per project and never reused.
+**Statuses:** `backlog → refinement → pending → in_progress → testing → blocked → completed`, plus hidden `deleted` (visible via `task_get` or explicit filter). Ids are sequential per project and never reused.
 
 **Durability & concurrency:** writes go through a per-project lock file (retry 20 ms up to 5 s, stale locks > 10 s removed); `tasks.json` is replaced atomically (tmp + rename), readers never block. Files are UTF-8 without BOM, LF, 2-space indent. Safe for several agent processes writing at once.
 
@@ -46,9 +46,9 @@ data/<project>/
 ```sh
 taskcraft-cli project list
 taskcraft-cli project create <name>
-taskcraft-cli task create <project> <subject> [--status <st>] [--description <text>] [--owner <name>] [--blocked-by <id,id>]
-taskcraft-cli task update <project> <id> [--subject ...] [--description ...] [--status ...] [--owner ...] [--blocked-by ...]
-taskcraft-cli task list <project> [--status <st>] [--owner <name>]
+taskcraft-cli task create <project> <subject> [--status <st>] [--priority <p>] [--description <text>] [--owner <name>] [--blocked-by <id,id>]
+taskcraft-cli task update <project> <id> [--subject ...] [--description ...] [--status ...] [--priority ...] [--owner ...] [--blocked-by ...]
+taskcraft-cli task list <project> [--status <st>] [--priority <p>] [--owner <name>]
 taskcraft-cli task get <project> <id>
 taskcraft-cli journal append <project> <text> [--author <name>]
 taskcraft-cli journal read <project> [--limit <N>]
@@ -92,7 +92,7 @@ Use absolute paths — the data root must not depend on the client's working dir
 taskcraft-cli ui [--port 7878] [--data-dir <path>]
 ```
 
-- Six columns by stored status, task cards with a detail drawer, project selector (remembered in `localStorage`), 5-second polling with diff updates.
+- Seven columns by stored status, priority chip on every card (raw enum, `critical` emphasized), cards sorted by priority then id, task detail drawer, project selector (remembered in `localStorage`), 5-second polling with diff updates.
 - Binds **only** to `127.0.0.1`; HTML/JS/CSS embedded, no external resources; read-only (mutations via CLI/MCP).
 - API: `GET /api/projects`, `GET /api/tasks?project=<name>`; anything non-GET → `405`. Errors are `{ "error": "..." }`.
 - Stop with `Ctrl+C` (exit code 0, port released).
