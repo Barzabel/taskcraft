@@ -94,11 +94,11 @@
       "result": "",
       "status": "completed",
       "priority": "medium",
-      "human_accepted": false,
+      "human_accepted": true,
       "owner": "developer2",
       "blocked_by": [],
       "created_at": "2026-11-29T11:25:12Z",
-      "updated_at": "2026-11-29T12:12:42Z"
+      "updated_at": "2026-11-29T20:31:14Z"
     },
     {
       "id": 8,
@@ -122,11 +122,11 @@
       "result": "",
       "status": "completed",
       "priority": "medium",
-      "human_accepted": false,
+      "human_accepted": true,
       "owner": "leader",
       "blocked_by": [],
       "created_at": "2026-11-29T11:36:52Z",
-      "updated_at": "2026-11-29T11:37:50Z"
+      "updated_at": "2026-11-29T20:31:08Z"
     },
     {
       "id": 10,
@@ -136,11 +136,11 @@
       "result": "",
       "status": "completed",
       "priority": "medium",
-      "human_accepted": false,
+      "human_accepted": true,
       "owner": "designer2",
       "blocked_by": [],
       "created_at": "2026-11-29T11:36:52Z",
-      "updated_at": "2026-11-29T11:37:40Z"
+      "updated_at": "2026-11-29T20:30:58Z"
     },
     {
       "id": 11,
@@ -150,11 +150,11 @@
       "result": "",
       "status": "completed",
       "priority": "medium",
-      "human_accepted": false,
+      "human_accepted": true,
       "owner": "developer2",
       "blocked_by": [],
       "created_at": "2026-11-29T11:36:52Z",
-      "updated_at": "2026-11-29T12:12:42Z"
+      "updated_at": "2026-11-29T20:30:56Z"
     },
     {
       "id": 12,
@@ -164,11 +164,11 @@
       "result": "",
       "status": "completed",
       "priority": "medium",
-      "human_accepted": false,
+      "human_accepted": true,
       "owner": "leader",
       "blocked_by": [],
       "created_at": "2026-11-29T11:36:52Z",
-      "updated_at": "2026-11-29T11:37:40Z"
+      "updated_at": "2026-11-29T20:30:53Z"
     },
     {
       "id": 13,
@@ -178,11 +178,11 @@
       "result": "",
       "status": "completed",
       "priority": "medium",
-      "human_accepted": false,
+      "human_accepted": true,
       "owner": "designer2",
       "blocked_by": [],
       "created_at": "2026-11-29T11:36:52Z",
-      "updated_at": "2026-11-29T11:37:40Z"
+      "updated_at": "2026-11-29T20:30:49Z"
     },
     {
       "id": 14,
@@ -192,11 +192,11 @@
       "result": "TDD result (§10): RED (cargo test exit 101 — 19 ошибок; probe_mcp/probe_ui FAIL до кода) → GREEN 45/45 (+7 тестов) → PROVE (3 мутации убиты: serde-default, empty-clear, key order). build --release 0; probe_mcp PROBE OK 22, probe_parallel 10/10, probe_ui UI PROBE OK 28. Drawer-дефекты tester (бисект: оба предсуществующие, не регрессия): TypeError contains — исправлен маппинг el.selector; Esc после чип-навигации — сохранение фокуса при polling-перерисовке refreshDrawer. GREEN браузер: console 0, Esc-цикл корректен, result-секция field()-паттерн по дельте дизайнера. sccache stale include_str! — пересборка без wrapper. Доска новым бинарём PID 24964 HTTP 200. Коммит локальный без push (amend c ui-spec дельтой) — hash в journal_append и отчёте.",
       "status": "completed",
       "priority": "medium",
-      "human_accepted": false,
+      "human_accepted": true,
       "owner": "developer3",
       "blocked_by": [],
       "created_at": "2026-11-29T11:36:52Z",
-      "updated_at": "2026-11-29T14:39:11Z"
+      "updated_at": "2026-11-29T20:30:45Z"
     },
     {
       "id": 15,
@@ -206,11 +206,11 @@
       "result": "",
       "status": "completed",
       "priority": "high",
-      "human_accepted": false,
+      "human_accepted": true,
       "owner": "developer3",
       "blocked_by": [],
       "created_at": "2026-11-29T12:05:13Z",
-      "updated_at": "2026-11-29T12:12:55Z"
+      "updated_at": "2026-11-29T20:31:23Z"
     },
     {
       "id": 16,
@@ -220,11 +220,11 @@
       "result": "",
       "status": "completed",
       "priority": "high",
-      "human_accepted": false,
+      "human_accepted": true,
       "owner": "tester",
       "blocked_by": [],
       "created_at": "2026-11-29T12:07:11Z",
-      "updated_at": "2026-11-29T12:07:28Z"
+      "updated_at": "2026-11-29T20:31:20Z"
     },
     {
       "id": 17,
@@ -234,11 +234,11 @@
       "result": "",
       "status": "completed",
       "priority": "medium",
-      "human_accepted": false,
+      "human_accepted": true,
       "owner": "developer3",
       "blocked_by": [],
       "created_at": "2026-11-29T12:12:23Z",
-      "updated_at": "2026-11-29T14:02:59Z"
+      "updated_at": "2026-11-29T20:30:41Z"
     },
     {
       "id": 18,
@@ -374,11 +374,11 @@
       "result": "",
       "status": "completed",
       "priority": "medium",
-      "human_accepted": false,
+      "human_accepted": true,
       "owner": "analyst",
       "blocked_by": [],
       "created_at": "2026-11-29T14:26:34Z",
-      "updated_at": "2026-11-29T14:26:34Z"
+      "updated_at": "2026-11-29T20:30:34Z"
     },
     {
       "id": 28,
@@ -388,11 +388,11 @@
       "result": "",
       "status": "completed",
       "priority": "medium",
-      "human_accepted": false,
+      "human_accepted": true,
       "owner": "designer",
       "blocked_by": [],
       "created_at": "2026-11-29T14:26:34Z",
-      "updated_at": "2026-11-29T14:47:05Z"
+      "updated_at": "2026-11-29T20:30:32Z"
     },
     {
       "id": 29,
@@ -402,11 +402,11 @@
       "result": "Приёмка #2: 13/13 PASS. Кр.1-8: cargo test 45/45, probe_mcp PROBE OK 22, CLI-смоук result set/clear/absent/get-порядок/list (B:\\Temp\\109\\tc-result-smoke), старый файл без result -> пусто (store.rs:1315 + probe_ui legacy). Кр.9-10: live #14 field()-паттерн после Описания перед Ждёт, текст=API 748=748 без trim, label 12/400 mb4 --text-3, поле mb16, pre-wrap/anywhere/14/400/21.7px; пустой result без секции/label; карточка без result; API содержит result; probe_ui 28 OK. Кр.11: build 0 (dev-профиль; release зафиксирован developer3), probe зелёные. Кр.12: 7dfcbac 10 файлов цел, без push, code/docs чисты (data-правки законные, коммитятся отдельно). Кр.13: CLI get #14 result непустой, итог в journal. E/A5: полный PASS на временном инстансе 7898 (B:\\Temp): На тестировании/В разработке/critical+is-critical, time-формат, focusOnClose/focusBack, buttons=0, console 0/0 (TypeError устранён); Esc после чипа = назад по ui-spec:111 (второй закрывает) - не дефект, расхождение формулировки ТЗ E со спекой noted. Доска юзера не тронута, посевов в репо не делал.",
       "status": "completed",
       "priority": "high",
-      "human_accepted": false,
+      "human_accepted": true,
       "owner": "tester",
       "blocked_by": [],
       "created_at": "2026-11-29T14:41:43Z",
-      "updated_at": "2026-11-29T14:47:09Z"
+      "updated_at": "2026-11-29T20:31:17Z"
     },
     {
       "id": 30,
@@ -416,11 +416,11 @@
       "result": "",
       "status": "completed",
       "priority": "medium",
-      "human_accepted": false,
+      "human_accepted": true,
       "owner": "analyst",
       "blocked_by": [],
       "created_at": "2026-11-29T14:42:40Z",
-      "updated_at": "2026-11-29T14:42:40Z"
+      "updated_at": "2026-11-29T20:30:29Z"
     },
     {
       "id": 31,
@@ -430,11 +430,11 @@
       "result": "",
       "status": "completed",
       "priority": "medium",
-      "human_accepted": false,
+      "human_accepted": true,
       "owner": "analyst",
       "blocked_by": [],
       "created_at": "2026-11-29T14:43:32Z",
-      "updated_at": "2026-11-29T14:43:32Z"
+      "updated_at": "2026-11-29T20:30:26Z"
     },
     {
       "id": 32,
@@ -444,11 +444,11 @@
       "result": "Фича #6 human-in-the-loop v0.4 реализована полностью (D1–D4), 4 локальных коммита БЕЗ push: D1 7c55a3d — Task.human_accepted (#[serde(default)], key order после priority), store.task_set_human_accepted (set/unset/no-op + updated_at), auto-reset при уходе из completed, MCP-reject «human_accepted can only be set by human via UI», human_accepted в read-путях MCP/API и печать в CLI task get (AC 1–4, 15, 16). D2 735041e — ровно 3 write-маршрута POST /api/tasks, /api/tasks/{id}/transfer, /api/tasks/{id}/accept: строгие payload (deny_unknown_fields), сервер форсирует backlog/owner=null/human_accepted=false, transfer только backlog→in_progress с обязательным owner, accept только completed, security 415 (Content-Type) / 403 (Origin, Host) до парсинга payload без мутации файла, 409/404/400 точными текстами store, запись через общий Store (lock+atomic), транспорт >1 КБ и Expect: 100-continue (AC 5–11). D3 27fe517 — UI-форма создания (dialog, проект из селектора, subject/description/priority, .form-error с текстом store, немедленный refetch) и метка режима «запись: человек» вместо read-only (AC 12, 17). D4 551e5ca — действие «Передать в разработку» на backlog-карточке и блок передачи в drawer, чекбокс «Подтверждено человеком» у completed + бейдж «подтверждено человеком» на карточке, клавиатурный контракт v0.4 (карточка не role=button, цель button.card-subject, кольцо .card:focus-within, возврат фокуса на subject), probe_ui расширен, README под v0.4 (AC 13, 14, 17, 19, 20). Проверено: cargo build --release код 0 без warning; cargo test 63/63; probe_mcp PROBE OK (8 инструментов, 25 PASS); probe_parallel PARALLEL OK (13 PASS, ui+mcp 15 unique ids, файл валиден); probe_ui UI PROBE OK 78 checks (включая побайтовое равенство served HTML и src/ui/index.html — защита от stale sccache); браузерная проверка headless chromium BROWSER OK 38 checks (регрессии #10/#17: 7 колонок, чипы priority, сортировка critical>low, drawer result, focus trap/Esc, console 0 JS-ошибок/0 предупреждений; A5 обновлён: focus=.card-subject, Enter/Space, focusOnClose; transfer/accept/бейдж; AC13/14 подтверждены перезапуском сервера). Все проверки — на временных каталогах, data/ репо не тронут, порт 7878 освобождён, висящих процессов нет. Найден и устранён дефект фокуса: disabled-контрол в flight сбрасывал фокус на body → Esc/focus-trap drawer глохли; теперь успех оставляет фокус в drawer (×), ошибка возвращает на контрол.",
       "status": "completed",
       "priority": "medium",
-      "human_accepted": false,
+      "human_accepted": true,
       "owner": "developer",
       "blocked_by": [],
       "created_at": "2026-11-29T15:15:52Z",
-      "updated_at": "2026-11-29T19:49:38Z"
+      "updated_at": "2026-11-29T20:30:21Z"
     },
     {
       "id": 33,
@@ -458,13 +458,13 @@
       "result": "Независимая приёмка #6 HITL v0.4 (20 AC §11 + ui-spec §8): PASS 20/20, дефектов нет. Доказательства: cargo build --release exit 0 (без sccache), cargo test 63 passed/0 failed (тесты модель/route/security/MCP-reject/UI), probe_mcp PROBE OK (tools/list ровно 8), probe_parallel PARALLEL OK, probe_ui UI PROBE OK (78 checks, served HTML побайтно == src/ui/index.html). Свои прогоны в TEMP: legacy tasks.json без поля читается (false, sha при чтении неизменен), после записи поле у всех тасок с key order priority→human_accepted→owner, кириллица UTF-8 без BOM побайтно; MCP task_update с human_accepted → точная ошибка «human_accepted can only be set by human via UI» без изменения значения, read-пути содержат поле, CLI help без флага; HTTP: 3 write-маршрута, строгие payload (400 missing/unknown field), тексты store 400/404/409, 415/403 по Content-Type/Origin/Host с неизменным sha256, 405/404 прежние, netstat — только 127.0.0.1:7878; параллельно 6 UI + 6 CLI записей → 12 уникальных id, файл валиден; auto-reset при уходе из completed. Браузер (headless chromium, свой контекст, порт 7878): метка «запись: человек», форма создания (dialog/aria-modal, disabled до trim, Esc, default medium) → карточка в «Бэклоге» <0.1 с, transfer с обязательным owner и текстом store в .form-error, чекбокс «Подтверждено человеком» + бейдж, у не-completed чекбокса нет, всё переживает reload и рестарт сервера, клавиатурный контракт v0.4 (.card не role=button, цель .card-subject, Enter/Space/Esc с возвратом фокуса), регрессий #10 нет, console 0 ошибок. После проверок: сервер остановлен, TEMP удалён, git status чист, data\\ не тронут, push не было (ahead 15). Риски: гранулярность updated_at 1 с; временный ERROR_ACCESS_DENIED у стороннего читателя во время atomic rename; write без авторизации (принятый риск §11).",
       "status": "completed",
       "priority": "medium",
-      "human_accepted": false,
+      "human_accepted": true,
       "owner": "tester",
       "blocked_by": [
         32
       ],
       "created_at": "2026-11-29T15:15:52Z",
-      "updated_at": "2026-11-29T20:16:50Z"
+      "updated_at": "2026-11-29T20:30:16Z"
     },
     {
       "id": 34,
