@@ -20,6 +20,8 @@ use tokio::net::{TcpListener, TcpStream};
 use crate::store::{Status, Store, StoreError, TaskView};
 
 pub const DEFAULT_PORT: u16 = 7878;
+/// Console hint printed on start (§8.1: «read-only» is misleading since v0.4).
+pub const START_HINT: &str = "write: human via UI; Ctrl+C to stop";
 const INDEX_HTML: &str = include_str!("ui/index.html");
 const MAX_HEAD_BYTES: usize = 16 * 1024;
 
@@ -42,7 +44,7 @@ struct ProjectWithCount {
 pub async fn serve(store: Store, port: u16) -> anyhow::Result<()> {
     let listener = TcpListener::bind(("127.0.0.1", port)).await?;
     println!("taskcraft ui: http://127.0.0.1:{port}/");
-    println!("read-only; Ctrl+C to stop");
+    println!("{START_HINT}");
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {
@@ -1012,5 +1014,63 @@ mod tests {
         assert!(s.starts_with("HTTP/1.1 404"), "{s}");
         let s = String::from_utf8(route(&req("GET", "/api/tasks", ""), &store)).unwrap();
         assert!(s.starts_with("HTTP/1.1 400"), "{s}");
+    }
+
+    #[test]
+    fn start_hint_has_no_read_only_wording() {
+        assert!(!START_HINT.contains("read-only"), "{START_HINT}");
+        assert!(START_HINT.contains("human"), "{START_HINT}");
+        assert!(START_HINT.contains("Ctrl+C"), "{START_HINT}");
+    }
+
+    #[test]
+    fn index_html_has_create_form_and_mode_label() {
+        // §8.1: entry point + mode label; misleading «read-only» is gone
+        assert!(INDEX_HTML.contains("Новая таска"), "create button missing");
+        assert!(INDEX_HTML.contains("запись: человек"), "mode label missing");
+        assert!(
+            INDEX_HTML.contains(
+                "Через доску пишет человек: создание таски, передача в разработку, \
+                 подтверждение приёмки. Агенты редактируют через CLI/MCP"
+            ),
+            "mode title (§3) missing"
+        );
+        assert!(!INDEX_HTML.contains("read-only"), "misleading read-only left");
+        assert!(
+            INDEX_HTML.contains("Сначала создайте проект через CLI/MCP"),
+            "disabled title missing"
+        );
+        // §8.2: form dialog contract
+        assert!(INDEX_HTML.contains("aria-labelledby=\"form-title\""));
+        assert!(INDEX_HTML.contains("aria-modal=\"true\""));
+        for id in ["form-subject", "form-description", "form-priority", "form-submit", "form-error"] {
+            assert!(INDEX_HTML.contains(&format!("id=\"{id}\"")), "missing #{id}");
+        }
+        assert!(INDEX_HTML.contains("Заполните название"));
+        assert!(
+            INDEX_HTML.contains("<option value=\"medium\" selected>medium</option>"),
+            "priority default medium missing"
+        );
+        // §8.2 CSS verbatim
+        assert!(INDEX_HTML.contains(
+            ".input { width: 100%; height: 32px; padding: 0 12px; background: var(--surface); \
+             border: 1px solid var(--border); border-radius: 6px; font: 400 14px/1.4 var(--font); \
+             color: var(--text); }"
+        ));
+        assert!(INDEX_HTML.contains(
+            ".form-error { margin-top: 8px; font-size: 13px; line-height: 1.4; color: var(--err); }"
+        ));
+        assert!(
+            INDEX_HTML.contains(".input:focus { outline: 2px solid var(--accent); outline-offset: 1px; }"),
+            "input focus ring missing"
+        );
+        assert!(INDEX_HTML.contains("min-height: 96px"), "textarea min-height missing");
+        assert!(INDEX_HTML.contains("resize: vertical"), "textarea resize missing");
+        // write contract in JS
+        assert!(INDEX_HTML.contains("postJson('/api/tasks'"), "create POST missing");
+        assert!(
+            INDEX_HTML.contains("Сервер taskcraft ui не отвечает"),
+            "network fallback text missing"
+        );
     }
 }

@@ -133,7 +133,7 @@ code { font-size: 12px; color: var(--text); }
 .drawer-status { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--text-2); }
 .drawer-subject { margin: 8px 0 16px; font: 500 16px/1.4 var(--font); color: var(--text); overflow-wrap: anywhere; }
 .field { margin-bottom: 16px; }
-.field-label { margin-bottom: 4px; font-size: 12px; line-height: 1.4; color: var(--text-3); }
+.field-label { display: block; margin-bottom: 4px; font-size: 12px; line-height: 1.4; color: var(--text-3); }
 .drawer-desc { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 .chips { display: flex; flex-wrap: wrap; gap: 4px; }
 .chip-link { padding: 2px 6px; border-radius: var(--radius-chip); background: var(--bg); font-family: var(--mono); font-variant-numeric: tabular-nums; font-size: 12px; color: var(--accent); }
@@ -143,6 +143,15 @@ code { font-size: 12px; color: var(--text); }
 .drawer-time { display: grid; grid-template-columns: auto 1fr; gap: 4px 16px; margin: 0; font-size: 12px; line-height: 1.5; color: var(--text-2); }
 .drawer-time dt { font-size: 12px; color: var(--text-3); }
 .drawer-time dd { margin: 0; font-family: var(--mono); font-variant-numeric: tabular-nums; }
+
+/* ---------- create form (§8.2) ---------- */
+.input { width: 100%; height: 32px; padding: 0 12px; background: var(--surface); border: 1px solid var(--border); border-radius: 6px; font: 400 14px/1.4 var(--font); color: var(--text); }
+.input:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
+textarea.input { height: auto; min-height: 96px; padding: 8px 12px; line-height: 1.5; resize: vertical; }
+.form-project { font-size: 14px; line-height: 1.4; color: var(--text-2); overflow-wrap: anywhere; }
+.form-footer { display: flex; gap: 8px; margin-top: 16px; }
+.form-footer .btn-primary { margin-top: 0; }
+.form-error { margin-top: 8px; font-size: 13px; line-height: 1.4; color: var(--err); }
 
 /* ---------- mobile ---------- */
 @media (max-width: 899px) {
@@ -170,12 +179,16 @@ code { font-size: 12px; color: var(--text); }
       </button>
       <div class="selector-list" id="selector-list" role="listbox" aria-label="Проекты" hidden></div>
     </div>
+    <button type="button" class="btn btn-quiet" id="new-task-btn" disabled title="Сначала создайте проект через CLI/MCP">
+      <svg class="icon" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 3.5v9M3.5 8h9"/></svg>
+      Новая таска
+    </button>
     <span class="src-path mono" id="src-path"></span>
     <button type="button" class="sync" id="sync" data-state="idle" title="Обновить сейчас">
       <span class="dot sync-dot" aria-hidden="true"></span>
       <span class="mono" id="sync-text" aria-live="polite">обновление</span>
     </button>
-    <span class="mode">read-only</span>
+    <span class="mode" title="Через доску пишет человек: создание таски, передача в разработку, подтверждение приёмки. Агенты редактируют через CLI/MCP">запись: человек</span>
   </header>
   <div class="banner" id="banner" role="status" hidden></div>
   <main class="content">
@@ -195,6 +208,45 @@ code { font-size: 12px; color: var(--text); }
       </button>
     </header>
     <div class="drawer-body" id="drawer-body"></div>
+  </aside>
+</div>
+<div class="drawer-root" id="form-root" hidden>
+  <div class="drawer-backdrop" id="form-backdrop"></div>
+  <aside class="drawer" role="dialog" aria-modal="true" aria-labelledby="form-title">
+    <header class="drawer-head">
+      <h2 class="drawer-title" id="form-title">Новая таска</h2>
+      <button type="button" class="icon-btn" id="form-close" aria-label="Закрыть">
+        <svg class="icon" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg>
+      </button>
+    </header>
+    <div class="drawer-body" id="form-body">
+      <div class="field">
+        <div class="field-label">Проект</div>
+        <div class="form-project" id="form-project"></div>
+      </div>
+      <div class="field">
+        <label class="field-label" for="form-subject">Название</label>
+        <input class="input" id="form-subject" type="text" autocomplete="off">
+      </div>
+      <div class="field">
+        <label class="field-label" for="form-description">Описание</label>
+        <textarea class="input" id="form-description"></textarea>
+      </div>
+      <div class="field">
+        <label class="field-label" for="form-priority">Приоритет</label>
+        <select class="input" id="form-priority">
+          <option value="low">low</option>
+          <option value="medium" selected>medium</option>
+          <option value="high">high</option>
+          <option value="critical">critical</option>
+        </select>
+      </div>
+      <div class="form-footer">
+        <button type="button" class="btn btn-primary" id="form-submit" disabled title="Заполните название">Создать</button>
+        <button type="button" class="btn btn-quiet" id="form-cancel">Отмена</button>
+      </div>
+      <p class="form-error" id="form-error" role="alert" hidden></p>
+    </div>
   </aside>
 </div>
 <template id="tpl-copy-icon">
@@ -232,6 +284,10 @@ code { font-size: 12px; color: var(--text); }
     boardWrap: $('board-wrap'), board: $('board'), state: $('state'),
     drawerRoot: $('drawer-root'), drawerBackdrop: $('drawer-backdrop'), drawerTitle: $('drawer-title'),
     drawerClose: $('drawer-close'), drawerBody: $('drawer-body'),
+    newTaskBtn: $('new-task-btn'),
+    formRoot: $('form-root'), formBackdrop: $('form-backdrop'), formClose: $('form-close'),
+    formProject: $('form-project'), formSubject: $('form-subject'), formDescription: $('form-description'),
+    formPriority: $('form-priority'), formSubmit: $('form-submit'), formCancel: $('form-cancel'), formError: $('form-error'),
   };
 
   const state = {
@@ -300,6 +356,32 @@ code { font-size: 12px; color: var(--text); }
     let res;
     try {
       res = await fetch(url, { cache: 'no-store', headers: { Accept: 'application/json' } });
+    } catch (e) {
+      const err = new Error('network');
+      err.network = true;
+      throw err;
+    }
+    let body = null;
+    try { body = await res.json(); } catch (e) { body = null; }
+    if (!res.ok) {
+      const err = new Error(body && body.error ? String(body.error) : 'HTTP ' + res.status);
+      err.status = res.status;
+      throw err;
+    }
+    return body;
+  }
+
+  // Write requests (§8.5): JSON Content-Type is mandatory (server answers 415 otherwise);
+  // any non-2xx yields the verbatim {"error"} text for .form-error.
+  async function postJson(url, payload) {
+    let res;
+    try {
+      res = await fetch(url, {
+        method: 'POST',
+        cache: 'no-store',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify(payload),
+      });
     } catch (e) {
       const err = new Error('network');
       err.network = true;
@@ -463,6 +545,7 @@ code { font-size: 12px; color: var(--text); }
 
   function resetBoard() {
     closeDrawer();
+    closeForm();
     cards.clear();
     state.tasks = [];
     state.byId = new Map();
@@ -479,6 +562,9 @@ code { font-size: 12px; color: var(--text); }
   function renderHeader() {
     const has = state.projects.length > 0;
     el.selectorBtn.hidden = !has;
+    el.newTaskBtn.disabled = !has;
+    if (has) el.newTaskBtn.removeAttribute('title');
+    else el.newTaskBtn.title = 'Сначала создайте проект через CLI/MCP';
     el.selectorName.textContent = state.project ? state.project : 'Проект';
     el.srcPath.textContent = has ? sourcePath() : '';
     el.srcPath.title = sourcePath();
@@ -777,6 +863,8 @@ code { font-size: 12px; color: var(--text); }
   function openDrawer(id, origin) {
     const t = state.byId.get(id);
     if (!t) return;
+    // Форма и drawer взаимоисключающи (§8.2).
+    closeForm();
     if (drawerStack.length === 0) {
       drawerReturnFocus = origin || (cards.get(id) ? cards.get(id).el : null);
     }
@@ -826,6 +914,62 @@ code { font-size: 12px; color: var(--text); }
     if (focusInBody) el.drawerClose.focus();
   }
 
+  // ---------- create form (§8.2) ----------
+  function syncSubmitState() {
+    const empty = el.formSubject.value.trim() === '';
+    el.formSubmit.disabled = empty;
+    if (empty) el.formSubmit.title = 'Заполните название';
+    else el.formSubmit.removeAttribute('title');
+  }
+  function showFormError(text) {
+    el.formError.textContent = text;
+    el.formError.hidden = false;
+  }
+  function hideFormError() {
+    el.formError.textContent = '';
+    el.formError.hidden = true;
+  }
+  function openForm() {
+    if (!state.project) return;
+    // Форма и drawer взаимоисключающи (§8.2); черновик не сохраняем.
+    closeDrawer();
+    el.formProject.textContent = state.project;
+    el.formSubject.value = '';
+    el.formDescription.value = '';
+    el.formPriority.value = 'medium';
+    hideFormError();
+    syncSubmitState();
+    el.formRoot.hidden = false;
+    el.formSubject.focus();
+  }
+  function closeForm() {
+    if (el.formRoot.hidden) return;
+    el.formRoot.hidden = true;
+    el.formSubmit.removeAttribute('aria-busy');
+    if (!el.newTaskBtn.disabled) el.newTaskBtn.focus();
+  }
+  async function submitCreateForm() {
+    const subject = el.formSubject.value.trim();
+    if (!subject || el.formSubmit.disabled) return;
+    // Только ключи контракта: {project, subject, description?, priority?} (§8.2).
+    const payload = { project: state.project, subject, priority: el.formPriority.value };
+    if (el.formDescription.value !== '') payload.description = el.formDescription.value;
+    el.formSubmit.disabled = true;
+    el.formSubmit.setAttribute('aria-busy', 'true');
+    hideFormError();
+    try {
+      await postJson('/api/tasks', payload);
+      closeForm();
+      // Немедленный внеочередной refetch (§4.4); changed-подсветка — общим диффом.
+      schedule(0);
+    } catch (e) {
+      showFormError(e.network ? 'Сервер taskcraft ui не отвечает' : e.message);
+      syncSubmitState();
+    } finally {
+      el.formSubmit.removeAttribute('aria-busy');
+    }
+  }
+
   // ---------- wiring ----------
   el.sync.addEventListener('click', () => tick());
 
@@ -852,6 +996,23 @@ code { font-size: 12px; color: var(--text); }
     if (e.key === 'Escape') { e.preventDefault(); goBack(); return; }
     if (e.key !== 'Tab') return;
     const focusables = el.drawerRoot.querySelectorAll('button:not([disabled])');
+    if (!focusables.length) return;
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+    else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+  });
+
+  el.newTaskBtn.addEventListener('click', openForm);
+  el.formClose.addEventListener('click', closeForm);
+  el.formCancel.addEventListener('click', closeForm);
+  el.formBackdrop.addEventListener('click', closeForm);
+  el.formSubject.addEventListener('input', syncSubmitState);
+  el.formSubmit.addEventListener('click', submitCreateForm);
+  el.formRoot.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') { e.preventDefault(); closeForm(); return; }
+    if (e.key !== 'Tab') return;
+    const focusables = el.formRoot.querySelectorAll('button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled])');
     if (!focusables.length) return;
     const first = focusables[0];
     const last = focusables[focusables.length - 1];

@@ -1,4 +1,4 @@
-//! taskcraft-cli: human CLI + `mcp` subcommand (stdio MCP server) + `ui` (read-only board).
+//! taskcraft-cli: human CLI + `mcp` subcommand (stdio MCP server) + `ui` (board; human writes via UI).
 //! CLI surface per docs/storage-and-tools-spec.md §3, ui per §4.
 
 mod mcp;
@@ -15,7 +15,7 @@ use store::{Store, TaskView};
 #[command(
     name = "taskcraft-cli",
     version,
-    about = "Local per-project task tracker: human CLI, MCP stdio server and read-only board"
+    about = "Local per-project task tracker: human CLI, MCP stdio server and board (human write via UI)"
 )]
 struct Cli {
     /// Data root directory (per-project subdirectories are created inside it).
@@ -30,7 +30,7 @@ struct Cli {
 enum Command {
     /// Run the MCP server over stdio (stdout carries only the protocol).
     Mcp,
-    /// Serve the read-only board on 127.0.0.1 (stop with Ctrl+C).
+    /// Serve the board on 127.0.0.1 (stop with Ctrl+C).
     Ui {
         /// TCP port to listen on
         #[arg(long)]
@@ -370,6 +370,22 @@ mod tests {
         assert!(texts.len() >= 5, "task subcommand help not rendered");
         for t in &texts {
             assert!(!t.contains("human_accepted"), "help leaks the flag: {t}");
+        }
+    }
+
+    #[test]
+    fn cli_texts_have_no_read_only_wording() {
+        use clap::CommandFactory;
+        let mut cmd = Cli::command();
+        let mut texts = vec![cmd.render_help().to_string()];
+        for sub in ["ui", "task", "project", "journal", "mcp"] {
+            if let Some(sc) = cmd.find_subcommand_mut(sub) {
+                texts.push(sc.render_help().to_string());
+            }
+        }
+        assert!(texts.len() >= 5, "subcommand help not rendered");
+        for t in &texts {
+            assert!(!t.contains("read-only"), "misleading read-only in help: {t}");
         }
     }
 }
