@@ -161,6 +161,35 @@ pub struct JournalEntry {
     pub text: String,
 }
 
+/// Allowed comment author roles (bus-spec §2.4). Extension only via a spec delta.
+pub const ALLOWED_ROLES: &str =
+    "человек, leader, manager, analyst, designer, developer, tester, agent, system";
+
+/// One comment (bus-spec §2.5). Append-only: an edit is a NEW comment (Д15).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Comment {
+    pub id: u64,
+    pub author: String,
+    pub role: String,
+    pub text: String,
+    pub created_at: String,
+}
+
+/// `data/<project>/comments/<task_id>.json` (§12.5). Absent file = empty list.
+#[derive(Debug, Serialize, Deserialize)]
+struct CommentsFile {
+    task_id: u64,
+    next_id: u64,
+    comments: Vec<Comment>,
+}
+
+/// Read shape for MCP/API (§5.3): `{ "task_id": n, "comments": [Comment] }`.
+#[derive(Debug, Clone, Serialize)]
+pub struct CommentsView {
+    pub task_id: u64,
+    pub comments: Vec<Comment>,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct TasksFile {
     project: String,
@@ -204,6 +233,10 @@ pub enum StoreError {
     AssignedToOther(u64, String, String),
     /// bus-spec §3.5: lease_ttl must be 60..86400 seconds.
     InvalidLeaseTtl(u64),
+    /// bus-spec §2.4: role must come from the fixed set.
+    InvalidRole(String),
+    EmptyCommentText,
+    EmptyCommentAuthor,
 }
 
 impl fmt::Display for StoreError {
@@ -257,6 +290,11 @@ impl fmt::Display for StoreError {
             StoreError::InvalidLeaseTtl(n) => {
                 write!(f, "invalid lease_ttl: {n} (allowed: 60..86400)")
             }
+            StoreError::InvalidRole(r) => {
+                write!(f, "invalid role: '{r}' (allowed: {ALLOWED_ROLES})")
+            }
+            StoreError::EmptyCommentText => write!(f, "comment text must not be empty"),
+            StoreError::EmptyCommentAuthor => write!(f, "comment author must not be empty"),
         }
     }
 }
@@ -327,6 +365,19 @@ pub fn validate_agent(agent: &str) -> Result<()> {
         Ok(())
     } else {
         Err(StoreError::InvalidAgent(agent.to_string()))
+    }
+}
+
+/// Comment author role must come from the fixed set (bus-spec §2.4).
+pub fn validate_role(role: &str) -> Result<()> {
+    const ROLES: [&str; 9] = [
+        "человек", "leader", "manager", "analyst", "designer", "developer", "tester", "agent",
+        "system",
+    ];
+    if ROLES.contains(&role) {
+        Ok(())
+    } else {
+        Err(StoreError::InvalidRole(role.to_string()))
     }
 }
 
@@ -1103,6 +1154,94 @@ impl Store {
                 .then(a.id.cmp(&b.id))
         });
         Ok(candidates.first().map(|t| Self::view(&data, t)))
+    }
+
+    fn comments_path(dir: &Path, task_id: u64) -> PathBuf {
+        dir.join("comments").join(format!("{task_id}.json"))
+    }
+
+    /// Absent file = empty list (§6.1). The file name is the truth for `task_id`.
+    fn load_comments(dir: &Path, task_id: u64) -> Result<CommentsFile> {
+        let path = Self::comments_path(dir, task_id);
+        if !path.exists() {
+            return Ok(CommentsFile {
+                task_id,
+                next_id: 1,
+                comments: Vec::new(),
+            });
+        }
+        let text = fs::read_to_string(&path).map_err(|e| io_op("read", &path, e))?;
+        let mut file: CommentsFile =
+            serde_json::from_str(&text).map_err(|e| corrupt(&path, e))?;
+        file.task_id = task_id;
+        Ok(file)
+    }
+
+    /// bus-spec §2.5/Д15: append-only comment in `comments/<task_id>.json` — never inside
+    /// tasks.json, and the task's `updated_at` is NOT touched. Written under the SAME
+    /// directory lock as tasks.json, atomically (tmp+rename); ids come from `next_id` and
+    /// are never reused. Editing is not supported: a correction is a new comment.
+    pub fn comment_add(
+        &self,
+        project: &str,
+        task_id: u64,
+        author: &str,
+        role: &str,
+        text: &str,
+    ) -> Result<Comment> {
+        if author.trim().is_empty() {
+            return Err(StoreError::EmptyCommentAuthor);
+        }
+        validate_role(role)?;
+        if text.trim().is_empty() {
+            return Err(StoreError::EmptyCommentText);
+        }
+        let dir = self.project_dir(project)?;
+        let _lock = acquire_lock(&dir)?;
+        let data = self.load_tasks(&dir, project)?;
+        if !data.tasks.iter().any(|t| t.id == task_id) {
+            return Err(StoreError::TaskNotFound(task_id, project.to_string()));
+        }
+        let mut file = Self::load_comments(&dir, task_id)?;
+        let comment = Comment {
+            id: file.next_id,
+            author: author.to_string(),
+            role: role.to_string(),
+            text: text.to_string(),
+            created_at: now(),
+        };
+        file.next_id += 1;
+        file.comments.push(comment.clone());
+        let cdir = dir.join("comments");
+        fs::create_dir_all(&cdir).map_err(|e| io_op("create comments dir", &cdir, e))?;
+        write_json_atomic(&cdir, &format!("{task_id}.json"), &file)?;
+        Ok(comment)
+    }
+
+    /// Comments ordered by created_at then id (ids are monotonic, timestamps have second
+    /// resolution); `limit` returns the LAST N entries. Readers never take the lock.
+    pub fn comments_read(
+        &self,
+        project: &str,
+        task_id: u64,
+        limit: Option<usize>,
+    ) -> Result<CommentsView> {
+        let dir = self.project_dir(project)?;
+        let data = self.load_tasks(&dir, project)?;
+        if !data.tasks.iter().any(|t| t.id == task_id) {
+            return Err(StoreError::TaskNotFound(task_id, project.to_string()));
+        }
+        let mut file = Self::load_comments(&dir, task_id)?;
+        file.comments
+            .sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
+        if let Some(n) = limit.filter(|n| *n < file.comments.len()) {
+            let cut = file.comments.len() - n;
+            file.comments = file.comments.split_off(cut);
+        }
+        Ok(CommentsView {
+            task_id,
+            comments: file.comments,
+        })
     }
 
     pub fn task_list(
@@ -2578,5 +2717,124 @@ mod tests {
         assert_eq!(listed[0].task.claimed_by.as_deref(), Some(winners[0].as_str()));
         let raw = fs::read_to_string(dir.path().join("p").join("tasks.json")).unwrap();
         assert_eq!(raw.matches("\"claimed_by\":").count(), 1, "одна запись в файле");
+    }
+
+    // ---- v0.5 шина (#47): комментарии (append-only, отдельный файл на задачу) ----
+
+    fn comments_file(dir: &TempDir, project: &str, task_id: u64) -> PathBuf {
+        dir.path().join(project).join("comments").join(format!("{task_id}.json"))
+    }
+
+    #[test]
+    fn comment_add_validates_role_author_and_text_without_creating_a_file() {
+        let (dir, store) = bus_setup();
+        create_task(&store, "p", "задача");
+        let err = store.comment_add("p", 1, "developer2", "Dev", "текст").unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "invalid role: 'Dev' (allowed: человек, leader, manager, analyst, designer, developer, tester, agent, system)"
+        );
+        assert!(!comments_file(&dir, "p", 1).exists(), "AC 2: файл не создан");
+        let err = store.comment_add("p", 1, "developer2", "developer", "   ").unwrap_err();
+        assert_eq!(err.to_string(), "comment text must not be empty");
+        let err = store.comment_add("p", 1, "  ", "developer", "текст").unwrap_err();
+        assert_eq!(err.to_string(), "comment author must not be empty");
+        assert!(!comments_file(&dir, "p", 1).exists());
+        assert!(!dir.path().join("p").join("comments").exists(), "каталог не создаётся при отказе");
+        // все девять ролей набора §2.4 принимаются
+        for role in ["человек", "leader", "manager", "analyst", "designer", "developer", "tester", "agent", "system"] {
+            assert!(validate_role(role).is_ok(), "{role}");
+        }
+    }
+
+    #[test]
+    fn comment_add_requires_an_existing_task() {
+        let (dir, store) = bus_setup();
+        let err = store.comment_add("p", 42, "developer2", "developer", "текст").unwrap_err();
+        assert_eq!(err.to_string(), "task not found: #42 in project 'p'");
+        assert!(!comments_file(&dir, "p", 42).exists());
+        let err = store.comments_read("ghost", 1, None).unwrap_err();
+        assert!(matches!(err, StoreError::ProjectNotFound(_)), "{err}");
+    }
+
+    #[test]
+    fn comments_missing_file_is_an_empty_list() {
+        let (_dir, store) = bus_setup();
+        create_task(&store, "p", "задача");
+        let v = store.comments_read("p", 1, None).unwrap();
+        assert_eq!(v.task_id, 1);
+        assert!(v.comments.is_empty(), "§6.1: нет файла = пустой список, не ошибка");
+    }
+
+    #[test]
+    fn comments_keep_order_ids_and_limit() {
+        let (dir, store) = bus_setup();
+        create_task(&store, "p", "задача");
+        for i in 1..=3 {
+            let c = store
+                .comment_add("p", 1, "developer2", "developer", &format!("комментарий {i}"))
+                .unwrap();
+            assert_eq!(c.id, i as u64, "id монотонны из next_id");
+        }
+        let v = store.comments_read("p", 1, None).unwrap();
+        assert_eq!(v.comments.len(), 3);
+        assert_eq!(
+            v.comments.iter().map(|c| c.text.as_str()).collect::<Vec<_>>(),
+            ["комментарий 1", "комментарий 2", "комментарий 3"],
+            "AC 4: порядок добавления"
+        );
+        let last2 = store.comments_read("p", 1, Some(2)).unwrap();
+        assert_eq!(last2.comments.iter().map(|c| c.id).collect::<Vec<_>>(), [2, 3], "limit = последние N");
+        let all = store.comments_read("p", 1, Some(99)).unwrap();
+        assert_eq!(all.comments.len(), 3, "limit больше списка = весь список");
+        // форма файла: {task_id, next_id, comments[]}, отдельный файл, не tasks.json
+        let raw = fs::read_to_string(comments_file(&dir, "p", 1)).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(v["task_id"], 1);
+        assert_eq!(v["next_id"], 4, "next_id не переиспользуется");
+        assert_eq!(v["comments"].as_array().unwrap().len(), 3);
+        let tasks_raw = fs::read_to_string(dir.path().join("p").join("tasks.json")).unwrap();
+        assert!(!tasks_raw.contains("комментарий"), "§12.5: комментарии не пишутся в tasks.json");
+    }
+
+    #[test]
+    fn comments_preserve_cyrillic_and_do_not_touch_task_updated_at() {
+        let (dir, store) = bus_setup();
+        create_task(&store, "p", "Задача с кириллицей — ёжик");
+        let before = tasks_bytes(&dir, "p");
+        let task_before = store.task_get("p", 1).unwrap();
+        let text = "Итог: «ёлочки» — проверка UTF-8, строка 1\nстрока 2";
+        let c = store.comment_add("p", 1, "Андрей", "человек", text).unwrap();
+        assert_eq!(c.text, text);
+        assert_eq!(c.author, "Андрей");
+        assert_eq!(c.role, "человек");
+        let v = store.comments_read("p", 1, None).unwrap();
+        assert_eq!(v.comments[0].text, text, "AC 5: кириллица без искажений");
+        assert_eq!(tasks_bytes(&dir, "p"), before, "AC 6: tasks.json байт-в-байт прежний");
+        let task_after = store.task_get("p", 1).unwrap();
+        assert_eq!(task_after.task.updated_at, task_before.task.updated_at, "updated_at задачи не меняется");
+        // UTF-8 без BOM, LF, отступ 2, пустая строка в конце (§6.3)
+        let raw = fs::read(comments_file(&dir, "p", 1)).unwrap();
+        assert!(!raw.starts_with(&[0xEF, 0xBB, 0xBF]), "без BOM");
+        assert!(!raw.windows(2).any(|w| w == b"\r\n"), "LF, не CRLF");
+        assert!(raw.ends_with(b"\n"), "пустая строка в конце");
+        assert!(raw.windows(4).any(|w| w == b"\n  \""), "отступ 2 пробела");
+    }
+
+    #[test]
+    fn comments_are_per_task_and_append_only() {
+        let (dir, store) = bus_setup();
+        create_task(&store, "p", "первая");
+        create_task(&store, "p", "вторая");
+        store.comment_add("p", 1, "dev-a", "developer", "в первую").unwrap();
+        store.comment_add("p", 2, "dev-b", "developer", "во вторую").unwrap();
+        store.comment_add("p", 1, "tester2", "tester", "и ещё в первую").unwrap();
+        assert_eq!(store.comments_read("p", 1, None).unwrap().comments.len(), 2);
+        assert_eq!(store.comments_read("p", 2, None).unwrap().comments.len(), 1);
+        assert!(comments_file(&dir, "p", 1).exists() && comments_file(&dir, "p", 2).exists());
+        // правки/удаления нет: повторная запись того же текста — новый комментарий с новым id
+        let c = store.comment_add("p", 1, "dev-a", "developer", "в первую").unwrap();
+        assert_eq!(c.id, 3);
+        assert_eq!(store.comments_read("p", 1, None).unwrap().comments.len(), 3);
     }
 }

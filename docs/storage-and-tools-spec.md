@@ -88,6 +88,8 @@ taskcraft-cli task import <project> <file|-> [--status <st>] [--owner <name>] [-
 taskcraft-cli task claim <project> <id> --agent <a> [--require-owner] [--lease-ttl <sec>]
 taskcraft-cli task release <project> <id> --agent <a> [--force]
 taskcraft-cli task next <project> --agent <a> [--role <r>] [--require-owner]
+taskcraft-cli task comment add <project> <id> --author <a> --role <r> --text <text>
+taskcraft-cli task comment list <project> <id> [--limit <n>]
 taskcraft-cli journal append <project> <text> [--author <name>]
 taskcraft-cli journal read <project> [--limit <N>]
 Глобально --data-dir <path> (env TASKCRAFT_DATA_DIR). Вывод — в stdout (`#<id> [<status>] <subject>` + owner, если есть), ошибки — в stderr с кодом ≠ 0; в режиме mcp на stdout только протокол.
@@ -289,6 +291,19 @@ Out of scope (deferred): полное UI-редактирование subject/de
 - `task next` без работы: пустой stdout, exit 0 (MCP: `null`, isError=false).
 - Тексты ошибок — дословно по §3.1/§3.2/§3.5; в `already claimed by '<agent>'` подставляется ТЕКУЩИЙ держатель захвата (а не запрашивающий агент).
 - probe_mcp.py обновлён в этом же коммите: точный список 11 инструментов + сценарий claim/no-op/чужой захват/invalid agent/invalid lease_ttl/require_owner/release/blocked_by/priority-порядок.
+
+### 12.10. Реализация фазы #47 (комментарии, back-end) — as-built, 2026-11-30
+
+Код: модель и хранилище — `src/store.rs` (`Comment`, `CommentsFile {task_id, next_id, comments[]}`, `CommentsView {task_id, comments}`, `ALLOWED_ROLES`, `validate_role`, `comment_add`, `comments_read`, `load_comments`); MCP — `src/mcp.rs` (`task_comment_add`, `task_comments_read`; итог **13** инструментов, Д19); CLI — `src/main.rs` (`task comment add|list`); API — `src/ui.rs` (`GET|POST /api/tasks/{id}/comments`, `WriteRoute::Comment`, `CommentPayload` с `deny_unknown_fields`). HTML/JS доски НЕ менялись — это #48.
+
+- Файл: `data/<project>/comments/<task_id>.json` = `{task_id, next_id, comments[]}`; отсутствие файла или каталога = пустой список (§6.1), не ошибка. Запись под тем же локом каталога проекта, tmp+rename внутри `comments/`; формат §6.3 (UTF-8 без BOM, LF, отступ 2, пустая строка в конце).
+- `id` берётся из `next_id`, монотонен, не переиспользуется; порядок в файле — по возрастанию id; выдача сортируется по `created_at` затем `id` (секундная точность → id как тай-брейкер); `limit` = последние N.
+- Валидация и точные тексты ошибок: `role` только из набора §2.4 → `invalid role: '<v>' (allowed: человек, leader, manager, analyst, designer, developer, tester, agent, system)`; `text` непустой после trim → `comment text must not be empty`; `author` непустой после trim → `comment author must not be empty` (в спеке явно не оговорено — введено как защита от анонимных записей); задача должна существовать → `task not found: #<id> in project '<p>'`. Правки и удаления комментария нет (Д15: правка = новый комментарий).
+- Комментарии НЕ меняют `updated_at` задачи и не пишутся в tasks.json (проверено sha256 tasks.json до/после).
+- API (§5.3): `GET` → 200 `{task_id, comments[]}`, 404 если задачи нет, 400 без `project`; `POST` → **201** с созданным комментарием, payload строго `{author, role, text}` (лишний ключ → 400 `unknown field`), security по §11-паттерну (415 media type, 403 Origin, 403 Host) — при отказе файл не мутируется; `PUT/DELETE/PATCH` → 405 `Allow: GET, POST`.
+- `.gitattributes`: добавлена строка `data/**/comments/*.json text eol=lf` (§6.4; фактически покрывается общим `*.json text eol=lf`, указана явно по спеке).
+- Пробы: `probe_mcp.py` — точный список 13 инструментов + сценарий комментариев (пустой список, add, порядок, limit, кириллица, tasks.json байт-в-байт, 4 точных ошибки, отсутствие `role` → JSON-RPC -32602); `probe_ui.py` — блок из 20 проверок API комментариев (200/201/400/404/403/405/415, sha256 при отказах, `updated_at` задачи не меняется).
+- Тесты: 6 новых в `src/store.rs` — валидация role/author/text БЕЗ создания файла и каталога, несуществующая задача, отсутствие файла = пустой список, порядок/id/limit/форма файла/«не в tasks.json», кириллица + неизменность `updated_at` + формат файла (BOM/CRLF/отступ/trailing newline), отдельные файлы на задачу и append-only (повтор текста = новый id).
 
 ## 13. Дельта: ручная смена статуса через доску (таска #35, срез A)
 

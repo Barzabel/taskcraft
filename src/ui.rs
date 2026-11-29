@@ -277,14 +277,25 @@ struct StatusPayload {
     owner: Option<String>,
 }
 
+/// POST /api/tasks/{id}/comments (bus-spec §5.3): strictly {author, role, text}.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CommentPayload {
+    author: String,
+    role: String,
+    text: String,
+}
+
 enum WriteRoute<'a> {
     Create,
     Transfer(&'a str),
     Accept(&'a str),
     Status(&'a str),
+    /// v0.5 #47: the only new write route — append-only comment.
+    Comment(&'a str),
 }
 
-/// The exactly three v0.4 write routes (§11); anything else is not a write route.
+/// The v0.4 write routes (§11) plus v0.5 comments (§5.3); anything else is not a write route.
 fn write_route_for(path: &str) -> Option<WriteRoute<'_>> {
     if path == "/api/tasks" {
         return Some(WriteRoute::Create);
@@ -296,11 +307,28 @@ fn write_route_for(path: &str) -> Option<WriteRoute<'_>> {
                 "transfer" => Some(WriteRoute::Transfer(id)),
                 "accept" => Some(WriteRoute::Accept(id)),
                 "status" => Some(WriteRoute::Status(id)),
+                "comments" => Some(WriteRoute::Comment(id)),
                 _ => None,
             };
         }
     }
     None
+}
+
+/// Raw id segment of GET /api/tasks/{id}/comments (bus-spec §5.3).
+fn comments_id_from_path(path: &str) -> Option<&str> {
+    let mut parts = path.split('/');
+    match (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) {
+        (Some(""), Some("api"), Some("tasks"), Some(id), Some("comments"), None) => Some(id),
+        _ => None,
+    }
 }
 
 fn header_value<'a>(req: &'a Request, name: &str) -> Option<&'a str> {
@@ -440,6 +468,33 @@ fn handle_status(req: &Request, store: &Store, id: u64) -> Vec<u8> {
     }
 }
 
+/// POST /api/tasks/{id}/comments?project=<p> → 201 with the created comment (§5.3).
+/// Security (§11 pattern) is checked by the caller BEFORE parsing; on refusal nothing mutates.
+fn handle_comment_post(req: &Request, store: &Store, id: u64) -> Vec<u8> {
+    let Some(project) = query_param(&req.query, "project") else {
+        return json_response(400, &error_body("missing query parameter: project"));
+    };
+    let payload: CommentPayload = match serde_json::from_slice(&req.body) {
+        Ok(p) => p,
+        Err(e) => return json_response(400, &error_body(&e.to_string())),
+    };
+    match store.comment_add(&project, id, &payload.author, &payload.role, &payload.text) {
+        Ok(c) => json_response(201, &serde_json::to_vec(&c).expect("serialize comment")),
+        Err(e) => json_response(error_status(&e), &error_body(&e.to_string())),
+    }
+}
+
+/// GET /api/tasks/{id}/comments?project=<p> → 200 { task_id, comments[] }, 404 if no such task.
+fn handle_comments_get(req: &Request, store: &Store, id: u64) -> Vec<u8> {
+    let Some(project) = query_param(&req.query, "project") else {
+        return json_response(400, &error_body("missing query parameter: project"));
+    };
+    match store.comments_read(&project, id, None) {
+        Ok(v) => json_response(200, &serde_json::to_vec(&v).expect("serialize comments")),
+        Err(e) => json_response(error_status(&e), &error_body(&e.to_string())),
+    }
+}
+
 fn error_status(e: &StoreError) -> u16 {
     match e {
         StoreError::ProjectNotFound(_)
@@ -506,6 +561,12 @@ fn route(req: &Request, store: &Store) -> Vec<u8> {
                         json_response(400, &error_body(&format!("invalid task id: '{id}'")))
                     }
                 },
+                WriteRoute::Comment(id) => match id.parse::<u64>() {
+                    Ok(n) => handle_comment_post(req, store, n),
+                    Err(_) => {
+                        json_response(400, &error_body(&format!("invalid task id: '{id}'")))
+                    }
+                },
             };
         }
     }
@@ -517,6 +578,14 @@ fn route(req: &Request, store: &Store) -> Vec<u8> {
             );
         }
         return json_response(405, &error_body("method not allowed: only GET is supported"));
+    }
+    // GET /api/tasks/{id}/comments (§5.3) — path-parameter route, checked before the
+    // exact-path table below.
+    if let Some(id) = comments_id_from_path(&req.path) {
+        return match id.parse::<u64>() {
+            Ok(n) => handle_comments_get(req, store, n),
+            Err(_) => json_response(400, &error_body(&format!("invalid task id: '{id}'"))),
+        };
     }
     match req.path.as_str() {
         "/" | "/index.html" => html_response(INDEX_HTML.as_bytes()),
