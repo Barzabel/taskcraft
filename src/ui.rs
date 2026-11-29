@@ -340,7 +340,7 @@ mod tests {
         assert!(v["tasks"][0]["blocks"].is_array());
         assert!(v.get("skipped").is_none());
         store
-            .task_update("p", 1, None, None, Some("deleted"), None, None, None)
+            .task_update("p", 1, None, None, None, Some("deleted"), None, None, None)
             .unwrap();
         let body = tasks_payload(&store, "p").unwrap();
         let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
@@ -365,7 +365,7 @@ mod tests {
         store.task_create("a", "one", "", None, None, None, None).unwrap();
         store.task_create("a", "two", "", None, None, None, None).unwrap();
         store
-            .task_update("a", 2, None, None, Some("deleted"), None, None, None)
+            .task_update("a", 2, None, None, None, Some("deleted"), None, None, None)
             .unwrap();
         std::fs::write(dir.path().join("broken/tasks.json"), "{ nope").unwrap();
         let body = projects_payload(&store).unwrap();

@@ -89,6 +89,9 @@ enum TaskCmd {
         subject: Option<String>,
         #[arg(long)]
         description: Option<String>,
+        /// Executor's final answer (absent = unchanged, "" = clear)
+        #[arg(long)]
+        result: Option<String>,
         /// Any of the 8 statuses, including deleted
         #[arg(long)]
         status: Option<String>,
@@ -160,6 +163,9 @@ fn print_task_full(v: &TaskView) {
     if !t.description.is_empty() {
         println!("  {}", t.description.replace('\n', "\n  "));
     }
+    if !t.result.is_empty() {
+        println!("  result: {}", t.result.replace('\n', "\n  "));
+    }
     if !t.blocked_by.is_empty() {
         println!("  blocked_by: {:?}", t.blocked_by);
     }
@@ -213,6 +219,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 id,
                 subject,
                 description,
+                result,
                 status,
                 priority,
                 owner,
@@ -226,6 +233,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                     id,
                     subject.as_deref(),
                     description.as_deref(),
+                    result.as_deref(),
                     status.as_deref(),
                     priority.as_deref(),
                     owner,

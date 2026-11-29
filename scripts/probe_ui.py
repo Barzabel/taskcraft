@@ -28,9 +28,10 @@ ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_EXE = ROOT / "target" / "release" / "taskcraft-cli.exe"
 LABELS = ["Бэклог", "В проработке", "Очередь", "В разработке", "На тестировании", "Заблокированы", "Готово"]
 TASK_KEYS = {
-    "id", "project", "subject", "description", "status", "priority", "owner",
+    "id", "project", "subject", "description", "result", "status", "priority", "owner",
     "blocked_by", "created_at", "updated_at", "blocks",
 }
+RES_TEXT = "Итог: строка 1\nстрока 2"
 
 results = []
 
@@ -114,6 +115,24 @@ def main():
         run_cli(exe, data_dir, "task", "create", "alpha", "После удаления", "--status", "refinement")
         cyr = "Кириллица: ёж"
         run_cli(exe, data_dir, "task", "create", "проект-тест", cyr, "--status", "pending")
+        # §10 result через CLI: set (таска 1), set+clear (таска 5), absent (no-op по owner)
+        run_cli(exe, data_dir, "task", "update", "alpha", "1", "--result", RES_TEXT)
+        run_cli(exe, data_dir, "task", "update", "alpha", "5", "--result", "временный")
+        run_cli(exe, data_dir, "task", "update", "alpha", "5", "--result", "")
+        run_cli(exe, data_dir, "task", "update", "alpha", "1", "--owner", "analyst")
+        out1 = run_cli(exe, data_dir, "task", "get", "alpha", "1")
+        out2 = run_cli(exe, data_dir, "task", "get", "alpha", "2")
+        check("CLI get: result печатается после description, пустой не печатается",
+              "result:" in out1 and out1.index("result:") > out1.index("строка 1")
+              and "result:" not in out2, (out1, out2))
+        # legacy: файл v0.2 без ключа result — API трактует отсутствие как ""
+        run_cli(exe, data_dir, "project", "create", "legacy")
+        (data_dir / "legacy" / "tasks.json").write_text(
+            '{"project":"legacy","next_id":2,"tasks":[{"id":1,"project":"legacy",'
+            '"subject":"без result","description":"","status":"pending","priority":"medium",'
+            '"owner":null,"blocked_by":[],"created_at":"2026-11-29T12:00:00Z",'
+            '"updated_at":"2026-11-29T12:00:00Z"}]}\n',
+            encoding="utf-8")
         broken = data_dir / "broken" / "tasks.json"
         broken_bytes = b"{ nope"
         broken.write_bytes(broken_bytes)
@@ -147,15 +166,18 @@ def main():
               html.lstrip().lower().startswith("<!doctype html>")
               and "http://" not in html and "https://" not in html)
         check("7 колонок-статусов в HTML", all(label in html for label in LABELS))
+        check("HTML: «Ответ исполнителя» ровно один раз (drawer, не карточка)",
+              html.count("Ответ исполнителя") == 1)
 
         st, _, body = http("GET", "/api/projects", port)
         projects = json_body(body)
         names = {p["name"]: p for p in projects}
         check("/api/projects: имена, task_count без deleted, ровно 3 поля",
-              st == 200 and set(names) == {"alpha", "проект-тест", "broken"}
+              st == 200 and set(names) == {"alpha", "проект-тест", "broken", "legacy"}
               and names["alpha"]["task_count"] == 4
               and names["проект-тест"]["task_count"] == 1
               and names["broken"]["task_count"] == 0
+              and names["legacy"]["task_count"] == 1
               and all(set(p) == {"name", "created_at", "task_count"} for p in projects),
               body.decode("utf-8", "replace"))
 
@@ -174,12 +196,22 @@ def main():
               and tasks.get(1, {}).get("priority") == "medium"
               and tasks.get(1, {}).get("description") == "строка 1\nстрока 2",
               body.decode("utf-8", "replace"))
+        check("result в API: непустой побайтно равен (CLI --result set)",
+              tasks.get(1, {}).get("result") == RES_TEXT, tasks.get(1))
+        check("result в API: пустой у задачи без result; CLI clear и absent корректны",
+              tasks.get(2, {}).get("result") == "" and tasks.get(5, {}).get("result") == "",
+              (tasks.get(2), tasks.get(5)))
 
         q = urllib.parse.quote("проект-тест")
         st, _, body = http("GET", f"/api/tasks?project={q}", port)
         subjects = [t["subject"] for t in json_body(body).get("tasks", [])]
         check("кириллический проект через percent-encoding, subject побайтно равен",
               st == 200 and subjects == [cyr], (st, subjects))
+
+        st, _, body = http("GET", "/api/tasks?project=legacy", port)
+        lt = json_body(body).get("tasks", [])
+        check('legacy файл без result → API result=""',
+              st == 200 and len(lt) == 1 and lt[0].get("result") == "", body)
 
         # --- §4: ошибки и методы ---
         st, _, body = http("GET", "/api/tasks?project=ghost", port)
