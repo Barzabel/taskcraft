@@ -227,7 +227,7 @@ code { font-size: 12px; color: var(--text); }
   const PRIORITY_BY_KEY = Object.fromEntries(PRIORITIES.map((p) => [p.key, p]));
   const $ = (id) => document.getElementById(id);
   const el = {
-    selectorBtn: $('selector-btn'), selectorName: $('selector-name'), selectorList: $('selector-list'),
+    selector: $('selector'), selectorBtn: $('selector-btn'), selectorName: $('selector-name'), selectorList: $('selector-list'),
     srcPath: $('src-path'), sync: $('sync'), syncText: $('sync-text'), banner: $('banner'),
     boardWrap: $('board-wrap'), board: $('board'), state: $('state'),
     drawerRoot: $('drawer-root'), drawerBackdrop: $('drawer-backdrop'), drawerTitle: $('drawer-title'),
@@ -766,6 +766,7 @@ code { font-size: 12px; color: var(--text); }
       h('h3', { class: 'drawer-subject', text: t.subject }),
       field('Исполнитель', t.owner ? h('span', { text: t.owner }) : h('span', { class: 'chip-none', text: 'не назначен' })),
       t.description ? field('Описание', h('p', { class: 'drawer-desc', text: t.description })) : null,
+      t.result ? field('Ответ исполнителя', h('p', { class: 'drawer-desc', text: t.result })) : null,
       field('Ждёт', idChips(t.blocked_by)),
       field('Блокирует', idChips(t.blocks)),
       h('dl', { class: 'drawer-time' },
@@ -817,8 +818,12 @@ code { font-size: 12px; color: var(--text); }
     while (drawerStack.length && !state.byId.has(drawerStack[drawerStack.length - 1])) drawerStack.pop();
     if (!drawerStack.length) { closeDrawer(); return; }
     const id = drawerStack[drawerStack.length - 1];
+    // Polling re-render destroys the focused node inside drawerBody; without this,
+    // focus falls to <body> and the drawer-scoped Escape/focus-trap handler dies.
+    const focusInBody = el.drawerBody.contains(document.activeElement);
     renderDrawer(state.byId.get(id));
     markOpen(id);
+    if (focusInBody) el.drawerClose.focus();
   }
 
   // ---------- wiring ----------

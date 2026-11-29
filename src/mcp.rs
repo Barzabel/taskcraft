@@ -72,6 +72,9 @@ pub struct TaskUpdateArgs {
     /// New description (absent = unchanged, "" = clear).
     #[serde(default)]
     pub description: Option<String>,
+    /// Executor's final answer: files, evidence, commands (absent = unchanged, "" = clear)
+    #[serde(default)]
+    pub result: Option<String>,
     /// New status (any of the 8, including deleted).
     #[serde(default)]
     pub status: Option<String>,
@@ -181,7 +184,7 @@ impl TaskCraftServer {
     }
 
     #[tool(
-        description = "Update a task: subject, description, status (8 values incl. deleted), priority (low/medium/high/critical), owner (null unassigns), blocked_by (full replacement). Absent fields are unchanged."
+        description = "Update a task: subject, description, result (executor's final answer; \"\" clears), status (8 values incl. deleted), priority (low/medium/high/critical), owner (null unassigns), blocked_by (full replacement). Absent fields are unchanged."
     )]
     fn task_update(
         &self,
@@ -192,6 +195,7 @@ impl TaskCraftServer {
             args.id,
             args.subject.as_deref(),
             args.description.as_deref(),
+            args.result.as_deref(),
             args.status.as_deref(),
             args.priority.as_deref(),
             args.owner,
@@ -403,6 +407,69 @@ mod tests {
             error_text(&s.task_update(Parameters(args))),
             "task not found: #99 in project 'p'"
         );
+    }
+
+    #[test]
+    fn tool_task_update_result_set_absent_clear() {
+        let (_dir, s) = server();
+        s.task_create(Parameters(TaskCreateArgs {
+            project: "p".into(),
+            subject: "t".into(),
+            description: None,
+            status: None,
+            priority: None,
+            owner: None,
+            blocked_by: None,
+        }));
+        // create never accepts result: always ""
+        let v = structured(&s.task_get(Parameters(TaskGetArgs {
+            project: "p".into(),
+            id: 1,
+        })));
+        assert_eq!(v["result"], "");
+        // set
+        let args: TaskUpdateArgs = serde_json::from_value(
+            json!({"project": "p", "id": 1, "result": "итог: файлы, доказательства"}),
+        )
+        .unwrap();
+        let v = structured(&s.task_update(Parameters(args)));
+        assert_eq!(v["result"], "итог: файлы, доказательства");
+        // absent = unchanged
+        let args: TaskUpdateArgs =
+            serde_json::from_value(json!({"project": "p", "id": 1, "subject": "t2"})).unwrap();
+        assert!(args.result.is_none());
+        let v = structured(&s.task_update(Parameters(args)));
+        assert_eq!(v["result"], "итог: файлы, доказательства");
+        // "" = clear
+        let args: TaskUpdateArgs =
+            serde_json::from_value(json!({"project": "p", "id": 1, "result": ""})).unwrap();
+        let v = structured(&s.task_update(Parameters(args)));
+        assert_eq!(v["result"], "");
+        // get/list JSON expose result
+        let v = structured(&s.task_get(Parameters(TaskGetArgs {
+            project: "p".into(),
+            id: 1,
+        })));
+        assert_eq!(v["result"], "");
+        let lst = structured(&s.task_list(Parameters(TaskListArgs {
+            project: "p".into(),
+            status: None,
+            owner: None,
+            priority: None,
+        })));
+        assert_eq!(lst[0]["result"], "");
+    }
+
+    #[test]
+    fn tool_task_create_ignores_extra_result_key() {
+        let (_dir, s) = server();
+        // serde silently ignores the unknown key; create always yields ""
+        let args: TaskCreateArgs = serde_json::from_value(
+            json!({"project": "p", "subject": "t", "result": "попытка"}),
+        )
+        .unwrap();
+        let v = structured(&s.task_create(Parameters(args)));
+        assert_eq!(v["result"], "");
     }
 
     #[test]

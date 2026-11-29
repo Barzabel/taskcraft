@@ -117,6 +117,9 @@ pub struct Task {
     pub project: String,
     pub subject: String,
     pub description: String,
+    /// Executor's final answer (§10). Absent in pre-v0.3 files — serde(default) reads "".
+    #[serde(default)]
+    pub result: String,
     pub status: Status,
     /// Absent in v0.1 files — serde(default) reads them as medium.
     #[serde(default)]
@@ -467,6 +470,7 @@ impl Store {
             project: project.to_string(),
             subject: subject.to_string(),
             description: description.to_string(),
+            result: String::new(),
             status,
             priority,
             owner,
@@ -487,6 +491,7 @@ impl Store {
         id: u64,
         subject: Option<&str>,
         description: Option<&str>,
+        result: Option<&str>,
         status: Option<&str>,
         priority: Option<&str>,
         owner: Option<Option<String>>,
@@ -524,6 +529,9 @@ impl Store {
         }
         if let Some(d) = description {
             updated.description = d.to_string();
+        }
+        if let Some(r) = result {
+            updated.result = r.to_string();
         }
         if let Some(s) = new_status {
             updated.status = s;
@@ -839,7 +847,7 @@ mod tests {
         assert_eq!(store.task_get("p", 2).unwrap().blocks, [3]);
         // self-block
         assert!(matches!(
-            store.task_update("p", 1, None, None, None, None, None, Some(vec![1])),
+            store.task_update("p", 1, None, None, None, None, None, None, Some(vec![1])),
             Err(StoreError::SelfBlock(1))
         ));
         // missing referent
@@ -849,7 +857,7 @@ mod tests {
         ));
         // deleted referent
         store
-            .task_update("p", 2, None, None, Some("deleted"), None, None, None)
+            .task_update("p", 2, None, None, None, Some("deleted"), None, None, None)
             .unwrap();
         assert!(matches!(
             store.task_create("p", "e", "", None, None, None, Some(vec![2])),
@@ -866,7 +874,7 @@ mod tests {
             .task_create("p", "b", "", None, None, None, Some(vec![1]))
             .unwrap(); // 2 blocked_by [1]
         store
-            .task_update("p", 1, None, None, Some("deleted"), None, None, None)
+            .task_update("p", 1, None, None, None, Some("deleted"), None, None, None)
             .unwrap();
         assert_eq!(store.task_get("p", 2).unwrap().task.blocked_by, Vec::<u64>::new());
         // deleted hidden by default, visible via task_get and explicit filter
@@ -891,28 +899,28 @@ mod tests {
             .unwrap();
         // owner null clears
         let v = store
-            .task_update("p", 1, None, None, None, None, Some(None), None)
+            .task_update("p", 1, None, None, None, None, None, Some(None), None)
             .unwrap();
         assert_eq!(v.task.owner, None);
         // description "" clears
         let v = store
-            .task_update("p", 1, None, Some(""), None, None, None, None)
+            .task_update("p", 1, None, Some(""), None, None, None, None, None)
             .unwrap();
         assert_eq!(v.task.description, "");
         // no-op: updated_at unchanged, file bytes unchanged
         let before = fs::read(_dir.path().join("p/tasks.json")).unwrap();
         let ts_before = store.task_get("p", 1).unwrap().task.updated_at;
-        let v = store.task_update("p", 1, None, None, None, None, None, None).unwrap();
+        let v = store.task_update("p", 1, None, None, None, None, None, None, None).unwrap();
         assert_eq!(v.task.updated_at, ts_before);
         assert_eq!(fs::read(_dir.path().join("p/tasks.json")).unwrap(), before);
         // missing task
         assert_eq!(
-            store.task_update("p", 42, Some("x"), None, None, None, None, None).unwrap_err().to_string(),
+            store.task_update("p", 42, Some("x"), None, None, None, None, None, None).unwrap_err().to_string(),
             "task not found: #42 in project 'p'"
         );
         // owner filter
         store
-            .task_update("p", 1, None, None, None, None, Some(Some("dev".into())), None)
+            .task_update("p", 1, None, None, None, None, None, Some(Some("dev".into())), None)
             .unwrap();
         create_task(&store, "p", "other");
         assert_eq!(store.task_list("p", None, Some("dev"), None).unwrap().len(), 1);
@@ -1093,11 +1101,11 @@ mod tests {
         // update into and out of testing
         create_task(&store, "p", "u"); // 2, pending
         let v = store
-            .task_update("p", 2, None, None, Some("testing"), None, None, None)
+            .task_update("p", 2, None, None, None, Some("testing"), None, None, None)
             .unwrap();
         assert_eq!(v.task.status, Status::Testing);
         let v = store
-            .task_update("p", 2, None, None, Some("completed"), None, None, None)
+            .task_update("p", 2, None, None, None, Some("completed"), None, None, None)
             .unwrap();
         assert_eq!(v.task.status, Status::Completed);
         // list filter
@@ -1137,25 +1145,25 @@ mod tests {
         let before = fs::read(&path).unwrap();
         // same value → no-op: file bytes and updated_at unchanged
         let v = store
-            .task_update("p", 1, None, None, None, Some("medium"), None, None)
+            .task_update("p", 1, None, None, None, None, Some("medium"), None, None)
             .unwrap();
         assert_eq!(v.task.priority, Priority::Medium);
         assert_eq!(v.task.updated_at, ts_before);
         assert_eq!(fs::read(&path).unwrap(), before);
         // change → new value persisted
         let v = store
-            .task_update("p", 1, None, None, None, Some("critical"), None, None)
+            .task_update("p", 1, None, None, None, None, Some("critical"), None, None)
             .unwrap();
         assert_eq!(v.task.priority, Priority::Critical);
         assert!(fs::read(&path).unwrap() != before);
         // absent priority → unchanged
         let v = store
-            .task_update("p", 1, Some("t2"), None, None, None, None, None)
+            .task_update("p", 1, Some("t2"), None, None, None, None, None, None)
             .unwrap();
         assert_eq!(v.task.priority, Priority::Critical);
         assert_eq!(
             store
-                .task_update("p", 1, None, None, None, Some("urgent"), None, None)
+                .task_update("p", 1, None, None, None, None, Some("urgent"), None, None)
                 .unwrap_err()
                 .to_string(),
             "invalid priority: 'urgent' (allowed: low, medium, high, critical)"
@@ -1211,11 +1219,134 @@ mod tests {
         assert_eq!(store.task_list("p", None, None, Some("medium")).unwrap().len(), 1);
         // a write persists the field explicitly; reopen reads it back
         store
-            .task_update("p", 1, None, None, None, Some("high"), None, None)
+            .task_update("p", 1, None, None, None, None, Some("high"), None, None)
             .unwrap();
         let text = fs::read_to_string(dir.path().join("p/tasks.json")).unwrap();
         assert!(text.contains("\"priority\": \"high\""));
         let reopened = Store::new(dir.path());
         assert_eq!(reopened.task_get("p", 1).unwrap().task.priority, Priority::High);
+    }
+
+    #[test]
+    fn result_create_default_empty_and_key_order() {
+        let (_dir, store) = setup();
+        store.project_create("p").unwrap();
+        let v = create_task(&store, "p", "t");
+        assert_eq!(v.task.result, "");
+        // key order is part of the file format: result strictly after description
+        let text = fs::read_to_string(_dir.path().join("p/tasks.json")).unwrap();
+        let d = text.find("\"description\"").unwrap();
+        let r = text.find("\"result\"").unwrap();
+        let s = text.find("\"status\"").unwrap();
+        assert!(d < r && r < s, "key order violated: {text}");
+    }
+
+    #[test]
+    fn result_update_set_bump_and_persist() {
+        let (_dir, store) = setup();
+        store.project_create("p").unwrap();
+        create_task(&store, "p", "t"); // 1
+        let path = _dir.path().join("p/tasks.json");
+        let before = store.task_get("p", 1).unwrap().task.updated_at;
+        // now() has second resolution — cross a second boundary to assert the bump
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        let v = store
+            .task_update("p", 1, None, None, Some("итог: src/store.rs, cargo test"), None, None, None, None)
+            .unwrap();
+        assert_eq!(v.task.result, "итог: src/store.rs, cargo test");
+        assert!(v.task.updated_at > before, "updated_at must bump on result change");
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("\"result\": \"итог: src/store.rs, cargo test\""));
+        let reopened = Store::new(_dir.path());
+        assert_eq!(
+            reopened.task_get("p", 1).unwrap().task.result,
+            "итог: src/store.rs, cargo test"
+        );
+    }
+
+    #[test]
+    fn result_update_absent_unchanged_and_clear() {
+        let (_dir, store) = setup();
+        store.project_create("p").unwrap();
+        create_task(&store, "p", "t"); // 1
+        store
+            .task_update("p", 1, None, None, Some("итог"), None, None, None, None)
+            .unwrap();
+        let path = _dir.path().join("p/tasks.json");
+        let bytes = fs::read(&path).unwrap();
+        // absent result in a full no-op update → file bytes untouched
+        let v = store
+            .task_update("p", 1, None, None, None, None, None, None, None)
+            .unwrap();
+        assert_eq!(v.task.result, "итог");
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        // "" clears
+        let v = store
+            .task_update("p", 1, None, None, Some(""), None, None, None, None)
+            .unwrap();
+        assert_eq!(v.task.result, "");
+        assert!(fs::read(&path).unwrap() != bytes);
+        // absent after clear keeps ""
+        let v = store
+            .task_update("p", 1, Some("t2"), None, None, None, None, None, None)
+            .unwrap();
+        assert_eq!(v.task.result, "");
+    }
+
+    #[test]
+    fn result_update_equal_value_is_noop() {
+        let (_dir, store) = setup();
+        store.project_create("p").unwrap();
+        create_task(&store, "p", "t"); // 1
+        store
+            .task_update("p", 1, None, None, Some("итог"), None, None, None, None)
+            .unwrap();
+        let path = _dir.path().join("p/tasks.json");
+        let ts = store.task_get("p", 1).unwrap().task.updated_at;
+        let bytes = fs::read(&path).unwrap();
+        let v = store
+            .task_update("p", 1, None, None, Some("итог"), None, None, None, None)
+            .unwrap();
+        assert_eq!(v.task.updated_at, ts);
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn old_file_without_result_reads_empty_and_write_adds_to_all() {
+        let (dir, store) = setup();
+        store.project_create("p").unwrap();
+        // v0.2 file: two tasks, no result key at all
+        fs::write(
+            dir.path().join("p/tasks.json"),
+            "{\"project\":\"p\",\"next_id\":3,\"tasks\":[\
+             {\"id\":1,\"project\":\"p\",\"subject\":\"старая\",\"description\":\"описание\",\"status\":\"pending\",\"priority\":\"high\",\"owner\":null,\"blocked_by\":[],\"created_at\":\"2026-11-29T12:00:00Z\",\"updated_at\":\"2026-11-29T12:00:00Z\"},\
+             {\"id\":2,\"project\":\"p\",\"subject\":\"ещё\",\"description\":\"\",\"status\":\"completed\",\"priority\":\"low\",\"owner\":\"dev\",\"blocked_by\":[1],\"created_at\":\"2026-11-29T12:00:00Z\",\"updated_at\":\"2026-11-29T12:00:00Z\"}]}\n",
+        )
+        .unwrap();
+        assert_eq!(store.task_get("p", 1).unwrap().task.result, "");
+        assert_eq!(store.task_get("p", 2).unwrap().task.result, "");
+        // any write persists result on ALL tasks; key order; no field loss
+        store
+            .task_update("p", 1, None, None, Some("итог"), None, None, None, None)
+            .unwrap();
+        let text = fs::read_to_string(dir.path().join("p/tasks.json")).unwrap();
+        assert_eq!(text.matches("\"result\"").count(), 2);
+        for seg in text.split("\"id\":").skip(1) {
+            let d = seg.find("\"description\"").unwrap();
+            let r = seg.find("\"result\"").unwrap();
+            let s = seg.find("\"status\"").unwrap();
+            assert!(d < r && r < s, "key order violated: {seg}");
+        }
+        let reopened = Store::new(dir.path());
+        let t1 = reopened.task_get("p", 1).unwrap();
+        let t2 = reopened.task_get("p", 2).unwrap();
+        assert_eq!(t1.task.result, "итог");
+        assert_eq!(t2.task.result, "");
+        assert_eq!(t1.task.subject, "старая");
+        assert_eq!(t1.task.description, "описание");
+        assert_eq!(t1.task.priority, Priority::High);
+        assert_eq!(t2.task.owner.as_deref(), Some("dev"));
+        assert_eq!(t2.task.blocked_by, vec![1]);
+        assert_eq!(t2.task.status, Status::Completed);
     }
 }

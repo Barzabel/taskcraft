@@ -28,6 +28,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from pathlib import Path
 
 DEFAULT_EXE = str(Path(__file__).resolve().parent.parent / "target" / "release" / "taskcraft-cli.exe")
@@ -44,6 +45,8 @@ EXPECTED_TOOLS = {
 CYR_SUBJECT = "Задача с кириллицей — ёжик"
 CYR_DESC = "Описание: проверка UTF-8 и точного равенства строк"
 CYR_JOURNAL = "решение: кириллическая запись журнала"
+CYR_RESULT = "Итог исполнителя: файлы src/store.rs, доказательства cargo test"
+RESULT_DOC = 'Executor\'s final answer: files, evidence, commands (absent = unchanged, "" = clear)'
 
 
 class ProbeError(Exception):
@@ -255,6 +258,51 @@ def main() -> int:
             "task_list contains id with same subject",
             any(x.get("id") == 1 and x.get("subject") == CYR_SUBJECT for x in lst),
             str(lst),
+        )
+
+        # §10 result: create always "", extra key ignored, schema doc verbatim
+        check('result: create defaults to ""', t.get("result") == "", str(t))
+        t_extra = client.call_tool(
+            "task_create",
+            {"project": "probe", "subject": "лишний ключ", "result": "игнорируется"},
+        )
+        check(
+            "result: extra create key silently ignored",
+            t_extra.get("result") == "",
+            str(t_extra),
+        )
+        # keep the probe project at one visible task for Р.5 below
+        client.call_tool(
+            "task_update", {"project": "probe", "id": t_extra["id"], "status": "deleted"}
+        )
+        tu = next(x for x in tools if x["name"] == "task_update")
+        check(
+            "result: task_update inputSchema doc verbatim",
+            tu.get("inputSchema", {}).get("properties", {}).get("result", {}).get("description")
+            == RESULT_DOC,
+            str(tu.get("inputSchema", {}).get("properties", {}).get("result")),
+        )
+        # set / absent / clear with updated_at bump (now() has second resolution)
+        g0 = client.call_tool("task_get", {"project": "probe", "id": 1})
+        time.sleep(1.1)
+        u = client.call_tool("task_update", {"project": "probe", "id": 1, "result": CYR_RESULT})
+        check(
+            "result: update sets exact Cyrillic value, updated_at bumps",
+            u.get("result") == CYR_RESULT and u.get("updated_at") > g0.get("updated_at"),
+            str(u),
+        )
+        raw = read_data_file(data_dir, "probe", "tasks.json")
+        check("result: persisted on disk as UTF-8", CYR_RESULT.encode("utf-8") in raw)
+        u = client.call_tool("task_update", {"project": "probe", "id": 1, "subject": CYR_SUBJECT})
+        check("result: absent = unchanged", u.get("result") == CYR_RESULT, str(u))
+        u = client.call_tool("task_update", {"project": "probe", "id": 1, "result": ""})
+        check('result: "" clears', u.get("result") == "", str(u))
+        g = client.call_tool("task_get", {"project": "probe", "id": 1})
+        lst = client.call_tool("task_list", {"project": "probe"})
+        check(
+            "result: get/list JSON contain result key",
+            "result" in g and all("result" in x for x in lst),
+            str(g),
         )
 
         j = client.call_tool(
