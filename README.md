@@ -108,7 +108,7 @@ The board is the human side of the tracker — agents keep using CLI/MCP. Exactl
 
 `human_accepted` is human-only by design: MCP `task_update` rejects it with `human_accepted can only be set by human via UI`, and the CLI has no flag for it. Moving a task out of `completed` resets it to `false`. Agent answers (`result`) and human confirmation are separate fields and are never mixed.
 
-Keyboard: a card opens on click anywhere on it, or on `Enter`/`Space` when its subject button has focus; `Esc` closes the drawer and returns focus to that card. Status changes other than the transfer above remain CLI/MCP-only.
+Keyboard: a card opens on click anywhere on it, or on `Enter`/`Space` when its subject button has focus; `Esc` closes the drawer and returns focus to that card. Status changes are done via the select in the drawer (or CLI/MCP).
 
 ### Write API
 
@@ -116,9 +116,10 @@ Keyboard: a card opens on click anywhere on it, or on `Enter`/`Space` when its s
 POST /api/tasks                                 { project, subject, description?, priority? }
 POST /api/tasks/{id}/transfer?project=<name>    { owner }
 POST /api/tasks/{id}/accept?project=<name>      { accepted }
+POST /api/tasks/{id}/status?project=<name>      { status, owner? }
 ```
 
-- Payloads are strict — unknown keys give `400`. Create always lands in `backlog`; transfer works only from `backlog`, accept only on `completed` (otherwise `409`).
+- Payloads are strict — unknown keys give `400`. Create always lands in `backlog`; transfer works only from `backlog`, accept only on `completed` (otherwise `409`). Status change: `status` must be one of `backlog, refinement, pending, in_progress, testing, blocked, completed` (not `deleted`); `in_progress` requires `owner` (existing or provided); `deleted` is not allowed via UI.
 - Anti-CSRF / DNS-rebind: `Content-Type: application/json` is required (else `415`); `Origin` (when present) and `Host` must be `127.0.0.1:7878` or `localhost:7878` (else `403`). A refused request never touches the files.
 - Writes go through the same store as CLI/MCP (per-project lock file + atomic replace), so a board write and an agent write cannot corrupt `tasks.json`.
 - Read API: `GET /api/projects`, `GET /api/tasks?project=<name>`. Any other method or path → `405` / `404`. Errors are `{ "error": "..." }`.

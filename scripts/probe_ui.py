@@ -1,20 +1,21 @@
+# -*- coding: utf-8 -*-
 """taskcraft ui probe: Кр.6 и Р.9 из docs/storage-and-tools-spec.md + §11 (v0.4).
 
 Запускает `taskcraft-cli ui` с временным каталогом данных (через --data-dir),
 готовит данные обычным CLI и проверяет HTTP-API доски, привязку к 127.0.0.1
 и остановку сервера. С v0.4 (§11) также проверяет три write-маршрута (create/transfer/accept),
 security-отказы 415/403 с точными текстами и транспорт: тела >1 КБ (кириллица),
-Expect: 100-continue, второй запрос на том же соединении, «висящий» клиент не
-блокирует остальных. С фазы D4 дополнительно: UI-контракт v0.4 в served HTML
-(действие «Передать в разработку», чекбокс «Подтверждено человеком», бейдж
-«подтверждено человеком», клавиатурная цель .card-subject вместо role=button)
-и человеческий поток create -> transfer -> accept с проверкой данных бейджа.
-Браузерную часть (отрисовку, drawer, polling) probe не заменяет — её смотрят
-глазами на той же странице.
+Expect: 100-continue, второй запрос на том же соединении, "visyashchiy" klient ne
+blokiruet ostalnykh. S fazy D4 dopolnitelno: UI-kontrakt v0.4 v served HTML
+(deystvie "Peredat v razrabotku", chekboks "Podtverzhdeno chelovekom", beydzh
+"podtverzhdeno chelovekom", klaviaturnaya tsel .card-subject vmesto role=button)
+i chelovecheskiy potok create -> transfer -> accept s proverkoy dannykh beydzha.
+Brauzernuyu chast (otrisovku, drawer, polling) probe ne zamenyaet — ee smotryat
+glazami na toy zhe stranitse.
 
-    python scripts/probe_ui.py [--exe <taskcraft-cli.exe>] [--port 7878] [--keep-data]
+    python scripts/probe_ui.py [--exe <taskcraft-cli.exe>] [--port 7879] [--keep-data]
 
-Код возврата 0 и строка `UI PROBE OK` — успех.
+Kod vozvrata 0 i stroka `UI PROBE OK` — uspekha.
 """
 
 import argparse
@@ -179,7 +180,7 @@ def json_body(body):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--exe", default=str(DEFAULT_EXE))
-    ap.add_argument("--port", type=int, default=7878)
+    ap.add_argument("--port", type=int, default=7879)
     ap.add_argument("--keep-data", action="store_true")
     a = ap.parse_args()
 
@@ -364,7 +365,7 @@ def main():
 
         st, _, body = http("GET", "/api/tasks?project=legacy", port)
         lt = json_body(body).get("tasks", [])
-        check('legacy файл без result → API result=""',
+        check('legacy файл без result -> API result=""',
               st == 200 and len(lt) == 1 and lt[0].get("result") == "", body)
 
         # --- §4: ошибки и методы ---
