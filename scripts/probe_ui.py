@@ -181,7 +181,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--exe", default=str(DEFAULT_EXE))
     ap.add_argument("--port", type=int, default=7879,
-                    help="TCP port (default 7879 to avoid conflict with live board on 7878; write requests only accepted when server listens on 7878, see #59)")
+                    help="default 7879; live board occupies 7878 — probe aborts if the port is in use; write requests are accepted only when Host/Origin header matches 127.0.0.1:7878 (port-dependent allowlist pending #59)")
     ap.add_argument("--allow-live-port", action="store_true",
                     help="Allow running on port 7878 (live board port). DANGER: may mutate real user data. Use only if you know 7878 is free.")
     ap.add_argument("--keep-data", action="store_true")
