@@ -180,6 +180,20 @@ pub struct TaskNextArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct TaskWaitArgs {
+    /// Project name.
+    pub project: String,
+    /// Agent id waiting for work: 1..64 chars of A-Za-z0-9._-
+    pub agent: String,
+    /// Maximum wait time in milliseconds (1..300000, default 30000).
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+    /// Poll interval in milliseconds (50..5000, default 200).
+    #[serde(default)]
+    pub poll_ms: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct TaskCommentAddArgs {
     /// Project name.
     pub project: String,
@@ -379,6 +393,25 @@ impl TaskCraftServer {
         }
     }
 
+    
+    #[tool(
+        description = "Long-poll wait for the next available task for an agent (bus-spec 4.1). Returns the first available task (same filter as task_next with require_owner=true) or null on timeout with waited_ms. Does not hold the lock; reads snapshots with poll_ms interval. Does not mutate files. timeout_ms (1..300000, default 30000), poll_ms (50..5000, default 200). Returns {task: Task|null, waited_ms: u64}."
+    )]
+    fn task_wait(&self, Parameters(args): Parameters<TaskWaitArgs>) -> CallToolResult {
+        let timeout_ms = args.timeout_ms.unwrap_or(30000);
+        let poll_ms = args.poll_ms.unwrap_or(200);
+        match self.store.task_wait(
+            &args.project,
+            &args.agent,
+            timeout_ms,
+            poll_ms,
+        ) {
+            Ok((Some(v), waited_ms)) => ok(serde_json::json!({ "task": v, "waited_ms": waited_ms })),
+            Ok((None, waited_ms)) => ok(serde_json::json!({ "task": null, "waited_ms": waited_ms })),
+            Err(e) => err(e),
+        }
+    }
+
     #[tool(
         description = "Add a comment to a task (append-only, bus-spec 2.5). author is a free string, role must be one of человек/leader/manager/analyst/designer/developer/tester/agent/system, text must be non-empty. Comments live in comments/<task_id>.json, never in tasks.json, and do NOT change the task's updated_at. Editing is not supported - a correction is a new comment. Errors: \"invalid role: '<r>' (allowed: человек, leader, manager, analyst, designer, developer, tester, agent, system)\", \"comment text must not be empty\", \"comment author must not be empty\", \"task not found: #<id> in project '<p>'\"."
     )]
@@ -469,7 +502,7 @@ mod tests {
     }
 
     #[test]
-    fn router_exposes_exactly_the_thirteen_tools() {
+    fn router_exposes_exactly_fourteen_tools() {
         let router = TaskCraftServer::tool_router();
         let mut names: Vec<String> = router
             .list_all()
@@ -477,7 +510,7 @@ mod tests {
             .map(|t| t.name.to_string())
             .collect();
         names.sort();
-        // Д19: 8 (v0.1) → 11 после #46 → 13 после #47 (task_comment_add/task_comments_read).
+        // Д19: 8 (v0.1) → 11 после #46 → 13 после #47 → 14 после #49 (task_wait).
         assert_eq!(
             names,
             [
@@ -494,6 +527,7 @@ mod tests {
                 "task_next",
                 "task_release",
                 "task_update",
+                "task_wait",
             ]
         );
     }

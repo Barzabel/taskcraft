@@ -237,6 +237,10 @@ pub enum StoreError {
     InvalidRole(String),
     EmptyCommentText,
     EmptyCommentAuthor,
+    /// bus-spec §4.1: poll_ms must be 50..5000.
+    InvalidPollMs,
+    /// bus-spec §4.1: timeout_ms must be 1..300000.
+    InvalidTimeoutMs,
 }
 
 impl fmt::Display for StoreError {
@@ -295,6 +299,8 @@ impl fmt::Display for StoreError {
             }
             StoreError::EmptyCommentText => write!(f, "comment text must not be empty"),
             StoreError::EmptyCommentAuthor => write!(f, "comment author must not be empty"),
+            StoreError::InvalidPollMs => write!(f, "invalid poll_ms: must be 50..5000"),
+            StoreError::InvalidTimeoutMs => write!(f, "invalid timeout_ms: must be 1..300000"),
         }
     }
 }
@@ -1154,6 +1160,80 @@ impl Store {
                 .then(a.id.cmp(&b.id))
         });
         Ok(candidates.first().map(|t| Self::view(&data, t)))
+    }
+
+    /// bus-spec §4.1: long-poll wait for the next available task for an agent.
+    /// Returns the first available task (same selection as `task_next` with require_owner=true)
+    /// or None on timeout. Does NOT hold the lock during wait; reads snapshots with `poll_ms` interval.
+    /// Does NOT mutate any files; timeout is not an error (returns None with waited_ms).
+    /// Poll interval: 50..5000 ms; timeout: 1..300000 ms.
+    pub fn task_wait(
+        &self,
+        project: &str,
+        agent: &str,
+        timeout_ms: u64,
+        poll_ms: u64,
+    ) -> Result<(Option<TaskView>, u64)> {
+        validate_agent(agent)?;
+        if poll_ms < 50 || poll_ms > 5000 {
+            return Err(StoreError::InvalidPollMs);
+        }
+        if timeout_ms == 0 || timeout_ms > 300000 {
+            return Err(StoreError::InvalidTimeoutMs);
+        }
+
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(timeout_ms);
+
+        loop {
+            // Check if deadline passed
+            if Instant::now() >= deadline {
+                let waited = start.elapsed().as_millis() as u64;
+                return Ok((None, waited));
+            }
+
+            // Read current snapshot (readers never lock)
+            let dir = self.project_dir(project)?;
+            let data = self.load_tasks(&dir, project)?;
+
+            // Same selection logic as task_next with require_owner=true
+            let blockers_done = |t: &Task| {
+                t.blocked_by.iter().all(|b| {
+                    data.tasks.iter().any(|o| {
+                        o.id == *b && (o.status == Status::Completed || o.status == Status::Deleted)
+                    })
+                })
+            };
+
+            let mut candidates: Vec<&Task> = data
+                .tasks
+                .iter()
+                .filter(|t| {
+                    t.status == Status::Pending
+                        && t.claimed_by.is_none()
+                        && blockers_done(t)
+                        && (t.owner.is_none() || t.owner.as_deref() == Some(agent))
+                })
+                .collect();
+
+            candidates.sort_by(|a, b| {
+                priority_rank(a.priority)
+                    .cmp(&priority_rank(b.priority))
+                    .then(a.id.cmp(&b.id))
+            });
+
+            if let Some(task) = candidates.first() {
+                let waited = start.elapsed().as_millis() as u64;
+                return Ok((Some(Self::view(&data, task)), waited));
+            }
+
+            // Sleep for poll_ms, but don't overshoot deadline
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let sleep = Duration::from_millis(poll_ms).min(remaining);
+            if sleep.as_millis() > 0 {
+                std::thread::sleep(sleep);
+            }
+        }
     }
 
     fn comments_path(dir: &Path, task_id: u64) -> PathBuf {

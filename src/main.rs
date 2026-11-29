@@ -195,6 +195,19 @@ enum TaskCmd {
         #[arg(long)]
         require_owner: bool,
     },
+    /// Long-poll wait for next task for an agent (bus-spec §4.1). Returns task or empty on timeout.
+    Wait {
+        project: String,
+        /// Agent id: 1..64 chars of A-Za-z0-9._-
+        #[arg(long)]
+        agent: String,
+        /// Timeout in milliseconds (1..300000, default 30000)
+        #[arg(long)]
+        timeout_ms: Option<u64>,
+        /// Poll interval in milliseconds (50..5000, default 200)
+        #[arg(long)]
+        poll_ms: Option<u64>,
+    },
     /// Append-only comments on a task (bus-spec §2.5, v0.5 #47).
     Comment {
         #[command(subcommand)]
@@ -488,6 +501,24 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                     store.task_next(&project, &agent, role.as_deref(), require_owner)?
                 {
                     print_task_full(&v);
+                }
+            }
+            TaskCmd::Wait {
+                project,
+                agent,
+                timeout_ms,
+                poll_ms,
+            } => {
+                let timeout_ms = timeout_ms.unwrap_or(30000);
+                let poll_ms = poll_ms.unwrap_or(200);
+                match store.task_wait(&project, &agent, timeout_ms, poll_ms)? {
+                    (Some(v), waited_ms) => {
+                        print_task_full(&v);
+                        eprintln!("waited_ms: {}", waited_ms);
+                    }
+                    (None, waited_ms) => {
+                        eprintln!("waited_ms: {}", waited_ms);
+                    }
                 }
             }
             TaskCmd::Comment { cmd } => match cmd {
