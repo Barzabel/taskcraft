@@ -1,8 +1,8 @@
-# taskcraft ui — UI-спека канбан-доски (v0.1, read-only)
+# taskcraft ui — UI-спека канбан-доски (v0.4, write-срез human-in-the-loop)
 
-Таска #5 (designer) → потребитель #6 (developer); обновлено по #8 — 6 статусов; обновлено по #17 — дельта v0.3: секция «Ответ исполнителя» приведена к общему паттерну полей drawer (§4.2). Субкоманда `taskcraft-cli ui`: тот же бинарь, HTTP только на 127.0.0.1, без внешних сервисов, без авторизации. Доска — read-only окно в файлы `data\<project>\`; редактирование только через CLI/MCP.
+Таска #5 (designer) → потребитель #6 (developer); обновлено по #8 — 6 статусов; обновлено по #17 — дельта v0.3: секция «Ответ исполнителя» приведена к общему паттерну полей drawer (§4.2); обновлено по #6 — дельта v0.4: write-срез human-in-the-loop (§8). Субкоманда `taskcraft-cli ui`: тот же бинарь, HTTP только на 127.0.0.1, без внешних сервисов, без авторизации. Доска — окно в файлы `data\<project>\`, read-only по умолчанию + три write-действия ЧЕЛОВЕКА (§8): создание таски в бэклог, передача в разработку, подтверждение приёмки. Полное редактирование — трекер-таска «UI-редактирование v0.2», вне среза; агенты редактируют через CLI/MCP. Security write-запросов (JSON Content-Type, Origin/Host allowlist) — storage-and-tools-spec.md §11.
 
-Модель тасок (зафиксировано #8): 6 хранимых статусов `backlog | refinement | pending | in_progress | blocked | completed`. Остальная схема полей уточняется аналитиком в #2; допущения помечены ⚠ — при расхождении правится маппинг, не дизайн.
+Модель тасок (зафиксировано #8, обновлено #10/#17): 7 хранимых статусов `backlog | refinement | pending | in_progress | testing | blocked | completed`. Остальная схема полей уточняется аналитиком в #2; допущения помечены ⚠ — при расхождении правится маппинг, не дизайн.
 
 ---
 
@@ -63,8 +63,8 @@ App-shell на весь viewport, без центрированной узкой
 
 ```
 ┌──────────────────────────────────────────────────────────────────────────────────┐
-│ taskcraft  [Проект: taskcraft ▾]               data\taskcraft\tasks.json         │
-│                                               ● обновлено 12:03:45  read-only    │
+│ taskcraft  [Проект: taskcraft ▾] [+ Новая таска]   data\taskcraft\tasks.json     │
+│                                               ● обновлено 12:03:45  запись: человек │
 ├──────────────────────────────────────────────────────────────────────────────────┤
 │ Бэклог · 2  В проработке · 1  Очередь · 3  В разработке · 2  На тестировании · 0  Заблокированы · 1  Готово · 4 │
 │ ┌────────┐  ┌────────┐  ┌────────┐  ┌────────┐  ┌────────┐  ┌────────┐           │
@@ -76,7 +76,7 @@ App-shell на весь viewport, без центрированной узкой
 └──────────────────────────────────────────────────────────────────────────────────┘
 ```
 
-- Шапка (56px, `--surface`, нижняя hairline): слева wordmark + селектор проекта; справа mono-путь к источнику (muted), индикатор синхронизации, тихая текстовая метка «read-only» (`--text-3`, без бейджа-пилюли).
+- Шапка (56px, `--surface`, нижняя hairline): слева wordmark + селектор проекта + кнопка «Новая таска» (§8.1); справа mono-путь к источнику (muted), индикатор синхронизации, тихая текстовая метка режима «запись: человек» (`--text-3`, 12px, без бейджа-пилюли; title «Через доску пишет человек: создание таски, передача в разработку, подтверждение приёмки. Агенты редактируют через CLI/MCP»). Метка «read-only» удалена как вводящая в заблуждение после v0.4.
 - Доска: 7 колонок, порядок **Бэклог (backlog) → В проработке (refinement) → Очередь (pending) → В разработке (in_progress) → На тестировании (testing) → Заблокированы (blocked) → Готово (completed)** — поток слева направо от сырой идеи к готовому; «Заблокированы» — lane-прерывание рядом с «В разработке». Колонки fluid: min 240px, max 360px, равной ширины; на типичном ноутбуне 7 колонок не помещаются — горизонтальный скролл доски (не сжатие карточек), стартовая позиция — левый край. Высота доски = viewport − шапка; вертикальный скролл независим у каждой колонки.
 - Колонка — НЕ boxed-панель: заголовок (статусная точка 8px + label + mono-счётчик) и открытый список карточек. Разделение — пространством, не границами.
 - Точки статусов (8px, всегда в паре с текстовым label, не только цвет): backlog — hollow-кольцо `--text-3`; refinement — hollow-кольцо `--accent`; pending — solid `--text-3`; in_progress — solid `--accent`; blocked — solid `--warn`; completed — solid `--ok`. Логика: hollow = ещё не в потоке (идея/проработка), solid = в потоке или завершено; refinement и in_progress делят синий family, новый оттенок не вводится — graphite-система не расширяется.
@@ -93,12 +93,19 @@ App-shell на весь viewport, без центрированной узкой
 2. Subject: 14/500, максимум 3 строки, обрезка ellipsis; полный текст — в drawer.
 3. Опциональный ряд чипов (12px mono):
    - criteria: `N критериев` (плюрализация: 1 критерий / 2–4 критерия / 5+ критериев; ⚠ если criteria — строка, а не список, чип не показываем);
+   - human_accepted=true: бейдж «подтверждено человеком» — копия id-чипа (mono 12/400, фон `--bg`, radius 4, padding 2 6, `--text-3`; без иконки/emoji/пилюли, семантический цвет не вводим — зелёный уже несёт статус completed). Рендерится после subject, перед чипом blocked; при false/отсутствии поля — ничего;
    - blocked: `ждёт #3` цветом `--warn` (в любой колонке, если `blockedBy` содержит не-completed таски).
+4. Действие «Передать в разработку» — ТОЛЬКО на backlog-карточке (§8.3): тихая текстовая кнопка под subject/чипами.
 
-Карточка — кнопка (`role="button"`, tabindex=0, Enter/Space открывает drawer). Состояния:
+Карточка — контейнер-div с click-to-open; клавиатурная цель — subject-кнопка (эволюция v0.4: внутри карточки появился интерактивный элемент, nested button внутри `role="button"` невидим для AT, поэтому роль кнопки перенесена на subject):
+- контейнер `.card`: без role/tabindex; click по любой области открывает drawer (pointer-поведение не меняется); hover/open/changed-состояния на контейнере;
+- subject — `button.card-subject` (type=button): визуал прежний (14/500, line-clamp 3, ellipsis), сброс кнопочных стилей (background none, border 0, padding 0, width 100%, text-align left, cursor pointer); Enter/Space нативно открывают drawer; aria-label карточки («#N статус, приоритет …: subject») переносится на subject-кнопку;
+- keyboard-focus кольцо сохраняется на всю карточку: `.card:focus-within { outline: 2px solid --accent; outline-offset: 2 }`, у subject-кнопки собственный outline скрыт; у кнопки действия — свой focus-visible outline;
+- возврат фокуса после закрытия drawer — на subject-кнопку карточки (origin).
+Состояния:
 - **default**: как выше;
 - **hover**: граница `#C9D1D7`, cursor pointer; без подъёма/тени;
-- **focus-visible**: outline 2px `--accent`, offset 2;
+- **focus-visible**: outline 2px `--accent`, offset 2 на `.card:focus-within`;
 - **open** (drawer открыт по этой карточке): левая граница 2px `--accent`;
 - **changed** (пришла с автообновлением): фон кратковременно `#EAF1F8` → возврат за 600ms; только при реальном изменении полей, не на каждом polling;
 - **completed**: subject цветом `--text-2`, чипы приглушены (включая чип приоритета — `--text-3` вес 400 для всех значений, critical без исключений); зачёркивания нет;
@@ -106,9 +113,9 @@ App-shell на весь viewport, без центрированной узкой
 
 Маппинг колонок — прямой по хранимому статусу (7 статусов: backlog, refinement, pending, in_progress, testing, blocked, completed; deleted не на доске): один таск — одна колонка, без дублей. Сортировка внутри каждой колонки: critical > high > medium > low, затем id по возрастанию (числовой); клиентская, стабильная, пересчитывается при каждом polling-диффе; перестановка без анимации, changed-подсветка по существующему правилу. UI-контролов сортировки/фильтра нет. Чип `ждёт #id` — информационный, показывается в любой колонке, если `blockedBy` содержит не-completed таски; колонку он не меняет. Смена статусов (включая перевод в blocked и обратно) — только через CLI/MCP, не через UI.
 
-### 4.2 Drawer деталей (read-only просмотр)
+### 4.2 Drawer деталей (просмотр + действия человека §8)
 
-Поля по порядку: ряд 1 — id (mono) + статусная точка с label статуса + чип приоритета (тот же вид, что на карточке; отдельной строки «Приоритет:» нет) → subject (16/500) → owner → description (полный текст, preserve line breaks) → секция «Ответ исполнителя» (Task.result, storage-and-tools-spec.md §10): рендерится тем же паттерном `field()`, что «Описание» и остальные поля drawer — label 12/400 `--text-3`, sentence case, margin-bottom label 4px, отступ между полями 16px (margin-bottom поля; отдельного margin-top нет, новый стиль label не вводим); текст как description (white-space: pre-wrap, overflow-wrap: anywhere, 14/400, line-height 1.55, `--text`), без обрезки и без trim — drawer скроллится; пустой result ("" или поле отсутствует) → секция не рендерится, без плейсхолдеров (truthy-проверка, как у description); на карточке result не показываем. Позиция: в `renderDrawer` (src/ui/index.html) сразу после поля «Описание», перед «Ждёт»; переиспользовать класс `.drawer-desc`, нового CSS не требуется. Изменение result при polling — обычный changed-сигнал карточки (§4.1), отдельных индикаторов нет → criteria списком (каждый пункт с «—», без чекбоксов — редактирования нет) → blockedBy / blocks как кликабельные mono-чипы id (клик открывает drawer того таска, назад — Esc) → createdAt / updatedAt (mono, абсолютные `ДД.ММ.ГГГГ ЧЧ:ММ`, локальная TZ). Заголовок «Таска #12», кнопка × (inline SVG, 16px, stroke 1.5). Label-маппинг статусов: backlog «Бэклог», refinement «В проработке», pending «Очередь», in_progress «В разработке», testing «На тестировании», blocked «Заблокированы», completed «Готово». Focus trap, при закрытии фокус возвращается на карточку. Кнопок редактирования нет.
+Поля по порядку: ряд 1 — id (mono) + статусная точка с label статуса + чип приоритета (тот же вид, что на карточке; отдельной строки «Приоритет:» нет) → subject (16/500) → owner → description (полный текст, preserve line breaks) → секция «Ответ исполнителя» (Task.result, storage-and-tools-spec.md §10): рендерится тем же паттерном `field()`, что «Описание» и остальные поля drawer — label 12/400 `--text-3`, sentence case, margin-bottom label 4px, отступ между полями 16px (margin-bottom поля; отдельного margin-top нет, новый стиль label не вводим); текст как description (white-space: pre-wrap, overflow-wrap: anywhere, 14/400, line-height 1.55, `--text`), без обрезки и без trim — drawer скроллится; пустой result ("" или поле отсутствует) → секция не рендерится, без плейсхолдеров (truthy-проверка, как у description); на карточке result не показываем. Позиция: в `renderDrawer` (src/ui/index.html) сразу после поля «Описание», перед «Ждёт»; переиспользовать класс `.drawer-desc`, нового CSS не требуется. Изменение result при polling — обычный changed-сигнал карточки (§4.1), отдельных индикаторов нет → чекбокс «Подтверждено человеком» (только у completed-таски, §8.4; у не-completed не рендерится вовсе) → criteria списком (каждый пункт с «—», без чекбоксов — редактирования нет) → blockedBy / blocks как кликабельные mono-чипы id (клик открывает drawer того таска, назад — Esc) → createdAt / updatedAt (mono, абсолютные `ДД.ММ.ГГГГ ЧЧ:ММ`, локальная TZ). Заголовок «Таска #12», кнопка × (inline SVG, 16px, stroke 1.5). Label-маппинг статусов: backlog «Бэклог», refinement «В проработке», pending «Очередь», in_progress «В разработке», testing «На тестировании», blocked «Заблокированы», completed «Готово». Focus trap, при закрытии фокус возвращается на subject-кнопку карточки (origin). Кнопок произвольного редактирования нет; действия человека — §8: блок «Передать в разработку» рендерится только у backlog-таски в конце drawer-body (после времени, §8.3), чекбокс приёмки — только у completed (§8.4).
 
 ### 4.3 Селектор проекта
 
@@ -123,6 +130,7 @@ App-shell на весь viewport, без центрированной узкой
 - Обновление диффом по id: карточки не пересоздаются целиком (без мигания и сброса скролла); новые/изменённые получают changed-подсветку; удалённые исчезают без анимации.
 - Индикатор в шапке: точка 8px `--ok` + mono `обновлено ЧЧ:ММ:СС`. При ошибке запроса: точка `--warn`, текст `нет связи, повтор через 5 с`; доска продолжает показывать последние данные + тихий banner под шапкой: «Сервер taskcraft ui не отвечает. Данные могут быть устаревшими.» (фон `#FBF3E4`, текст `--warn`, без иконки-эмодзи). При восстановлении banner исчезает, индикатор зеленеет.
 - Ручной кнопки «Обновить» нет — polling достаточно; клик по индикатору синхронизации делает внеочередной запрос (title «Обновить сейчас»).
+- После успешного write-действия (§8) — немедленный внеочередной refetch, не ждать 5 с; дифф/changed-подсветка по общим правилам (новая таска и переехавшая карточка получают changed-сигнал).
 
 ### 4.5 Empty / loading / error
 
@@ -138,14 +146,14 @@ App-shell на весь viewport, без центрированной узкой
 
 ### 4.6 Иконки и копи
 
-- Иконки: только inline SVG (lucide-подобные, 16px, stroke 1.5, цвет текстовой роли): chevron-down, ×, copy. Никаких emoji.
-- Язык интерфейса — русский, sentence case, без восклицаний и точек в конце labels/кнопок. Labels колонок: «Очередь», «В разработке», «На тестировании», «Заблокированы», «Готово». Метка режима: «read-only». Кнопки: «Скопировать», «Повторить».
+- Иконки: только inline SVG (lucide-подобные, 16px, stroke 1.5, цвет текстовой роли): chevron-down, ×, copy, plus (кнопка «Новая таска», §8.1). Никаких emoji.
+- Язык интерфейса — русский, sentence case, без восклицаний и точек в конце labels/кнопок. Labels колонок: «Очередь», «В разработке», «На тестировании», «Заблокированы», «Готово». Метка режима: «запись: человек». Кнопки: «Скопировать», «Повторить», «Новая таска», «Создать», «Отмена», «Передать в разработку»; чекбокс «Подтверждено человеком».
 - Даты/числа единообразно: `tabular-nums`, время `ЧЧ:ММ:СС`, дата `ДД.ММ.ГГГГ`.
 
 ## 5. Доступность и качество (quality floor)
 
 - Контраст текста ≥ 4.5:1; статусные точки дублируются текстом (не только цвет).
-- Видимый keyboard focus на всех интерактивных элементах; карточки и drawer полностью с клавиатуры.
+- Видимый keyboard focus на всех интерактивных элементах; карточки (subject-кнопка + кнопка действия), drawer и форма создания полностью с клавиатуры; focus trap формы — как у drawer; ошибки форм — `role="alert"`; чекбокс приёмки связан с label нативно (`<label>` обёртка).
 - `prefers-reduced-motion`: changed-подсветка и переходы отключаются.
 - `aria-live="polite"` на индикаторе синхронизации; drawer — `role="dialog"`, `aria-modal`.
 - Никаких внешних запросов: шрифты системные, иконки inline, всё в одном embedded HTML (`include_str!`), vanilla JS + CSS custom properties из §2.
@@ -155,10 +163,59 @@ App-shell на весь viewport, без центрированной узкой
 UI ожидает от localhost-сервера (snake_case по storage-and-tools-spec.md §4/§9):
 - `GET /api/projects` → `[{ "name": "taskcraft", "created_at": "...", "task_count": 7 }]`
 - `GET /api/tasks?project=<name>` → `{ "project": "...", "tasks": [Task] }` (без deleted; поля skipped нет)
-- Task: `{ id, project, subject, description, result: string, status: "backlog|refinement|pending|in_progress|testing|blocked|completed", priority: "low|medium|high|critical", owner, blocked_by: id[], blocks: id[], created_at, updated_at }` (ISO 8601; отсутствие priority = medium, отсутствие result = ""; enum статусов — §9.2).
-- Ошибки: HTTP 4xx/5xx + `{ "error": "человекочитаемый текст" }` → banner §4.5.
+- Task: `{ id, project, subject, description, result: string, status: "backlog|refinement|pending|in_progress|testing|blocked|completed", priority: "low|medium|high|critical", human_accepted: bool, owner, blocked_by: id[], blocks: id[], created_at, updated_at }` (ISO 8601; отсутствие priority = medium, отсутствие result = "", отсутствие human_accepted = false; enum статусов — §9.2).
+- Write-контракт (v0.4, полностью — storage-and-tools-spec.md §11): `POST /api/tasks` `{project, subject, description?, priority?}` (deny_unknown_fields; сервер форсирует backlog/owner=null/human_accepted=false; priority default medium); `POST /api/tasks/{id}/transfer` `{owner}` (непустой после trim; только backlog→in_progress); `POST /api/tasks/{id}/accept` `{accepted: bool}` (только completed). UI шлёт `Content-Type: application/json` (обязателен, иначе 415); Origin/Host — same-origin allowlist §11 (403). Прочие методы/пути — 404/405 как раньше.
+- Ошибки: HTTP 4xx/5xx + `{ "error": "человекочитаемый текст" }` → banner §4.5; ошибки write-запросов показываются в форме/блоке действия текстом store (§8), не в banner.
 - Поля, которых нет в схеме (например `criteria`), UI деградирует gracefully: чип/секция просто не рендерится.
 
-## 7. Вне scope v0.1
+## 7. Вне scope
 
-Редактирование/drag-and-drop, фильтры и поиск, тёмная тема, WebSocket, несколько досок/вкладок, мобильное приложение. Не изобретать.
+Полное UI-редактирование subject/description/priority/status/blocked_by, удаление, drag-and-drop — трекер-таска «UI-редактирование v0.2»; создание проекта из UI; установка human_accepted через MCP/CLI (никогда — семантика человеческого подтверждения); фильтры и поиск, тёмная тема, WebSocket, несколько досок/вкладок, мобильное приложение, авторизация/многопользовательность. V2-кандидат (отложено юзером, не требование): автоподхват таски менеджером из «готово к работе». Не изобретать.
+
+## 8. Write-срез v0.4: human-in-the-loop (дельта #6; контракт — storage-and-tools-spec.md §11)
+
+Три действия человека, больше никаких write-поверхностей. Система не расширяется: существующие токены §2, кнопки `.btn`/`.btn-quiet`/`.btn-primary`, чипы, паттерн `field()` и overlay-drawer. Новый CSS — только `.input` (поля форм), `.card-action`, `.card-accepted`, `.form-error`, `.accept-label`, `.card:focus-within` (см. ниже). Семантические цвета — по-прежнему только у статусов и ошибок; accent — у primary-кнопок форм, фокуса и in_progress.
+
+### 8.1 Точка входа и метка режима
+
+- Кнопка «Новая таска» в шапке, сразу после селектора проекта: `.btn.btn-quiet` (height 32, radius 6, 13/500, `--text-2`, граница `--border`, hover — `--border-hover`/`--text`) + inline SVG plus 16px stroke 1.5 (`--text-2`). Тихая, не accent — хром остаётся тихим. Нативная button, Enter/Space.
+- Нет ни одного проекта → кнопка disabled, title «Сначала создайте проект через CLI/MCP».
+- Метка режима: «запись: человек» (стиль прежней `.mode`: 12px `--text-3`), title — см. §3.
+
+### 8.2 Форма создания таски
+
+Overlay той же системы, что drawer: правая панель 400px (`--surface`, левая hairline, radius 0), поверх доски без затемнения; на <900px — на всю ширину. `role="dialog"`, `aria-modal`, `aria-labelledby` на заголовок; focus trap, Esc/× закрывают (как drawer). Форма и drawer деталей взаимоисключающи: открытие одного закрывает другое. При переключении проекта форма закрывается (черновик не сохраняем — локальный инструмент, подтверждений не плодим).
+
+- Шапка панели: «Новая таска» (16/500) + кнопка × (inline SVG 16, stroke 1.5).
+- Тело (padding 24, скроллится), поля паттерном `field()` (label `.field-label` 12/400 `--text-3` mb 4, поле mb 16):
+  1. «Проект» — статичный текст текущего проекта (14/400 `--text-2`), НЕ input: создание/выбор проекта здесь вне скоупа, проект берётся из селектора шапки.
+  2. «Название» — `input.input` (subject), обязательный.
+  3. «Описание» — `textarea.input`, опциональный, min-height 96px, resize vertical, строки сохраняются как есть.
+  4. «Приоритет» — `select.input`: опции — сырой enum lowercase `low | medium | high | critical` (данные, не переводим — как чип приоритета), default medium.
+- Футер: ряд gap 8, margin-top 16: «Создать» (`.btn.btn-primary`, margin-top 0 переопределяется в футере) + «Отмена» (`.btn.btn-quiet`). «Создать» disabled, пока subject пуст после trim (title «Заполните название»); в flight — disabled + `aria-busy`, label не меняется, спиннеров нет.
+- Новый CSS полей: `.input { width: 100%; height: 32px; padding: 0 12px; background: var(--surface); border: 1px solid var(--border); border-radius: 6px; font: 400 14px/1.4 var(--font); color: var(--text); }` textarea — height auto, padding 8px 12px, line-height 1.5; select — нативная стрелка (системная, offline). Focus: `outline: 2px solid var(--accent); outline-offset: 1px`. Placeholder не используем — label достаточно.
+- Submit → `POST /api/tasks` `{project, subject, description?, priority?}` (лишние ключи не шлём). Успех: панель закрывается, немедленный refetch (§4.4), таска появляется в «Бэклоге» с changed-подсветкой (≤6 с гарантировано polling), фокус возвращается на кнопку «Новая таска». Ошибка: панель остаётся открытой, введённые поля сохраняются, текст ошибки store — в `.form-error` под футером.
+- `.form-error { margin-top: 8px; font-size: 13px; line-height: 1.4; color: var(--err); }` `role="alert"`, без иконки; текст ошибки — дословно из `{ "error" }` (400/403/415/5xx). Сетевой сбой (сервер лёг) — текст «Сервер taskcraft ui не отвечает» + данные формы сохранены.
+
+### 8.3 Действие «Передать в разработку» (только backlog)
+
+- На backlog-карточке: `button.card-action` под subject/чипами — тихая текстовая кнопка: 12/400 `--text-2`, background none, border 0, padding 0, margin-top 8, display block, text-align left; hover — `--text` + underline; focus-visible — outline 2px `--accent` offset 2. Label «Передать в разработку», без стрелок/иконки. Click: stopPropagation (не открывать drawer обычным порядком) → открывает drawer этого таска и фокусирует input owner в блоке передачи. На не-backlog карточках кнопки нет.
+- В drawer backlog-таски: блок в конце drawer-body после времени, margin-top 24 (разделение пространством, без границ): `.field-label` «Исполнитель» → `input.input` (owner, обязательный, непустой после trim; disabled-состояния в flight) → «Передать в разработку» (`.btn.btn-primary`, margin-top 8) → `.form-error` (скрыт).
+- Submit → `POST /api/tasks/{id}/transfer` `{owner}`. Успех: немедленный refetch; drawer остаётся открытым и перерисовывается (статус «В разработке», owner заполнен, блок передачи исчезает — таска больше не backlog); карточка переезжает в «В разработке» с changed-подсветкой; фокус — на subject-кнопку переехавшей карточки не переводим, остаётся в drawer (на заголовке/×). Ошибка (не-backlog после гонки, пустой owner): текст store в `.form-error`, введённый owner сохраняется, мутации нет.
+- Гонка с polling: если таска ушла из backlog пока форма открыта — refetch перерисует drawer без блока; локальный ввод отбрасывается молча (данные не мутированы).
+
+### 8.4 Чекбокс «Подтверждено человеком» (только completed)
+
+- В drawer completed-таски: после секции «Ответ исполнителя», до связей/времени. `div.field` > `label.accept-label`: нативный `input[type="checkbox"]` (16×16, `accent-color: var(--accent)`) + текст «Подтверждено человеком» (14/400 `--text`); `display: flex; align-items: center; gap: 8px; cursor: pointer`. Отдельного `.field-label`-заголовка нет — текст чекбокса и есть label.
+- У не-completed таски секция НЕ рендерится вовсе (выбор designer: disabled-чекбокс на 6 из 7 колонок — шум; подтверждение появляется вместе со статусом completed). Значение поля при этом читается из API как есть.
+- Change → `POST /api/tasks/{id}/accept` `{accepted}`; на время запроса чекбокс disabled. Успех: refetch, drawer перерисовывается (updated_at), на карточке появляется/исчезает бейдж (§4.1). Ошибка: checked возвращается к прежнему значению, текст store — в `.form-error` под чекбоксом.
+- Auto-reset при уходе из completed делает бэкенд (§11); UI просто рендерит фактическое значение — бейдж и чекбокс исчезают сами.
+- Бейдж на карточке (human_accepted=true): `span.card-chip.card-accepted` «подтверждено человеком» — `.card-accepted { display: inline-block; margin-top: 8px; margin-right: 4px; }`, остальные свойства от `.card-chip` (mono 12/400 `--text-3`, фон `--bg`, radius 4, padding 2 6). Стоит перед чипом blocked; приглушённый цвет консистентен с completed-карточкой. Агентский PASS (result) и человеческое подтверждение — разные поля, не смешивать.
+
+### 8.5 Общее для write-действий
+
+- Язык русский, sentence case, без восклицаний; ошибки — дословный текст store, тон без извинений (§4.6).
+- Все write-запросы: `Content-Type: application/json`, same-origin; ответы 400/403/415 → `.form-error` в активной форме/блоке (не banner шапки); banner §4.5 — только для ошибок чтения.
+- После успеха — немедленный refetch + обычные changed-правила; отдельных тостов/нотификаций нет (доска сама показывает результат).
+- `prefers-reduced-motion` — без изменений; новые переходы не вводятся (кроме существующих hover).
+- Регрессии #10/#17 запрещены: 7 колонок, чипы priority, сортировка critical>low, drawer result, focus trap/Esc. ИЗМЕНЕНИЕ КОНТРАКТА (осознанное, v0.4): карточка больше не `role="button"` — клавиатурное открытие через subject-кнопку (§4.1); probe_ui и браузерные assert'ы A5 обновить: focus карточки = `.card-subject`, focusOnClose возвращает на `.card-subject`, Enter/Space на subject-кнопке открывает drawer; клик по карточке — без изменений.

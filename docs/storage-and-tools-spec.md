@@ -197,3 +197,47 @@ store (схема из п.1) → mcp и cli (п.2–3, README, probe) → ui (п
 - Тесты: default "", update/clear через MCP и CLI, старый файл без result, updated_at/no-op.
 - Критерии приёмки: cargo build --release 0; cargo test все + result-тесты; probe_mcp PROBE OK / probe_parallel PARALLEL OK / probe_ui UI PROBE OK; drawer показывает result (проверяет лидер). Коммит локальный, БЕЗ push.
 - Дисциплина workflow (скилл product-team, действует сразу): description = полная постановка, owner = конкретный агент, итог в result при завершении (до внедрения поля — journal_append).
+
+## 11. Дельта v0.4: human-in-the-loop — человек заводит/передаёт/подтверждает таски через UI (анализ analyst, 2026-11-29; team-таска #6)
+Скоуп-срез: UI перестаёт быть строго read-only — три узких write-действия человека (create backlog / transfer / human accept). Полное UI-редактирование — трекер-таска «UI-редактирование тасок (v0.2)», вне среза. Создание проекта из UI — вне среза. Дельта записывается в docs/ ДО кода; один писатель developer3.
+Модель и хранилище:
+- Новое поле Task human_accepted: bool — «Подтверждено человеком»: финальная приёмка человеком, агентский PASS и человеческое подтверждение — разные вещи. Default false; #[serde(default)] — старые tasks.json без поля читаются без ошибок. Позиция в key order: после priority, до owner (key order — часть формата файла).
+- Store: отдельный метод task_set_human_accepted(project, id, accepted: bool) — НЕ через task_update (у MCP/CLI физически нет пути записи поля). Обновляет updated_at, участвует в no-op правиле (равенство текущему → без изменения updated_at).
+- task_update: при переходе статуса completed → любой другой human_accepted автоматически сбрасывается в false (переоткрыл таску — подтверждение сбрасывается). No-op update не сбрасывает.
+- task_create: human_accepted не принимает, всегда false.
+Write API (только 127.0.0.1, без внешних сервисов, без авторизации):
+- Ровно 3 write-маршрута: POST /api/tasks (create), POST /api/tasks/{id}/transfer, POST /api/tasks/{id}/accept. Прочие методы/пути — как раньше (GET доска/API; 404/405).
+- Create payload строго {project, subject, description?, priority?} (deny_unknown_fields): запрещённые ключи (status/owner/blocked_by/human_accepted/result и пр.) → 400 точная ошибка. Сервер форсирует status=backlog, owner=None, human_accepted=false; priority default medium. Валидация и тексты ошибок — store: пустой subject → «task subject must not be empty»; невалидный priority → «invalid priority: '<v>' (allowed: …)»; несуществующий проект → ошибка store.
+- Transfer payload {owner: String} (непустой после trim). Переводит ТОЛЬКО backlog → in_progress («В разработке») + назначает owner. Не-backlog или пустой owner → точная ошибка без мутации файла. updated_at обновляется.
+- Accept payload {accepted: bool}. Ставит/снимает human_accepted ТОЛЬКО у completed-таски; не-completed → точная ошибка без мутации. updated_at по no-op правилу.
+- Security write-запросов: Content-Type=application/json обязателен (иначе 415); Origin (если присутствует) ∈ {http://127.0.0.1:7878, http://localhost:7878} иначе 403; Host ∈ {127.0.0.1:7878, localhost:7878} иначе 403 (anti-CSRF/DNS-rebind). При отказе файл не мутируется. Bind только 127.0.0.1 как раньше.
+- Write идёт через тот же Store (lock-файл, atomic write, валидация); параллельная запись UI+MCP не корраптит файл.
+- Граница enforcement: write-эндпоинты без авторизации (localhost-only, как весь сервер). Защита семантики «только человек» — отсутствие поля записи в MCP/CLI + дисциплина агентов; прямой HTTP-вызов локальным процессом технически возможен — принятый риск локального инструмента.
+MCP/CLI (human_accepted — read-only):
+- MCP: task_get/task_list JSON содержит human_accepted (bool). TaskUpdateArgs получает явный human_accepted: Option<bool> (serde default); handler при Some(_) → точная ошибка «human_accepted can only be set by human via UI», поле не меняется (без явного поля serde молча игнорировал бы параметр — агент думал бы, что поставил). TaskCreateArgs без human_accepted. Число инструментов НЕ меняется (8). Новых ошибок store нет; ошибка отказа — на уровне MCP-handler.
+- CLI: task get печатает «  human_accepted: true|false» после строки priority; task list без изменений; флага установки human_accepted НЕТ. CLI-write путь отсутствует: установка только человеком через UI.
+UI: см. дельту ui-spec.md (форма создания в backlog, действие «Передать в разработку» с обязательным owner, чекбокс «Подтверждено человеком» в drawer completed-таски + бейдж на карточке когда true, метка режима обновлена). На карточке result по-прежнему не показывается.
+Тесты: serde default false (старый файл без поля); key order и сохранность полей после записи; task_set_human_accepted set/unset/no-op + updated_at; auto-reset при уходе из completed; route-тесты 3 write-маршрутов + прежние 405/404; strict create-payload (запрещённый ключ / пустой subject / невалидный priority / несуществующий проект); transfer только backlog + обязательный owner; accept только completed; security-отказы 415/403 + sha256 файла неизменен; параллельная запись UI+MCP; MCP-reject human_accepted; CLI get печать. TDD RED→GREEN→PROVE обязателен.
+Критерии приёмки (бинарные, PASS/FAIL):
+1. Task.human_accepted: bool, #[serde(default)] default false, позиция после priority; юнит-тест: старый tasks.json без поля читается, значение false, чтение не перезаписывает файл.
+2. После любой записи все таски файла содержат human_accepted (bool), прежние значения остальных полей не потеряны (фикстура без поля).
+3. task_set_human_accepted обновляет updated_at только при реальном изменении; set/unset/no-op покрыты юнит-тестами.
+4. task_update при переходе completed→другой статус сбрасывает human_accepted=false (тест); no-op update не сбрасывает.
+5. Ровно 3 write-маршрута (POST /api/tasks, /api/tasks/{id}/transfer, /api/tasks/{id}/accept); прочие методы/пути — 405/404 как раньше (тесты route()).
+6. Create: запрещённый/лишний ключ payload → 400 точная ошибка; пустой subject → 400 «task subject must not be empty»; невалидный priority → 400 «invalid priority: '<v>' (allowed: …)»; несуществующий проект → ошибка store; успех → status=backlog, owner=None, human_accepted=false, priority из формы (default medium).
+7. Transfer: только backlog→in_progress, owner непустой после trim; не-backlog или пустой owner → точная ошибка, файл не меняется; успех → updated_at изменён (тесты).
+8. Accept: только completed-таска; не-completed → точная ошибка без мутации; успех → human_accepted=accepted, updated_at по no-op правилу (тесты).
+9. Security-отказы: не-JSON Content-Type → 415; чужой Origin → 403; чужой Host → 403; sha256 tasks.json до/после отказанного запроса неизменен (тест).
+10. Сервер слушает только 127.0.0.1 (netstat); тест index_html_has_no_external_urls зелёный, новые формы/скрипты без внешних URL.
+11. Write через тот же Store (lock+atomic): тест параллельной записи UI+MCP не корраптит файл; probe_parallel PARALLEL OK.
+12. Форма создания (проект=текущий селектор, subject, description, priority select low/medium/high/critical default medium): submit → таска в tasks.json (backlog) и в колонке «Бэклог» без ручной перезагрузки (≤6s); ошибки сервера видны в UI текстом store.
+13. Действие «Передать в разработку» на backlog-таске с обязательным полем owner: после submit карточка в «В разработке» с owner; переживает перезапуск сервера.
+14. Чекбокс «Подтверждено человеком» в drawer completed-таски: установка/снятие сохраняется в tasks.json и переживает перезапуск сервера; на карточке бейдж когда true; на не-completed поставить нельзя (чекбокс disabled/скрыт).
+15. MCP task_update с human_accepted=любое значение → точная ошибка «human_accepted can only be set by human via UI», значение не изменилось (юнит-тест handler); CLI help не содержит флага установки human_accepted.
+16. Read-пути: MCP task_get/task_list JSON содержит human_accepted; CLI task get печатает «  human_accepted: true|false» после строки priority; GET /api/tasks содержит поле; UI трактует отсутствие поля как false.
+17. Метка режима в шапке обновлена (не вводящий в заблуждение «read-only»); регрессий #10 нет: 7 колонок, чипы priority, сортировка critical>low, drawer (браузерные assert'ы tester + probe_ui).
+18. cargo build --release код 0; cargo test все зелёные + новые тесты (модель/route/security/MCP-reject/UI); TDD RED→GREEN→PROVE зафиксирован developer3.
+19. probe_mcp PROBE OK (8 инструментов), probe_parallel PARALLEL OK, probe_ui UI PROBE OK расширен create/transfer/accept + security-отказы.
+20. §11 и дельта ui-spec записаны в docs/ ДО кода; README обновлён; коммит локальный БЕЗ push; git status чист.
+Дисциплина workflow: сабтаски дублировать в taskcraft (description=полная постановка, owner=конкретный агент); итог таски — в result (после внедрения §10), journal_append — для журнала проекта.
+Out of scope (deferred): полное UI-редактирование subject/description/priority/status/blocked_by, удаление, drag-n-drop (трекер «UI-редактирование v0.2»); создание проекта из UI; установка human_accepted через MCP/CLI (никогда — семантика человеческого подтверждения); авторизация/многопользовательность; WebSocket; внешние сервисы. V2-кандидат (отложено юзером, НЕ требование): автоподхват таски менеджером из «готово к работе».
