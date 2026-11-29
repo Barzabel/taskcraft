@@ -94,14 +94,20 @@ code { font-size: 12px; color: var(--text); }
 .card:hover { border-color: var(--border-hover); }
 .card.is-changed { background: var(--changed); transition: none; }
 .card.is-open { box-shadow: inset 2px 0 0 var(--accent); }
+.card:focus-within { outline: 2px solid var(--accent); outline-offset: 2px; }
 .card-row { display: flex; align-items: center; gap: 4px; margin-bottom: 4px; }
 .card-chip { flex: none; padding: 2px 6px; border-radius: var(--radius-chip); background: var(--bg); font-family: var(--mono); font-variant-numeric: tabular-nums; font-size: 12px; color: var(--text-3); }
 .card-priority { flex: none; padding: 2px 6px; border-radius: var(--radius-chip); background: var(--bg); font-family: var(--mono); font-variant-numeric: tabular-nums; font-size: 12px; font-weight: 400; color: var(--text-2); }
 .card-priority.is-critical { color: var(--text); font-weight: 500; }
 .card-owner { margin-left: auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; color: var(--text-2); }
-.card-subject { margin: 0; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; font: 500 14px/1.4 var(--font); color: var(--text); overflow-wrap: anywhere; }
+.card-subject { margin: 0; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; width: 100%; text-align: left; background: none; border: 0; padding: 0; cursor: pointer; font: 500 14px/1.4 var(--font); color: var(--text); overflow-wrap: anywhere; }
+.card-subject:focus, .card-subject:focus-visible { outline: none; }
+.card-accepted { display: inline-block; margin-top: 8px; margin-right: 4px; }
 .card-block { display: inline-block; margin-top: 8px; padding: 2px 6px; border-radius: var(--radius-chip); background: var(--bg); font-family: var(--mono); font-variant-numeric: tabular-nums; font-size: 12px; color: var(--warn); }
 .card-more { color: var(--text-2); }
+.card-action { display: block; margin-top: 8px; text-align: left; font: 400 12px/1.4 var(--font); color: var(--text-2); }
+.card-action:hover { color: var(--text); text-decoration: underline; }
+.card-action:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .card.is-done .card-subject { color: var(--text-2); }
 .card.is-done .card-priority { color: var(--text-3); font-weight: 400; }
 .card.is-done .card-block { opacity: .7; }
@@ -152,6 +158,11 @@ textarea.input { height: auto; min-height: 96px; padding: 8px 12px; line-height:
 .form-footer { display: flex; gap: 8px; margin-top: 16px; }
 .form-footer .btn-primary { margin-top: 0; }
 .form-error { margin-top: 8px; font-size: 13px; line-height: 1.4; color: var(--err); }
+
+/* ---------- human actions in drawer (§8.3, §8.4) ---------- */
+.transfer { margin-top: 24px; }
+.accept-label { display: flex; align-items: center; gap: 8px; cursor: pointer; }
+.accept-label input[type="checkbox"] { width: 16px; height: 16px; margin: 0; accent-color: var(--accent); }
 
 /* ---------- mobile ---------- */
 @media (max-width: 899px) {
@@ -309,6 +320,7 @@ textarea.input { height: auto; min-height: 96px; padding: 8px 12px; line-height:
   let inflight = false;
   const drawerStack = [];    // open task ids, last = current
   let drawerReturnFocus = null;
+  let drawerSnap = null;     // снимок данных открытой таски: перерисовка только при изменении
   let selectorActive = 0;
 
   // ---------- helpers ----------
@@ -447,16 +459,26 @@ textarea.input { height: auto; min-height: 96px; padding: 8px 12px; line-height:
   }
 
   function buildCard(t) {
-    const card = h('div', { class: 'card', role: 'button', tabindex: '0', 'data-id': t.id, 'aria-haspopup': 'dialog' },
+    // v0.4 (§4.1): контейнер карточки — не кнопка; клавиатурная цель и aria-label — subject-кнопка.
+    const subject = h('button', { type: 'button', class: 'card-subject', 'aria-haspopup': 'dialog' });
+    const action = h('button', { type: 'button', class: 'card-action', text: 'Передать в разработку', hidden: true });
+    const card = h('div', { class: 'card', 'data-id': t.id },
       h('div', { class: 'card-row' },
         h('span', { class: 'card-chip', text: '#' + t.id }),
         h('span', { class: 'card-priority' }),
         h('span', { class: 'card-owner' })),
-      h('p', { class: 'card-subject' }),
-      h('span', { class: 'card-block', hidden: true }));
-    card.addEventListener('click', () => openDrawer(t.id, card));
-    card.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openDrawer(t.id, card); }
+      subject,
+      h('span', { class: 'card-chip card-accepted', text: 'подтверждено человеком', hidden: true }),
+      h('span', { class: 'card-block', hidden: true }),
+      action);
+    // Enter/Space на subject-кнопке дают нативный click — он всплывает до карточки.
+    card.addEventListener('click', () => openDrawer(t.id, subject));
+    action.addEventListener('click', (e) => {
+      // §8.3: действие открывает drawer этой таски и фокусирует поле исполнителя.
+      e.stopPropagation();
+      openDrawer(t.id, subject);
+      const ownerInput = el.drawerBody.querySelector('.transfer-owner');
+      if (ownerInput) ownerInput.focus();
     });
     return card;
   }
@@ -465,14 +487,17 @@ textarea.input { height: auto; min-height: 96px; padding: 8px 12px; line-height:
     const owner = card.querySelector('.card-owner');
     owner.textContent = t.owner ? String(t.owner) : '';
     owner.hidden = !t.owner;
-    card.querySelector('.card-subject').textContent = String(t.subject);
+    const subject = card.querySelector('.card-subject');
+    subject.textContent = String(t.subject);
     const prio = priorityInfo(t);
     const prioChip = card.querySelector('.card-priority');
     // Raw enum value, always visible (incl. medium) per ui-spec §4.1.
     prioChip.textContent = prio.key;
     prioChip.classList.toggle('is-critical', prio.key === 'critical');
-    card.setAttribute('aria-label', '#' + t.id + ' ' + statusLabel(t)
+    subject.setAttribute('aria-label', '#' + t.id + ' ' + statusLabel(t)
       + ', приоритет ' + prio.key + ': ' + t.subject);
+    // Бейдж человеческого подтверждения (§4.1, §8.4): отсутствие поля трактуем как false.
+    card.querySelector('.card-accepted').hidden = t.human_accepted !== true;
     const block = card.querySelector('.card-block');
     const waiting = waitingFor(t);
     block.replaceChildren();
@@ -481,6 +506,8 @@ textarea.input { height: auto; min-height: 96px; padding: 8px 12px; line-height:
       block.append(document.createTextNode('ждёт ' + waiting.slice(0, 2).map((id) => '#' + id).join(', ')));
       if (waiting.length > 2) block.append(' ', h('span', { class: 'card-more', text: 'ещё ' + (waiting.length - 2) }));
     }
+    // Действие «Передать в разработку» — только на backlog-карточке (§8.3).
+    card.querySelector('.card-action').hidden = t.status !== 'backlog';
     card.classList.toggle('is-done', t.status === 'completed');
   }
 
@@ -841,6 +868,90 @@ textarea.input { height: auto; min-height: 96px; padding: 8px 12px; line-height:
     }
     return box;
   }
+  // Текст ошибки write-действия — дословно из {"error"} store (§8.5), без banner шапки.
+  function showFieldError(node, e) {
+    node.textContent = e.network ? 'Сервер taskcraft ui не отвечает' : e.message;
+    node.hidden = false;
+  }
+  function hideFieldError(node) {
+    node.textContent = '';
+    node.hidden = true;
+  }
+  // §8.4: чекбокс «Подтверждено человеком» — только у completed-таски.
+  function acceptField(t) {
+    const box = h('input', { type: 'checkbox', class: 'accept-flag' });
+    box.checked = t.human_accepted === true;
+    const err = h('p', { class: 'form-error', role: 'alert', hidden: true });
+    box.addEventListener('change', () => submitAccept(t.id, box, err));
+    return h('div', { class: 'field' },
+      h('label', { class: 'accept-label' }, box, 'Подтверждено человеком'),
+      err);
+  }
+  async function submitAccept(id, box, err) {
+    const accepted = box.checked;
+    box.disabled = true;
+    hideFieldError(err);
+    let ok = false;
+    try {
+      await postJson('/api/tasks/' + id + '/accept?project=' + encodeURIComponent(state.project),
+        { accepted });
+      ok = true;
+      // Немедленный refetch (§4.4): drawer перерисуется, бейдж на карточке обновится.
+      schedule(0);
+    } catch (e) {
+      box.checked = !accepted; // откат к прежнему значению (§8.4)
+      showFieldError(err, e);
+    } finally {
+      box.disabled = false;
+    }
+    // Disabled-контроль теряет фокус; без возврата Esc/focus-trap drawer останутся глухи.
+    if (ok) el.drawerClose.focus(); // успех: фокус остаётся в drawer (§8.3)
+    else if (box.isConnected) box.focus();
+  }
+  // §8.3: блок передачи в разработку — только у backlog-таски, в конце drawer-body.
+  function transferField(t) {
+    const input = h('input', { class: 'input transfer-owner', id: 'transfer-owner', type: 'text', autocomplete: 'off' });
+    const err = h('p', { class: 'form-error', role: 'alert', hidden: true });
+    const btn = h('button', { type: 'button', class: 'btn btn-primary', text: 'Передать в разработку' });
+    btn.addEventListener('click', () => submitTransfer(t.id, input, btn, err));
+    return h('div', { class: 'transfer' },
+      h('label', { class: 'field-label', for: 'transfer-owner', text: 'Исполнитель' }),
+      input, btn, err);
+  }
+  async function submitTransfer(id, input, btn, err) {
+    if (btn.disabled) return;
+    const owner = input.value.trim();
+    btn.disabled = true;
+    input.disabled = true;
+    hideFieldError(err);
+    let ok = false;
+    try {
+      await postJson('/api/tasks/' + id + '/transfer?project=' + encodeURIComponent(state.project),
+        { owner });
+      ok = true;
+      // Успех: refetch, drawer перерисован (статус/owner), блок передачи исчезает (§8.3).
+      schedule(0);
+    } catch (e) {
+      // Ошибка: введённый owner сохраняется, мутации нет (§8.3).
+      showFieldError(err, e);
+    } finally {
+      btn.disabled = false;
+      input.disabled = false;
+    }
+    // Disabled-кнопка теряет фокус; успех оставляет фокус в drawer (заголовок/×),
+    // ошибка — возвращает на кнопку, иначе Esc/focus-trap drawer не сработают.
+    if (ok) el.drawerClose.focus();
+    else if (btn.isConnected) btn.focus();
+  }
+  // Снимок данных drawer: сама таска + показанные в ней связи (чипы «Ждёт»/«Блокирует»).
+  function drawerSnapshot(id) {
+    const t = state.byId.get(id);
+    if (!t) return null;
+    const links = []
+      .concat(Array.isArray(t.blocked_by) ? t.blocked_by : [], Array.isArray(t.blocks) ? t.blocks : [])
+      .map((rid) => state.byId.get(rid) || null);
+    return JSON.stringify([t, links]);
+  }
   function renderDrawer(t) {
     el.drawerTitle.textContent = 'Таска #' + t.id;
     const prio = priorityInfo(t);
@@ -853,12 +964,15 @@ textarea.input { height: auto; min-height: 96px; padding: 8px 12px; line-height:
       field('Исполнитель', t.owner ? h('span', { text: t.owner }) : h('span', { class: 'chip-none', text: 'не назначен' })),
       t.description ? field('Описание', h('p', { class: 'drawer-desc', text: t.description })) : null,
       t.result ? field('Ответ исполнителя', h('p', { class: 'drawer-desc', text: t.result })) : null,
+      t.status === 'completed' ? acceptField(t) : null,
       field('Ждёт', idChips(t.blocked_by)),
       field('Блокирует', idChips(t.blocks)),
       h('dl', { class: 'drawer-time' },
         h('dt', { text: 'Создана' }), h('dd', { text: fmtDateTime(t.created_at) }),
         h('dt', { text: 'Обновлена' }), h('dd', { text: fmtDateTime(t.updated_at) })),
+      t.status === 'backlog' ? transferField(t) : null,
     );
+    drawerSnap = drawerSnapshot(t.id);
   }
   function openDrawer(id, origin) {
     const t = state.byId.get(id);
@@ -866,7 +980,9 @@ textarea.input { height: auto; min-height: 96px; padding: 8px 12px; line-height:
     // Форма и drawer взаимоисключающи (§8.2).
     closeForm();
     if (drawerStack.length === 0) {
-      drawerReturnFocus = origin || (cards.get(id) ? cards.get(id).el : null);
+      const entry = cards.get(id);
+      // v0.4 (§4.1): фокус возвращается на subject-кнопку карточки (origin).
+      drawerReturnFocus = origin || (entry ? entry.el.querySelector('.card-subject') : null);
     }
     drawerStack.push(id);
     renderDrawer(t);
@@ -880,10 +996,11 @@ textarea.input { height: auto; min-height: 96px; padding: 8px 12px; line-height:
     el.drawerRoot.hidden = true;
     drawerStack.length = 0;
     drawerReturnFocus = null;
+    drawerSnap = null;
     markOpen(null);
     if (!wasOpen) return;
     if (returnTo && returnTo.isConnected) { returnTo.focus(); return; }
-    const first = el.board.querySelector('.card');
+    const first = el.board.querySelector('.card-subject');
     if (first && !el.boardWrap.hidden) first.focus();
     else el.sync.focus();
   }
@@ -906,6 +1023,10 @@ textarea.input { height: auto; min-height: 96px; padding: 8px 12px; line-height:
     while (drawerStack.length && !state.byId.has(drawerStack[drawerStack.length - 1])) drawerStack.pop();
     if (!drawerStack.length) { closeDrawer(); return; }
     const id = drawerStack[drawerStack.length - 1];
+    // Данные таски не менялись — не перерисовываем: polling не должен сбрасывать
+    // ввод в блоке передачи (§8.3) и уводить фокус из drawerBody.
+    const snap = drawerSnapshot(id);
+    if (snap !== null && snap === drawerSnap) { markOpen(id); return; }
     // Polling re-render destroys the focused node inside drawerBody; without this,
     // focus falls to <body> and the drawer-scoped Escape/focus-trap handler dies.
     const focusInBody = el.drawerBody.contains(document.activeElement);
@@ -995,7 +1116,8 @@ textarea.input { height: auto; min-height: 96px; padding: 8px 12px; line-height:
   el.drawerRoot.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') { e.preventDefault(); goBack(); return; }
     if (e.key !== 'Tab') return;
-    const focusables = el.drawerRoot.querySelectorAll('button:not([disabled])');
+    // В drawer v0.4 есть поля ввода (§8.3, §8.4) — trap держит и их.
+    const focusables = el.drawerRoot.querySelectorAll('button:not([disabled]), input:not([disabled])');
     if (!focusables.length) return;
     const first = focusables[0];
     const last = focusables[focusables.length - 1];

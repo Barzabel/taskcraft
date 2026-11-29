@@ -2,10 +2,13 @@
 
 Запускает `taskcraft-cli ui` с временным каталогом данных (через --data-dir),
 готовит данные обычным CLI и проверяет HTTP-API доски, привязку к 127.0.0.1
-и остановку сервера. С v0.4 (§11) также проверяет три write-маршрута
-(create/transfer/accept), security-отказы 415/403 с точными текстами и
-транспорт: тела >1 КБ (кириллица), Expect: 100-continue, второй запрос на
-том же соединении, «висящий» клиент не блокирует остальных.
+и остановку сервера. С v0.4 (§11) также проверяет три write-маршрута (create/transfer/accept),
+security-отказы 415/403 с точными текстами и транспорт: тела >1 КБ (кириллица),
+Expect: 100-continue, второй запрос на том же соединении, «висящий» клиент не
+блокирует остальных. С фазы D4 дополнительно: UI-контракт v0.4 в served HTML
+(действие «Передать в разработку», чекбокс «Подтверждено человеком», бейдж
+«подтверждено человеком», клавиатурная цель .card-subject вместо role=button)
+и человеческий поток create -> transfer -> accept с проверкой данных бейджа.
 Браузерную часть (отрисовку, drawer, polling) probe не заменяет — её смотрят
 глазами на той же странице.
 
@@ -258,6 +261,10 @@ def main():
         html = body.decode("utf-8")
         check("GET / -> 200, text/html; charset=utf-8",
               st == 200 and hd.get("Content-Type") == "text/html; charset=utf-8", (st, hd))
+        # Защита от stale include_str! (sccache): бинарник обязан отдавать текущий исходник.
+        src_html = (ROOT / "src" / "ui" / "index.html").read_bytes()
+        check("served HTML побайтно равен src/ui/index.html (бинарник не stale)",
+              body == src_html, (len(body), len(src_html)))
         check("HTML вшит, внешних хостов нет",
               html.lstrip().lower().startswith("<!doctype html>")
               and "http://" not in html and "https://" not in html)
@@ -272,6 +279,37 @@ def main():
               'aria-labelledby="form-title"' in html and 'id="form-subject"' in html
               and 'id="form-description"' in html and 'id="form-priority"' in html
               and 'class="form-error"' in html)
+
+        # --- §11 D4: UI-контракт v0.4 в served HTML (transfer / accept / бейдж / клавиатура) ---
+        check("HTML: действие «Передать в разработку» на карточке + тихая кнопка (§8.3)",
+              "card-action" in html and html.count("Передать в разработку") >= 2
+              and ".card-action { display: block; margin-top: 8px; text-align: left; "
+              "font: 400 12px/1.4 var(--font); color: var(--text-2); }" in html
+              and ".card-action:hover { color: var(--text); text-decoration: underline; }" in html
+              and ".card-action:focus-visible { outline: 2px solid var(--accent); "
+              "outline-offset: 2px; }" in html)
+        check("HTML: блок передачи в drawer — .transfer margin-top 24 + POST /transfer (§8.3)",
+              ".transfer { margin-top: 24px; }" in html and "/transfer?project=" in html
+              and "transfer-owner" in html)
+        check("HTML: чекбокс «Подтверждено человеком» + POST /accept (§8.4)",
+              "accept-label" in html and "Подтверждено человеком" in html
+              and "/accept?project=" in html
+              and ".accept-label { display: flex; align-items: center; gap: 8px; "
+              "cursor: pointer; }" in html
+              and '.accept-label input[type="checkbox"] { width: 16px; height: 16px; '
+              'margin: 0; accent-color: var(--accent); }' in html)
+        check("HTML: бейдж «подтверждено человеком» только при human_accepted=true (§4.1)",
+              "card-accepted" in html and "подтверждено человеком" in html
+              and ".card-accepted { display: inline-block; margin-top: 8px; "
+              "margin-right: 4px; }" in html
+              and "t.human_accepted !== true" in html)
+        check("HTML: клавиатурный контракт v0.4 — карточка не role=button, цель .card-subject (§4.1)",
+              "role: 'button'" not in html and 'role="button"' not in html
+              and "tabindex: '0'" not in html
+              and "h('button', { type: 'button', class: 'card-subject'" in html
+              and ".card:focus-within { outline: 2px solid var(--accent); "
+              "outline-offset: 2px; }" in html
+              and "querySelector('.card-subject')" in html)
 
         st, _, body = http("GET", "/api/projects", port)
         projects = json_body(body)
@@ -445,6 +483,56 @@ def main():
         check("accept с лишним ключом -> 400 unknown field, файл не изменён (sha256)",
               st == 400 and (t or {}).get("error", "").startswith("unknown field `x`")
               and hashlib.sha256(wfile.read_bytes()).hexdigest() == sha_before, (st, t))
+
+        # --- §11 D4: человеческий поток create -> transfer -> accept, данные бейджа (AC13/14) ---
+        run_cli(exe, data_dir, "project", "create", "h")
+        hfile = data_dir / "h" / "tasks.json"
+        st, t, _ = post_json(port, "/api/tasks", {"project": "h", "subject": "поток человека"})
+        hid = (t or {}).get("id")
+        check("поток: create из UI -> backlog, owner null, human_accepted false",
+              st == 200 and t.get("status") == "backlog" and t.get("owner") is None
+              and t.get("human_accepted") is False, (st, t))
+        st, t, _ = post_json(port, f"/api/tasks/{hid}/transfer?project=h", {"owner": "developer"})
+        check("поток: transfer -> in_progress + owner developer",
+              st == 200 and t.get("status") == "in_progress" and t.get("owner") == "developer",
+              (st, t))
+        run_cli(exe, data_dir, "task", "update", "h", str(hid), "--status", "completed")
+        st, t, _ = post_json(port, f"/api/tasks/{hid}/accept?project=h", {"accepted": True})
+        check("поток: accept у completed -> human_accepted true",
+              st == 200 and t.get("human_accepted") is True, (st, t))
+        raw = hfile.read_bytes()
+        check("поток: tasks.json на диске — owner, completed, human_accepted true (переживёт рестарт)",
+              b'"owner": "developer"' in raw and b'"status": "completed"' in raw
+              and b'"human_accepted": true' in raw, raw[:400])
+        st, _, gb = http("GET", "/api/tasks?project=h", port)
+        got = {x["id"]: x for x in json_body(gb).get("tasks", [])}
+        check("поток: GET отдаёт human_accepted=true — данные для бейджа на карточке (§4.1)",
+              st == 200 and got.get(hid, {}).get("human_accepted") is True
+              and got.get(hid, {}).get("owner") == "developer", gb[:200])
+        st, t, _ = post_json(port, f"/api/tasks/{hid}/accept?project=h", {"accepted": False})
+        check("поток: снятие подтверждения -> human_accepted false (бейдж исчезает)",
+              st == 200 and t.get("human_accepted") is False, (st, t))
+
+        # security-отказы на новых маршрутах (transfer/accept): точные тексты, файл не мутируется
+        sha_before = hashlib.sha256(hfile.read_bytes()).hexdigest()
+        payload = json.dumps({"owner": "x"}).encode("utf-8")
+        text_ct = (f"POST /api/tasks/{hid}/transfer?project=h HTTP/1.1\r\nHost: ".encode("utf-8")
+                   + ALLOWED_HOST.encode() + b"\r\nContent-Type: text/plain\r\nContent-Length: "
+                   + str(len(payload)).encode() + b"\r\nConnection: close\r\n\r\n" + payload)
+        st, _, rb = parse_response(raw_request(port, text_ct))
+        check("transfer с Content-Type: text/plain -> 415 точная ошибка",
+              st == 415 and json.loads(rb.decode("utf-8")) == {"error": ERR_MEDIA_TYPE}, rb[:120])
+        st, t, _ = post_json(port, f"/api/tasks/{hid}/accept?project=h", {"accepted": True},
+                             extra_headers=["Origin: http://evil.example"])
+        check("accept с чужим Origin -> 403 точная ошибка",
+              st == 403 and t == {"error": ERR_ORIGIN}, (st, t))
+        st, t, _ = post_json(port, f"/api/tasks/{hid}/transfer?project=h", {"owner": "x"},
+                             host="evil.example:7878")
+        check("transfer с чужим Host -> 403 точная ошибка",
+              st == 403 and t == {"error": ERR_HOST}, (st, t))
+        check("security-отказы на transfer/accept не мутировали tasks.json (sha256 + human_accepted)",
+              hashlib.sha256(hfile.read_bytes()).hexdigest() == sha_before
+              and b'"human_accepted": false' in hfile.read_bytes())
 
         # security: 415 / 403 с точными текстами; отказ не мутирует файл
         sha_before = hashlib.sha256(wfile.read_bytes()).hexdigest()

@@ -1073,4 +1073,92 @@ mod tests {
             "network fallback text missing"
         );
     }
+
+    #[test]
+    fn index_html_has_human_actions_and_keyboard_contract() {
+        // §8.3 «Передать в разработку»: тихая кнопка на backlog-карточке + блок в drawer
+        assert!(INDEX_HTML.contains("card-action"), "card action button missing");
+        assert!(
+            INDEX_HTML.contains("Передать в разработку"),
+            "transfer label missing"
+        );
+        assert!(
+            INDEX_HTML.contains("/transfer?project="),
+            "transfer POST missing"
+        );
+        assert!(INDEX_HTML.contains(
+            ".card-action { display: block; margin-top: 8px; text-align: left; \
+             font: 400 12px/1.4 var(--font); color: var(--text-2); }"
+        ));
+        assert!(INDEX_HTML.contains(
+            ".card-action:hover { color: var(--text); text-decoration: underline; }"
+        ));
+        assert!(INDEX_HTML.contains(
+            ".card-action:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }"
+        ));
+        assert!(
+            INDEX_HTML.contains(".transfer { margin-top: 24px; }"),
+            "transfer block spacing (§8.3) missing"
+        );
+        // §8.4 чекбокс «Подтверждено человеком» (только completed) + бейдж на карточке
+        assert!(INDEX_HTML.contains("accept-label"), "accept label missing");
+        assert!(
+            INDEX_HTML.contains("Подтверждено человеком"),
+            "accept checkbox text missing"
+        );
+        assert!(INDEX_HTML.contains("/accept?project="), "accept POST missing");
+        assert!(INDEX_HTML.contains(
+            ".accept-label { display: flex; align-items: center; gap: 8px; cursor: pointer; }"
+        ));
+        assert!(INDEX_HTML.contains(
+            ".accept-label input[type=\"checkbox\"] { width: 16px; height: 16px; margin: 0; \
+             accent-color: var(--accent); }"
+        ));
+        assert!(
+            INDEX_HTML.contains("card-accepted"),
+            "accepted badge class missing"
+        );
+        assert!(
+            INDEX_HTML.contains("подтверждено человеком"),
+            "accepted badge text missing"
+        );
+        assert!(INDEX_HTML.contains(
+            ".card-accepted { display: inline-block; margin-top: 8px; margin-right: 4px; }"
+        ));
+        assert!(
+            INDEX_HTML.contains("t.human_accepted !== true"),
+            "badge must render only when human_accepted is exactly true"
+        );
+        // §4.1/§8.5 клавиатурный контракт v0.4: карточка — не кнопка, цель — subject-кнопка
+        assert!(
+            !INDEX_HTML.contains("role: 'button'"),
+            "card must not be role=button anymore"
+        );
+        assert!(
+            !INDEX_HTML.contains("role=\"button\""),
+            "card must not be role=button anymore"
+        );
+        assert!(
+            !INDEX_HTML.contains("tabindex: '0'"),
+            "card container must not be focusable"
+        );
+        assert!(
+            INDEX_HTML.contains("h('button', { type: 'button', class: 'card-subject'"),
+            "subject must be a real button"
+        );
+        assert!(
+            INDEX_HTML.contains("subject.setAttribute('aria-label'"),
+            "card aria-label must move to the subject button"
+        );
+        assert!(INDEX_HTML.contains(
+            ".card:focus-within { outline: 2px solid var(--accent); outline-offset: 2px; }"
+        ));
+        assert!(INDEX_HTML.contains(
+            ".card-subject:focus, .card-subject:focus-visible { outline: none; }"
+        ));
+        assert!(
+            INDEX_HTML.contains("querySelector('.card-subject')"),
+            "focus origin/return must target the subject button"
+        );
+    }
 }

@@ -4,7 +4,7 @@ Local-first task tracker for AI agent teams and humans. One Rust binary, three f
 
 - **CLI** for people — create, update, list tasks and journals.
 - **MCP stdio server** for agents — 8 tools over JSON-RPC, works with any MCP client (Qwen Code, Claude, etc.).
-- **Kanban board** (`ui`) — read-only web board on `127.0.0.1`, embedded in the binary, zero external requests.
+- **Kanban board** (`ui`) — local web board on `127.0.0.1`, embedded in the binary, zero external requests. The human side of the tracker: create a backlog task, transfer it to development, confirm acceptance.
 
 No databases, no services, no network. Everything lives in plain human-readable files you can open in Notepad, diff, and commit.
 
@@ -35,7 +35,7 @@ data/<project>/
   JOURNAL.md     append-only markdown log
 ```
 
-**Task fields:** `id`, `project`, `subject`, `description`, `status`, `priority` (`low|medium|high|critical`, default `medium`), `owner` (nullable), `blocked_by` (stored), `created_at`, `updated_at`. Responses add computed `blocks`.
+**Task fields (key order is part of the file format):** `id`, `project`, `subject`, `description`, `result`, `status`, `priority` (`low|medium|high|critical`, default `medium`), `human_accepted` (bool, default `false`), `owner` (nullable), `blocked_by` (stored), `created_at`, `updated_at`. Responses add computed `blocks`. Fields introduced in later versions carry `#[serde(default)]`, so older files keep reading cleanly.
 
 **Statuses:** `backlog → refinement → pending → in_progress → testing → blocked → completed`, plus hidden `deleted` (visible via `task_get` or explicit filter). Ids are sequential per project and never reused.
 
@@ -93,9 +93,35 @@ taskcraft-cli ui [--port 7878] [--data-dir <path>]
 ```
 
 - Seven columns by stored status, priority chip on every card (raw enum, `critical` emphasized), cards sorted by priority then id, task detail drawer, project selector (remembered in `localStorage`), 5-second polling with diff updates.
-- Binds **only** to `127.0.0.1`; HTML/JS/CSS embedded, no external resources; read-only (mutations via CLI/MCP).
-- API: `GET /api/projects`, `GET /api/tasks?project=<name>`; anything non-GET → `405`. Errors are `{ "error": "..." }`.
+- Binds **only** to `127.0.0.1`; HTML/JS/CSS embedded, no external resources.
 - Stop with `Ctrl+C` (exit code 0, port released).
+
+### Human actions on the board
+
+The board is the human side of the tracker — agents keep using CLI/MCP. Exactly three write actions exist, nothing else is editable from a browser:
+
+| Action | Where | Effect |
+| --- | --- | --- |
+| **New task** | header button → form panel | creates a task in `backlog` with `owner: null` and `human_accepted: false`; project comes from the selector, priority defaults to `medium` |
+| **Transfer to development** | backlog card → drawer | `backlog → in_progress` plus a mandatory `owner` |
+| **Confirmed by human** | drawer of a `completed` task | sets or clears `human_accepted`; while true, the card carries a «подтверждено человеком» badge |
+
+`human_accepted` is human-only by design: MCP `task_update` rejects it with `human_accepted can only be set by human via UI`, and the CLI has no flag for it. Moving a task out of `completed` resets it to `false`. Agent answers (`result`) and human confirmation are separate fields and are never mixed.
+
+Keyboard: a card opens on click anywhere on it, or on `Enter`/`Space` when its subject button has focus; `Esc` closes the drawer and returns focus to that card. Status changes other than the transfer above remain CLI/MCP-only.
+
+### Write API
+
+```
+POST /api/tasks                                 { project, subject, description?, priority? }
+POST /api/tasks/{id}/transfer?project=<name>    { owner }
+POST /api/tasks/{id}/accept?project=<name>      { accepted }
+```
+
+- Payloads are strict — unknown keys give `400`. Create always lands in `backlog`; transfer works only from `backlog`, accept only on `completed` (otherwise `409`).
+- Anti-CSRF / DNS-rebind: `Content-Type: application/json` is required (else `415`); `Origin` (when present) and `Host` must be `127.0.0.1:7878` or `localhost:7878` (else `403`). A refused request never touches the files.
+- Writes go through the same store as CLI/MCP (per-project lock file + atomic replace), so a board write and an agent write cannot corrupt `tasks.json`.
+- Read API: `GET /api/projects`, `GET /api/tasks?project=<name>`. Any other method or path → `405` / `404`. Errors are `{ "error": "..." }`.
 
 ## Development
 
@@ -103,7 +129,7 @@ taskcraft-cli ui [--port 7878] [--data-dir <path>]
 cargo test                      # unit tests: storage + all 8 MCP handlers + ui
 python scripts/probe_mcp.py     # MCP stdio end-to-end probe → PROBE OK
 python scripts/probe_parallel.py# concurrent writers: 2 processes × 5 creates × 10 rounds → PARALLEL OK
-python scripts/probe_ui.py      # board HTTP contract probe → UI PROBE OK
+python scripts/probe_ui.py      # board HTTP contract + human write actions → UI PROBE OK
 ```
 
 Probes are Python 3.10+ stdlib-only, use temporary data dirs, and never touch your real data. All pipe IO is explicit UTF-8 bytes.
