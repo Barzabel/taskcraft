@@ -94,3 +94,7 @@ A5 drawer (tester): структура по ui-spec:111 PASS (labels, enum-чи�
 
 ФИНАЛЬНЫЙ ВЕРДИКТ приёмки #2 (Task.result, §10, дельта v0.3): PASS. Основания: tester-фаза #29 completed — PASS по 13 AC (cargo test 45/45, build 0, probe_mcp PROBE OK 22, probe_parallel 10/10, probe_ui UI PROBE OK 28, CLI-смоук set/clear/absent/get/list, live drawer field()-паттерн, console 0/0, TypeError устранён); оговорки tester — live-гэпы (Esc после чип-навигации, testing-label, is-critical) покрыты probe и ранними посевами, плюс Esc после чип-навигации продемонстрирован developer3 на repro-доске (RED→GREEN). Оговорка Кр.12 (git status не чист из-за пост-коммит append'ов журнала) СНЯТА данным acceptance-коммитом по личному разрешению лидера. Коммит фичи 7dfcbac, acceptance-коммит #2 — новый, не amend; без push. Конвейер #2 закрыт; далее #6 (human-in-the-loop) по GO.
 
+## 2026-11-29T14:45:56Z — leader
+
+Финальный вердикт приёмки #2 (Task.result, спека 10): PASS 13/13. Tester: cargo test 45/45, probe_mcp 22, probe_parallel 10/10, probe_ui 28, CLI-смоук set/clear/absent/get/list, live-drawer #14 (field-паттерн 12/400 text-3, pre-wrap, пустой скрыт), дефект-гейт console 0 + Esc (оба дефекта предсуществующие, починены). Коммит фичи 7dfcbac. Residual live-гэпы покрыты repro/посевами/probe_ui. Acceptance-коммит data-остатка — лидер.
+
