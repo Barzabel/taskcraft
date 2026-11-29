@@ -1,6 +1,6 @@
 {
   "project": "taskcraft",
-  "next_id": 32,
+  "next_id": 34,
   "tasks": [
     {
       "id": 1,
@@ -404,6 +404,34 @@
       "blocked_by": [],
       "created_at": "2026-11-29T14:43:32Z",
       "updated_at": "2026-11-29T14:43:32Z"
+    },
+    {
+      "id": 32,
+      "project": "taskcraft",
+      "subject": "[#6 v0.4] developer — реализация human-in-the-loop write-срез (D1–D4)",
+      "description": "Реализация #6 human-in-the-loop (v0.4 write-срез) по docs/storage-and-tools-spec.md §11 (полный контракт + 20 AC — источник правды) и docs/ui-spec.md §8 (дельта v0.4). Один писатель кода — developer, TDD RED→GREEN→PROVE, коммиты локальные без push, тесты/probe во временных каталогах. Фазы командного таск-листа: D1 модель + Store + read-пути MCP/CLI (AC 1–4, 15, 16) → D2 write API: ровно 3 маршрута POST /api/tasks, /api/tasks/{id}/transfer, /api/tasks/{id}/accept + security 415/403 (AC 5–11) → D3 UI: форма создания + метка «запись: человек» (AC 12, 17) → D4 UI: «Передать в разработку» с owner, чекбокс «Подтверждено человеком» + бейдж, клавиатурный контракт (цель — subject-кнопка), probe_ui (create/transfer/accept + security-отказы), README (AC 13, 14, 17, 19, 20). Ключевое: Task.human_accepted (#[serde(default)] false, key order после priority до owner); store.task_set_human_accepted отдельно от task_update; auto-reset при completed→другой статус; human_accepted в MCP/CLI read-only (task_update с полем → ошибка «human_accepted can only be set by human via UI», 8 инструментов); bind только 127.0.0.1. Pitfall: sccache stale include_str! (index.html) — пересборка без wrapper. Приёмка — отдельная запись tester.",
+      "result": "",
+      "status": "in_progress",
+      "priority": "medium",
+      "owner": "developer",
+      "blocked_by": [],
+      "created_at": "2026-11-29T15:15:52Z",
+      "updated_at": "2026-11-29T15:15:52Z"
+    },
+    {
+      "id": 33,
+      "project": "taskcraft",
+      "subject": "[#6 v0.4] tester — независимая приёмка 20 AC §11",
+      "description": "Независимая приёмка фичи #6 human-in-the-loop v0.4: 20 бинарных AC из docs/storage-and-tools-spec.md §11 + docs/ui-spec.md §8. Состав: cargo build --release; cargo test; probe_mcp (PROBE OK, ровно 8 инструментов), probe_parallel (PARALLEL OK), probe_ui (UI PROBE OK: create/transfer/accept + security-отказы 415/403); CLI-смоук (task get печатает human_accepted, флага установки нет); HTTP write + security на сервере с временным data-dir (sha256 файла при отказах неизменен, netstat только 127.0.0.1:7878); браузерная проверка headless (форма создания, «Передать в разработку», чекбокс + бейдж, клавиатурный контракт, регрессии #10/#17: 7 колонок, чипы priority, сортировка critical>low, drawer); чистота репо: git status чист, коммиты локальные, без push, README без локальных путей. Только проверка — без правок и коммитов; все прогоны во временных каталогах, data\\ не трогать.",
+      "result": "",
+      "status": "pending",
+      "priority": "medium",
+      "owner": "tester",
+      "blocked_by": [
+        32
+      ],
+      "created_at": "2026-11-29T15:15:52Z",
+      "updated_at": "2026-11-29T15:15:52Z"
     }
   ]
 }
