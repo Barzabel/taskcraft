@@ -180,8 +180,10 @@ def json_body(body):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--exe", default=str(DEFAULT_EXE))
-    ap.add_argument("--port", type=int, default=7878,
-                    help="TCP port (default 7878; conflicts with live board — use --port <other> for parallel runs; write requests only accepted when server listens on 7878, see #59)")
+    ap.add_argument("--port", type=int, default=7879,
+                    help="TCP port (default 7879 to avoid conflict with live board on 7878; write requests only accepted when server listens on 7878, see #59)")
+    ap.add_argument("--allow-live-port", action="store_true",
+                    help="Allow running on port 7878 (live board port). DANGER: may mutate real user data. Use only if you know 7878 is free.")
     ap.add_argument("--keep-data", action="store_true")
     a = ap.parse_args()
 
@@ -189,6 +191,18 @@ def main():
     if not exe.is_file():
         raise SystemExit(f"not found: {exe} (run cargo build --release)")
     port = a.port
+
+    # Safety barrier: refuse to run on live board port (7878) without explicit flag
+    if port == 7878 and not a.allow_live_port:
+        # Also check if 7878 is actually in use
+        busy_7878 = [r for r in listeners(7878) if r[1].upper() == "LISTENING"]
+        in_use = " (PORT IN USE by live board!)" if busy_7878 else ""
+        raise SystemExit(
+            f"REFUSED: port 7878 is the live board port. Running probe on it may mutate real user data.\n"
+            f"Use --port <other> (e.g. 17879) for safe parallel runs, or --allow-live-port if 7878 is truly free.{in_use}"
+        )
+
+    # If allow-live-port given, still check if port is already in use
     busy = [r for r in listeners(port) if r[1].upper() == "LISTENING"]
     if busy:
         raise SystemExit(f"port {port} is already in use: {busy}")
