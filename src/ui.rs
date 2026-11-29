@@ -1,20 +1,35 @@
-//! `taskcraft-cli ui`: read-only kanban board over the per-project file store.
+//! `taskcraft-cli ui`: kanban board over the per-project file store.
 //!
-//! Binds 127.0.0.1 only, serves one embedded HTML page (no external assets)
-//! and two JSON endpoints per docs/storage-and-tools-spec.md §4:
-//!   GET /api/projects              -> [{"name","created_at","task_count"}]
-//!   GET /api/tasks?project=<name>  -> {"project","tasks":[Task]} (deleted hidden)
-//!   404/500 -> {"error": "<text>"}; anything but GET -> 405.
+//! Binds 127.0.0.1 only, serves one embedded HTML page (no external assets),
+//! two JSON read endpoints per docs/storage-and-tools-spec.md §4 and — since
+//! v0.4 (§11) — exactly three human write routes:
+//!   GET  /api/projects                         -> [{"name","created_at","task_count"}]
+//!   GET  /api/tasks?project=<name>             -> {"project","tasks":[Task]} (deleted hidden)
+//!   POST /api/tasks                            -> create (payload {project,subject,description?,priority?})
+//!   POST /api/tasks/{id}/transfer?project=<n>  -> backlog -> in_progress + owner
+//!   POST /api/tasks/{id}/accept?project=<n>    -> set/unset human_accepted (completed only)
+//! Write security (checked BEFORE the payload is parsed): Content-Type must be
+//! application/json (else 415); Origin (if present) and Host must be
+//! 127.0.0.1:7878 / localhost:7878 (else 403). Rejected requests never mutate files.
+//!   404/500 -> {"error": "<text>"}; anything but GET/POST-on-write-routes -> 405.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 
-use crate::store::{Store, StoreError};
+use crate::store::{Status, Store, StoreError, TaskView};
 
 pub const DEFAULT_PORT: u16 = 7878;
 const INDEX_HTML: &str = include_str!("ui/index.html");
 const MAX_HEAD_BYTES: usize = 16 * 1024;
+
+/// Exact §11 write-security and validation error texts (tests/probes assert them).
+const ERR_MEDIA_TYPE: &str = "unsupported media type: Content-Type must be application/json";
+const ERR_ORIGIN: &str =
+    "forbidden Origin: only http://127.0.0.1:7878 and http://localhost:7878 are allowed";
+const ERR_HOST: &str =
+    "forbidden Host: only 127.0.0.1:7878 and localhost:7878 are allowed";
+const ERR_EMPTY_OWNER: &str = "transfer owner must not be empty";
 
 #[derive(Serialize)]
 struct ProjectWithCount {
@@ -51,23 +66,41 @@ struct Request {
     method: String,
     path: String,
     query: String,
+    /// Header names lowercased, values trimmed; duplicates preserved in order.
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
 }
 
-async fn read_request<R: tokio::io::AsyncRead + Unpin>(reader: &mut R) -> anyhow::Result<Request> {
+/// Idle/hanging clients are dropped after READ_TIMEOUT; every connection is
+/// served in its own spawned task, so one hanging client never blocks others.
+const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+async fn read_request<R, W>(reader: &mut BufReader<R>, writer: &mut W) -> anyhow::Result<Request>
+where
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
     let mut buf = Vec::with_capacity(1024);
     let mut chunk = [0u8; 1024];
+    let mut head_end;
     loop {
+        head_end = buf.windows(4).position(|w| w == b"\r\n\r\n");
+        if head_end.is_some() || buf.len() > MAX_HEAD_BYTES {
+            break;
+        }
         let n = reader.read(&mut chunk).await?;
         if n == 0 {
-            break;
+            break; // EOF before head end: parse whatever arrived
         }
         buf.extend_from_slice(&chunk[..n]);
-        if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() > MAX_HEAD_BYTES {
-            break;
-        }
     }
-    let head = String::from_utf8_lossy(&buf);
-    let line = head.lines().next().unwrap_or_default();
+    if head_end.is_none() && buf.len() > MAX_HEAD_BYTES {
+        anyhow::bail!("request head exceeds {MAX_HEAD_BYTES} bytes");
+    }
+    let head_end = head_end.unwrap_or(buf.len());
+    let head = String::from_utf8_lossy(&buf[..head_end]);
+    let mut lines = head.lines();
+    let line = lines.next().unwrap_or_default();
     let mut parts = line.split_whitespace();
     let method = parts.next().unwrap_or("").to_ascii_uppercase();
     let target = parts.next().unwrap_or("");
@@ -75,10 +108,49 @@ async fn read_request<R: tokio::io::AsyncRead + Unpin>(reader: &mut R) -> anyhow
         Some((p, q)) => (p.to_string(), q.to_string()),
         None => (target.to_string(), String::new()),
     };
+    let mut headers = Vec::new();
+    for l in lines {
+        if let Some((k, v)) = l.split_once(':') {
+            headers.push((k.trim().to_ascii_lowercase(), v.trim().to_string()));
+        }
+    }
+    // Body: exactly Content-Length bytes (anything over-read is truncated).
+    let mut body = Vec::new();
+    let content_length = headers
+        .iter()
+        .find(|(k, _)| k == "content-length")
+        .map(|(_, v)| {
+            v.trim()
+                .parse::<usize>()
+                .map_err(|_| anyhow::anyhow!("invalid Content-Length header"))
+        })
+        .transpose()?;
+    if let Some(len) = content_length {
+        // curl sends Expect: 100-continue for bodies >1 KB: answer it before
+        // (possibly waiting for) the body so the client never stalls.
+        if headers
+            .iter()
+            .any(|(k, v)| k == "expect" && v.to_ascii_lowercase().contains("100-continue"))
+        {
+            writer.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await?;
+            writer.flush().await?;
+        }
+        body.extend_from_slice(buf.get(head_end + 4..).unwrap_or(&[]));
+        while body.len() < len {
+            let n = reader.read(&mut chunk).await?;
+            if n == 0 {
+                anyhow::bail!("connection closed before the full body arrived");
+            }
+            body.extend_from_slice(&chunk[..n]);
+        }
+        body.truncate(len);
+    }
     Ok(Request {
         method,
         path,
         query,
+        headers,
+        body,
     })
 }
 
@@ -120,8 +192,11 @@ fn json_response(status: u16, body: &[u8]) -> Vec<u8> {
     let reason = match status {
         200 => "OK",
         400 => "Bad Request",
+        403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        409 => "Conflict",
+        415 => "Unsupported Media Type",
         _ => "Internal Server Error",
     };
     let mut head = format!(
@@ -154,10 +229,198 @@ fn no_content_response() -> Vec<u8> {
         .to_vec()
 }
 
+/// 405 with an explicit Allow list (write routes advertise GET, POST).
+fn method_not_allowed_response(allow: &str, msg: &str) -> Vec<u8> {
+    let body = error_body(msg);
+    let head = format!(
+        "HTTP/1.1 405 Method Not Allowed\r\nContent-Type: application/json; charset=utf-8\r\n\
+         Content-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\nAllow: {allow}\r\n\r\n",
+        body.len()
+    );
+    let mut out = head.into_bytes();
+    out.extend_from_slice(&body);
+    out
+}
+
+/// Strict v0.4 write payloads (§11): unknown keys are rejected by serde.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreatePayload {
+    project: String,
+    subject: String,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    priority: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TransferPayload {
+    owner: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AcceptPayload {
+    accepted: bool,
+}
+
+enum WriteRoute<'a> {
+    Create,
+    Transfer(&'a str),
+    Accept(&'a str),
+}
+
+/// The exactly three v0.4 write routes (§11); anything else is not a write route.
+fn write_route_for(path: &str) -> Option<WriteRoute<'_>> {
+    if path == "/api/tasks" {
+        return Some(WriteRoute::Create);
+    }
+    let mut parts = path.split('/');
+    if parts.next() == Some("") && parts.next() == Some("api") && parts.next() == Some("tasks") {
+        if let (Some(id), Some(action), None) = (parts.next(), parts.next(), parts.next()) {
+            return match action {
+                "transfer" => Some(WriteRoute::Transfer(id)),
+                "accept" => Some(WriteRoute::Accept(id)),
+                _ => None,
+            };
+        }
+    }
+    None
+}
+
+fn header_value<'a>(req: &'a Request, name: &str) -> Option<&'a str> {
+    req.headers
+        .iter()
+        .find(|(k, _)| k == name)
+        .map(|(_, v)| v.as_str())
+}
+
+/// §11 write security, checked BEFORE payload parsing: media type (415), then
+/// Origin if present (403), then Host (403). Rejections never touch the store.
+fn write_security(req: &Request) -> Option<Vec<u8>> {
+    let media = header_value(req, "content-type")
+        .unwrap_or("")
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if media != "application/json" {
+        return Some(json_response(415, &error_body(ERR_MEDIA_TYPE)));
+    }
+    if let Some(origin) = header_value(req, "origin") {
+        if origin != "http://127.0.0.1:7878" && origin != "http://localhost:7878" {
+            return Some(json_response(403, &error_body(ERR_ORIGIN)));
+        }
+    }
+    match header_value(req, "host") {
+        Some("127.0.0.1:7878") | Some("localhost:7878") => None,
+        _ => Some(json_response(403, &error_body(ERR_HOST))),
+    }
+}
+
+fn task_json_response(v: &TaskView) -> Vec<u8> {
+    json_response(200, &serde_json::to_vec(v).expect("serialize task"))
+}
+
+fn handle_create(req: &Request, store: &Store) -> Vec<u8> {
+    let payload: CreatePayload = match serde_json::from_slice(&req.body) {
+        Ok(p) => p,
+        Err(e) => return json_response(400, &error_body(&e.to_string())),
+    };
+    // The server forces status=backlog, owner=None, human_accepted=false (§11).
+    match store.task_create(
+        &payload.project,
+        &payload.subject,
+        payload.description.as_deref().unwrap_or(""),
+        Some("backlog"),
+        payload.priority.as_deref(),
+        None,
+        None,
+    ) {
+        Ok(v) => task_json_response(&v),
+        Err(e) => json_response(error_status(&e), &error_body(&e.to_string())),
+    }
+}
+
+fn handle_transfer(req: &Request, store: &Store, id: u64) -> Vec<u8> {
+    let Some(project) = query_param(&req.query, "project") else {
+        return json_response(400, &error_body("missing query parameter: project"));
+    };
+    let payload: TransferPayload = match serde_json::from_slice(&req.body) {
+        Ok(p) => p,
+        Err(e) => return json_response(400, &error_body(&e.to_string())),
+    };
+    let owner = payload.owner.trim();
+    if owner.is_empty() {
+        return json_response(400, &error_body(ERR_EMPTY_OWNER));
+    }
+    let current = match store.task_get(&project, id) {
+        Ok(v) => v,
+        Err(e) => return json_response(error_status(&e), &error_body(&e.to_string())),
+    };
+    if current.task.status != Status::Backlog {
+        return json_response(
+            409,
+            &error_body(&format!(
+                "task #{id} must be in backlog to transfer (current status: '{}')",
+                current.task.status
+            )),
+        );
+    }
+    match store.task_update(
+        &project,
+        id,
+        None,
+        None,
+        None,
+        Some("in_progress"),
+        None,
+        Some(Some(owner.to_string())),
+        None,
+    ) {
+        Ok(v) => task_json_response(&v),
+        Err(e) => json_response(error_status(&e), &error_body(&e.to_string())),
+    }
+}
+
+fn handle_accept(req: &Request, store: &Store, id: u64) -> Vec<u8> {
+    let Some(project) = query_param(&req.query, "project") else {
+        return json_response(400, &error_body("missing query parameter: project"));
+    };
+    let payload: AcceptPayload = match serde_json::from_slice(&req.body) {
+        Ok(p) => p,
+        Err(e) => return json_response(400, &error_body(&e.to_string())),
+    };
+    let current = match store.task_get(&project, id) {
+        Ok(v) => v,
+        Err(e) => return json_response(error_status(&e), &error_body(&e.to_string())),
+    };
+    if current.task.status != Status::Completed {
+        return json_response(
+            409,
+            &error_body(&format!(
+                "task #{id} must be completed to change human_accepted (current status: '{}')",
+                current.task.status
+            )),
+        );
+    }
+    match store.task_set_human_accepted(&project, id, payload.accepted) {
+        Ok(v) => task_json_response(&v),
+        Err(e) => json_response(error_status(&e), &error_body(&e.to_string())),
+    }
+}
+
 fn error_status(e: &StoreError) -> u16 {
     match e {
-        StoreError::ProjectNotFound(_) | StoreError::InvalidProjectName(_) => 404,
-        _ => 500,
+        StoreError::ProjectNotFound(_)
+        | StoreError::InvalidProjectName(_)
+        | StoreError::TaskNotFound(_, _) => 404,
+        StoreError::Corrupt(_) | StoreError::Busy(_) | StoreError::Io(_) => 500,
+        // User input errors (empty subject, invalid status/priority, blocked_by, ...).
+        _ => 400,
     }
 }
 
@@ -190,7 +453,36 @@ fn tasks_payload(store: &Store, project: &str) -> Result<Vec<u8>, (u16, String)>
 }
 
 fn route(req: &Request, store: &Store) -> Vec<u8> {
+    if req.method == "POST" {
+        if let Some(wr) = write_route_for(&req.path) {
+            // §11 security runs before any payload parsing; on refusal no file mutates.
+            if let Some(denied) = write_security(req) {
+                return denied;
+            }
+            return match wr {
+                WriteRoute::Create => handle_create(req, store),
+                WriteRoute::Transfer(id) => match id.parse::<u64>() {
+                    Ok(n) => handle_transfer(req, store, n),
+                    Err(_) => {
+                        json_response(400, &error_body(&format!("invalid task id: '{id}'")))
+                    }
+                },
+                WriteRoute::Accept(id) => match id.parse::<u64>() {
+                    Ok(n) => handle_accept(req, store, n),
+                    Err(_) => {
+                        json_response(400, &error_body(&format!("invalid task id: '{id}'")))
+                    }
+                },
+            };
+        }
+    }
     if req.method != "GET" {
+        if write_route_for(&req.path).is_some() {
+            return method_not_allowed_response(
+                "GET, POST",
+                "method not allowed: only GET and POST are supported",
+            );
+        }
         return json_response(405, &error_body("method not allowed: only GET is supported"));
     }
     match req.path.as_str() {
@@ -212,12 +504,12 @@ fn route(req: &Request, store: &Store) -> Vec<u8> {
 }
 
 async fn handle_conn(stream: TcpStream, store: Store) -> anyhow::Result<()> {
-    let mut writer = stream;
-    let mut reader = BufReader::new(&mut writer);
-    let req = read_request(&mut reader).await?;
+    let (rd, mut wr) = stream.into_split();
+    let mut reader = BufReader::new(rd);
+    let req = tokio::time::timeout(READ_TIMEOUT, read_request(&mut reader, &mut wr)).await??;
     let response = route(&req, &store);
-    writer.write_all(&response).await?;
-    writer.flush().await?;
+    wr.write_all(&response).await?;
+    wr.flush().await?;
     Ok(())
 }
 
@@ -231,7 +523,49 @@ mod tests {
             method: method.into(),
             path: path.into(),
             query: query.into(),
+            headers: Vec::new(),
+            body: Vec::new(),
         }
+    }
+
+    const OK_HEADERS: &[(&str, &str)] =
+        &[("content-type", "application/json"), ("host", "127.0.0.1:7878")];
+
+    fn write_store() -> (TempDir, Store) {
+        let dir = TempDir::new().unwrap();
+        let store = Store::new(dir.path());
+        store.project_create("p").unwrap();
+        (dir, store)
+    }
+
+    fn write_req(path: &str, query: &str, headers: &[(&str, &str)], body: &[u8]) -> Request {
+        Request {
+            method: "POST".into(),
+            path: path.into(),
+            query: query.into(),
+            headers: headers
+                .iter()
+                .map(|(k, v)| (k.to_ascii_lowercase(), v.to_string()))
+                .collect(),
+            body: body.to_vec(),
+        }
+    }
+
+    fn post_json(path: &str, query: &str, body: serde_json::Value) -> Request {
+        write_req(path, query, OK_HEADERS, &serde_json::to_vec(&body).unwrap())
+    }
+
+    /// (status, full response text, parsed JSON body or Null)
+    fn resp_parts(resp: &[u8]) -> (u16, String, serde_json::Value) {
+        let text = String::from_utf8(resp.to_vec()).unwrap();
+        let status = text.split_whitespace().nth(1).unwrap().parse().unwrap();
+        let body = text
+            .split_once("\r\n\r\n")
+            .map(|(_, b)| b)
+            .unwrap_or("")
+            .to_string();
+        let value = serde_json::from_str(&body).unwrap_or(serde_json::Value::Null);
+        (status, text, value)
     }
 
     #[test]
@@ -306,8 +640,11 @@ mod tests {
     fn route_errors() {
         let dir = TempDir::new().unwrap();
         let store = Store::new(dir.path());
-        let s = String::from_utf8(route(&req("POST", "/api/tasks", ""), &store)).unwrap();
+        let s = String::from_utf8(route(&req("POST", "/api/projects", ""), &store)).unwrap();
         assert!(s.starts_with("HTTP/1.1 405"));
+        // POST /api/tasks is a write route since v0.4: no Content-Type -> 415
+        let s = String::from_utf8(route(&req("POST", "/api/tasks", ""), &store)).unwrap();
+        assert!(s.starts_with("HTTP/1.1 415"));
         let s = String::from_utf8(route(&req("DELETE", "/", ""), &store)).unwrap();
         assert!(s.starts_with("HTTP/1.1 405"));
         let s = String::from_utf8(route(&req("GET", "/nope", ""), &store)).unwrap();
@@ -378,5 +715,302 @@ mod tests {
         assert!(arr[0]["created_at"].is_string());
         assert_eq!(arr[1]["name"], "broken");
         assert_eq!(arr[1]["task_count"], 0);
+    }
+
+    #[test]
+    fn write_create_forces_backlog_owner_and_defaults() {
+        let (_dir, store) = write_store();
+        let r = post_json(
+            "/api/tasks",
+            "",
+            serde_json::json!({"project": "p", "subject": "новая", "description": "d", "priority": "high"}),
+        );
+        let (status, _, v) = resp_parts(&route(&r, &store));
+        assert_eq!(status, 200);
+        assert_eq!(v["id"], 1);
+        assert_eq!(v["status"], "backlog");
+        assert_eq!(v["owner"], serde_json::Value::Null);
+        assert_eq!(v["human_accepted"], serde_json::json!(false));
+        assert_eq!(v["priority"], "high");
+        assert_eq!(v["description"], "d");
+        // absent priority -> medium; absent description -> ""
+        let r = post_json("/api/tasks", "", serde_json::json!({"project": "p", "subject": "вторая"}));
+        let (status, _, v) = resp_parts(&route(&r, &store));
+        assert_eq!((status, v["priority"].as_str()), (200, Some("medium")));
+        assert_eq!(v["description"], "");
+        assert_eq!(v["human_accepted"], serde_json::json!(false));
+        // both tasks are in the store
+        assert_eq!(store.task_list("p", None, None, None).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn write_create_rejects_unknown_keys_without_mutation() {
+        let (dir, store) = write_store();
+        let path = dir.path().join("p/tasks.json");
+        let before = std::fs::read(&path).unwrap();
+        for key in ["status", "owner", "blocked_by", "human_accepted", "result", "id"] {
+            let mut body = serde_json::json!({"project": "p", "subject": "x"});
+            body[key] = serde_json::json!("anything");
+            let (status, _, v) = resp_parts(&route(&post_json("/api/tasks", "", body), &store));
+            assert_eq!(status, 400, "key {key} must be rejected");
+            let err = v["error"].as_str().unwrap();
+            assert!(err.contains(&format!("unknown field `{key}`")), "{err}");
+            assert!(
+                err.contains("expected one of `project`, `subject`, `description`, `priority`"),
+                "{err}"
+            );
+        }
+        // nothing created; file byte-identical (hence sha256 equal)
+        assert!(store.task_list("p", None, None, None).unwrap().is_empty());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn write_create_store_errors_exact() {
+        let (dir, store) = write_store();
+        let path = dir.path().join("p/tasks.json");
+        let before = std::fs::read(&path).unwrap();
+        let cases = [
+            (
+                serde_json::json!({"project": "p", "subject": "   "}),
+                400u16,
+                "task subject must not be empty",
+            ),
+            (
+                serde_json::json!({"project": "p", "subject": "x", "priority": "urgent"}),
+                400,
+                "invalid priority: 'urgent' (allowed: low, medium, high, critical)",
+            ),
+            (
+                serde_json::json!({"project": "ghost", "subject": "x"}),
+                404,
+                "project not found: 'ghost'",
+            ),
+        ];
+        for (body, want_status, want_err) in cases {
+            let (status, _, v) = resp_parts(&route(&post_json("/api/tasks", "", body), &store));
+            assert_eq!((status, v["error"].as_str()), (want_status, Some(want_err)));
+            assert_eq!(std::fs::read(&path).unwrap(), before, "file mutated on reject");
+        }
+        // missing required key -> 400 serde error
+        let r = post_json("/api/tasks", "", serde_json::json!({"project": "p"}));
+        let (status, _, v) = resp_parts(&route(&r, &store));
+        assert_eq!(status, 400);
+        assert!(
+            v["error"].as_str().unwrap().contains("missing field `subject`"),
+            "{v}"
+        );
+        // malformed JSON -> 400
+        let r = write_req("/api/tasks", "", OK_HEADERS, b"{ nope");
+        let (status, _, _) = resp_parts(&route(&r, &store));
+        assert_eq!(status, 400);
+    }
+
+    #[test]
+    fn write_security_415_403_without_mutation() {
+        let (dir, store) = write_store();
+        let path = dir.path().join("p/tasks.json");
+        let before = std::fs::read(&path).unwrap();
+        let body = serde_json::to_vec(&serde_json::json!({"project": "p", "subject": "x"})).unwrap();
+        // missing Content-Type -> 415
+        let r = write_req("/api/tasks", "", &[("host", "127.0.0.1:7878")], &body);
+        let (status, _, v) = resp_parts(&route(&r, &store));
+        assert_eq!((status, v["error"].as_str()), (415, Some(ERR_MEDIA_TYPE)));
+        // wrong media type -> 415
+        let r = write_req(
+            "/api/tasks",
+            "",
+            &[("content-type", "text/plain"), ("host", "127.0.0.1:7878")],
+            &body,
+        );
+        let (status, _, v) = resp_parts(&route(&r, &store));
+        assert_eq!((status, v["error"].as_str()), (415, Some(ERR_MEDIA_TYPE)));
+        // foreign Origin -> 403 (Host valid)
+        let r = write_req(
+            "/api/tasks",
+            "",
+            &[
+                ("content-type", "application/json"),
+                ("host", "127.0.0.1:7878"),
+                ("origin", "http://evil.example"),
+            ],
+            &body,
+        );
+        let (status, _, v) = resp_parts(&route(&r, &store));
+        assert_eq!((status, v["error"].as_str()), (403, Some(ERR_ORIGIN)));
+        // foreign Host -> 403
+        let r = write_req(
+            "/api/tasks",
+            "",
+            &[("content-type", "application/json"), ("host", "evil.com:7878")],
+            &body,
+        );
+        let (status, _, v) = resp_parts(&route(&r, &store));
+        assert_eq!((status, v["error"].as_str()), (403, Some(ERR_HOST)));
+        // missing Host -> 403
+        let r = write_req("/api/tasks", "", &[("content-type", "application/json")], &body);
+        let (status, _, v) = resp_parts(&route(&r, &store));
+        assert_eq!((status, v["error"].as_str()), (403, Some(ERR_HOST)));
+        // security checks run before payload parsing: bad CT + bad JSON still 415
+        let r = write_req("/api/tasks", "", &[("host", "127.0.0.1:7878")], b"{ nope");
+        let (status, _, _) = resp_parts(&route(&r, &store));
+        assert_eq!(status, 415);
+        // all rejections left the file untouched and no task created
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert!(store.task_list("p", None, None, None).unwrap().is_empty());
+        // allowed variants: localhost Host + allowlisted Origin + charset parameter -> 200
+        let r = write_req(
+            "/api/tasks",
+            "",
+            &[
+                ("content-type", "application/json; charset=utf-8"),
+                ("host", "localhost:7878"),
+                ("origin", "http://localhost:7878"),
+            ],
+            &body,
+        );
+        let (status, _, _) = resp_parts(&route(&r, &store));
+        assert_eq!(status, 200);
+    }
+
+    #[test]
+    fn write_transfer_only_backlog_and_owner_rules() {
+        let (dir, store) = write_store();
+        store.task_create("p", "t", "", Some("backlog"), None, None, None).unwrap();
+        store.task_create("p", "done", "", Some("completed"), None, None, None).unwrap();
+        let path = dir.path().join("p/tasks.json");
+        // cross a second boundary so the updated_at bump is observable
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        let ts_before = store.task_get("p", 1).unwrap().task.updated_at;
+        let r = post_json("/api/tasks/1/transfer", "project=p", serde_json::json!({"owner": "  dev  "}));
+        let (status, _, v) = resp_parts(&route(&r, &store));
+        assert_eq!(status, 200);
+        assert_eq!(v["status"], "in_progress");
+        assert_eq!(v["owner"], "dev"); // trimmed
+        assert!(v["updated_at"].as_str().unwrap() > ts_before.as_str());
+        let bytes = std::fs::read(&path).unwrap();
+        // not backlog anymore -> 409 exact, file unchanged
+        let r = post_json("/api/tasks/1/transfer", "project=p", serde_json::json!({"owner": "x"}));
+        let (status, _, v) = resp_parts(&route(&r, &store));
+        assert_eq!(
+            (status, v["error"].as_str()),
+            (409, Some("task #1 must be in backlog to transfer (current status: 'in_progress')"))
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        // empty owner after trim -> 400 exact (payload checked before task state)
+        let r = post_json("/api/tasks/2/transfer", "project=p", serde_json::json!({"owner": "   "}));
+        let (status, _, v) = resp_parts(&route(&r, &store));
+        assert_eq!((status, v["error"].as_str()), (400, Some(ERR_EMPTY_OWNER)));
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        // missing task -> 404; missing project param -> 400; non-numeric id -> 400
+        let r = post_json("/api/tasks/9/transfer", "project=p", serde_json::json!({"owner": "x"}));
+        let (status, _, v) = resp_parts(&route(&r, &store));
+        assert_eq!(
+            (status, v["error"].as_str()),
+            (404, Some("task not found: #9 in project 'p'"))
+        );
+        let r = post_json("/api/tasks/1/transfer", "", serde_json::json!({"owner": "x"}));
+        let (status, _, v) = resp_parts(&route(&r, &store));
+        assert_eq!(
+            (status, v["error"].as_str()),
+            (400, Some("missing query parameter: project"))
+        );
+        let r = post_json("/api/tasks/abc/transfer", "project=p", serde_json::json!({"owner": "x"}));
+        let (status, _, v) = resp_parts(&route(&r, &store));
+        assert_eq!((status, v["error"].as_str()), (400, Some("invalid task id: 'abc'")));
+        // none of the rejections mutated the file
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn write_accept_only_completed_and_noop() {
+        let (dir, store) = write_store();
+        store.task_create("p", "done", "", Some("completed"), None, None, None).unwrap(); // 1
+        store.task_create("p", "back", "", Some("backlog"), None, None, None).unwrap(); // 2
+        let path = dir.path().join("p/tasks.json");
+        // set
+        let r = post_json("/api/tasks/1/accept", "project=p", serde_json::json!({"accepted": true}));
+        let (status, _, v) = resp_parts(&route(&r, &store));
+        assert_eq!(status, 200);
+        assert_eq!(v["human_accepted"], serde_json::json!(true));
+        // no-op: same value -> 200, updated_at and file bytes unchanged
+        let ts = store.task_get("p", 1).unwrap().task.updated_at;
+        let bytes = std::fs::read(&path).unwrap();
+        let r = post_json("/api/tasks/1/accept", "project=p", serde_json::json!({"accepted": true}));
+        let (status, _, v) = resp_parts(&route(&r, &store));
+        assert_eq!(status, 200);
+        assert_eq!(v["human_accepted"], serde_json::json!(true));
+        assert_eq!(v["updated_at"].as_str().unwrap(), ts.as_str());
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        // unset
+        let r = post_json("/api/tasks/1/accept", "project=p", serde_json::json!({"accepted": false}));
+        let (status, _, v) = resp_parts(&route(&r, &store));
+        assert_eq!(status, 200);
+        assert_eq!(v["human_accepted"], serde_json::json!(false));
+        // not completed -> 409 exact, file unchanged
+        let bytes = std::fs::read(&path).unwrap();
+        let r = post_json("/api/tasks/2/accept", "project=p", serde_json::json!({"accepted": true}));
+        let (status, _, v) = resp_parts(&route(&r, &store));
+        assert_eq!(
+            (status, v["error"].as_str()),
+            (
+                409,
+                Some("task #2 must be completed to change human_accepted (current status: 'backlog')")
+            )
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        // missing task -> 404
+        let r = post_json("/api/tasks/9/accept", "project=p", serde_json::json!({"accepted": true}));
+        let (status, _, v) = resp_parts(&route(&r, &store));
+        assert_eq!(
+            (status, v["error"].as_str()),
+            (404, Some("task not found: #9 in project 'p'"))
+        );
+        // payload: missing field / unknown key -> 400
+        let r = post_json("/api/tasks/1/accept", "project=p", serde_json::json!({}));
+        let (status, _, v) = resp_parts(&route(&r, &store));
+        assert_eq!(status, 400);
+        assert!(v["error"].as_str().unwrap().contains("missing field `accepted`"), "{v}");
+        let r = post_json(
+            "/api/tasks/1/accept",
+            "project=p",
+            serde_json::json!({"accepted": true, "owner": "x"}),
+        );
+        let (status, _, v) = resp_parts(&route(&r, &store));
+        assert_eq!(status, 400);
+        assert!(v["error"].as_str().unwrap().contains("unknown field `owner`"), "{v}");
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn write_routes_405_404_matrix() {
+        let (_dir, store) = write_store();
+        // non-GET/POST on write paths -> 405, Allow: GET, POST
+        for m in ["PUT", "DELETE", "PATCH"] {
+            for p in ["/api/tasks", "/api/tasks/1/transfer", "/api/tasks/1/accept"] {
+                let s = String::from_utf8(route(&req(m, p, ""), &store)).unwrap();
+                assert!(s.starts_with("HTTP/1.1 405"), "{m} {p}: {s}");
+                assert!(s.contains("Allow: GET, POST"), "{m} {p}: {s}");
+                assert!(
+                    s.contains("method not allowed: only GET and POST are supported"),
+                    "{m} {p}: {s}"
+                );
+            }
+        }
+        // POST on non-write paths -> 405 Allow: GET exactly as before
+        for p in ["/api/projects", "/nope", "/api/tasks/5/other", "/"] {
+            let s = String::from_utf8(route(&req("POST", p, ""), &store)).unwrap();
+            assert!(s.starts_with("HTTP/1.1 405"), "POST {p}: {s}");
+            assert!(s.contains("Allow: GET\r\n"), "POST {p}: {s}");
+            assert!(
+                s.contains("method not allowed: only GET is supported"),
+                "POST {p}: {s}"
+            );
+        }
+        // GET read paths unchanged
+        let s = String::from_utf8(route(&req("GET", "/nope", ""), &store)).unwrap();
+        assert!(s.starts_with("HTTP/1.1 404"), "{s}");
+        let s = String::from_utf8(route(&req("GET", "/api/tasks", ""), &store)).unwrap();
+        assert!(s.starts_with("HTTP/1.1 400"), "{s}");
     }
 }
