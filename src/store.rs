@@ -124,6 +124,9 @@ pub struct Task {
     /// Absent in v0.1 files — serde(default) reads them as medium.
     #[serde(default)]
     pub priority: Priority,
+    /// «Подтверждено человеком» (§11). Absent in pre-v0.4 files — serde(default) reads false.
+    #[serde(default)]
+    pub human_accepted: bool,
     pub owner: Option<String>,
     pub blocked_by: Vec<u64>,
     pub created_at: String,
@@ -473,6 +476,7 @@ impl Store {
             result: String::new(),
             status,
             priority,
+            human_accepted: false,
             owner,
             blocked_by,
             created_at: ts.clone(),
@@ -545,6 +549,11 @@ impl Store {
         if let Some(ids) = new_blocked_by {
             updated.blocked_by = ids;
         }
+        // §11: leaving completed revokes the human confirmation automatically
+        // (a no-op update never reaches here with a status change).
+        if original.status == Status::Completed && updated.status != Status::Completed {
+            updated.human_accepted = false;
+        }
         let task_changed = updated != original;
         // Deleting a task removes its id from every blocked_by in the same write.
         let mut cleanup_changed = false;
@@ -562,6 +571,36 @@ impl Store {
         if task_changed {
             updated.updated_at = now();
         }
+        data.tasks[idx] = updated.clone();
+        write_json_atomic(&dir, "tasks.json", &data)?;
+        Ok(Self::view(&data, &updated))
+    }
+
+    /// §11: human confirmation flag. Deliberately NOT part of `task_update` —
+    /// MCP/CLI have no write path for it; only the UI accept route calls this.
+    /// No-op rule: setting the current value leaves updated_at and the file untouched.
+    pub fn task_set_human_accepted(
+        &self,
+        project: &str,
+        id: u64,
+        accepted: bool,
+    ) -> Result<TaskView> {
+        let dir = self.project_dir(project)?;
+        let _lock = acquire_lock(&dir)?;
+        let mut data = self.load_tasks(&dir, project)?;
+        let idx = data
+            .tasks
+            .iter()
+            .position(|t| t.id == id)
+            .ok_or_else(|| StoreError::TaskNotFound(id, project.to_string()))?;
+        let original = data.tasks[idx].clone();
+        if original.human_accepted == accepted {
+            // No-op: return the task without writing, updated_at untouched.
+            return Ok(Self::view(&data, &original));
+        }
+        let mut updated = original;
+        updated.human_accepted = accepted;
+        updated.updated_at = now();
         data.tasks[idx] = updated.clone();
         write_json_atomic(&dir, "tasks.json", &data)?;
         Ok(Self::view(&data, &updated))
@@ -1348,5 +1387,171 @@ mod tests {
         assert_eq!(t2.task.owner.as_deref(), Some("dev"));
         assert_eq!(t2.task.blocked_by, vec![1]);
         assert_eq!(t2.task.status, Status::Completed);
+    }
+
+    #[test]
+    fn old_file_without_human_accepted_reads_false_and_not_rewritten() {
+        let (dir, store) = setup();
+        store.project_create("p").unwrap();
+        // v0.3 file: no human_accepted key at all
+        let path = dir.path().join("p/tasks.json");
+        fs::write(
+            &path,
+            "{\"project\":\"p\",\"next_id\":2,\"tasks\":[{\"id\":1,\"project\":\"p\",\
+             \"subject\":\"старая\",\"description\":\"\",\"result\":\"\",\"status\":\"completed\",\
+             \"priority\":\"high\",\"owner\":null,\"blocked_by\":[],\
+             \"created_at\":\"2026-11-29T12:00:00Z\",\"updated_at\":\"2026-11-29T12:00:00Z\"}]}\n",
+        )
+        .unwrap();
+        let before = fs::read(&path).unwrap();
+        let v = store.task_get("p", 1).unwrap();
+        assert!(!v.task.human_accepted);
+        let list = store.task_list("p", None, None, None).unwrap();
+        assert!(!list[0].task.human_accepted);
+        // reads never rewrite the file: bytes (hence sha256) identical before/after
+        assert_eq!(fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn write_adds_human_accepted_to_all_tasks_with_key_order() {
+        let (dir, store) = setup();
+        store.project_create("p").unwrap();
+        // v0.3 fixture: two tasks without the field, different statuses/owners
+        fs::write(
+            dir.path().join("p/tasks.json"),
+            "{\"project\":\"p\",\"next_id\":3,\"tasks\":[\
+             {\"id\":1,\"project\":\"p\",\"subject\":\"старая\",\"description\":\"описание\",\"result\":\"\",\"status\":\"pending\",\"priority\":\"high\",\"owner\":null,\"blocked_by\":[],\"created_at\":\"2026-11-29T12:00:00Z\",\"updated_at\":\"2026-11-29T12:00:00Z\"},\
+             {\"id\":2,\"project\":\"p\",\"subject\":\"вторая\",\"description\":\"\",\"result\":\"итог\",\"status\":\"completed\",\"priority\":\"low\",\"owner\":\"dev\",\"blocked_by\":[1],\"created_at\":\"2026-11-29T12:00:00Z\",\"updated_at\":\"2026-11-29T12:00:00Z\"}]}\n",
+        )
+        .unwrap();
+        // any write persists human_accepted on ALL tasks
+        store
+            .task_update("p", 1, Some("старая2"), None, None, None, None, None, None)
+            .unwrap();
+        let text = fs::read_to_string(dir.path().join("p/tasks.json")).unwrap();
+        assert_eq!(text.matches("\"human_accepted\"").count(), 2);
+        // key order is part of the file format: after priority, before owner
+        for seg in text.split("\"id\":").skip(1) {
+            let p = seg.find("\"priority\"").unwrap();
+            let h = seg.find("\"human_accepted\"").unwrap();
+            let o = seg.find("\"owner\"").unwrap();
+            assert!(p < h && h < o, "key order violated: {seg}");
+        }
+        // no field loss on the untouched task
+        let reopened = Store::new(dir.path());
+        let t2 = reopened.task_get("p", 2).unwrap();
+        assert!(!t2.task.human_accepted);
+        assert_eq!(t2.task.subject, "вторая");
+        assert_eq!(t2.task.result, "итог");
+        assert_eq!(t2.task.status, Status::Completed);
+        assert_eq!(t2.task.priority, Priority::Low);
+        assert_eq!(t2.task.owner.as_deref(), Some("dev"));
+        assert_eq!(t2.task.blocked_by, vec![1]);
+        assert_eq!(t2.task.updated_at, "2026-11-29T12:00:00Z");
+    }
+
+    #[test]
+    fn task_set_human_accepted_set_unset_noop() {
+        let (_dir, store) = setup();
+        store.project_create("p").unwrap();
+        store
+            .task_create("p", "t", "", Some("completed"), None, None, None)
+            .unwrap();
+        let path = _dir.path().join("p/tasks.json");
+        let ts0 = store.task_get("p", 1).unwrap().task.updated_at;
+        let bytes0 = fs::read(&path).unwrap();
+        // cross a second boundary so an erroneous bump is observable on the no-op
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        // no-op (false == false): updated_at and file bytes untouched
+        let v = store.task_set_human_accepted("p", 1, false).unwrap();
+        assert!(!v.task.human_accepted);
+        assert_eq!(v.task.updated_at, ts0);
+        assert_eq!(fs::read(&path).unwrap(), bytes0);
+        // set → true; updated_at bumps (now() has second resolution)
+        let v = store.task_set_human_accepted("p", 1, true).unwrap();
+        assert!(v.task.human_accepted);
+        assert!(v.task.updated_at > ts0, "updated_at must bump on real change");
+        let ts1 = v.task.updated_at.clone();
+        let bytes1 = fs::read(&path).unwrap();
+        // persisted
+        assert!(
+            Store::new(_dir.path())
+                .task_get("p", 1)
+                .unwrap()
+                .task
+                .human_accepted
+        );
+        // cross the boundary again so an erroneous bump is observable on the second no-op
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        // no-op (true == true): updated_at and file bytes untouched
+        let v = store.task_set_human_accepted("p", 1, true).unwrap();
+        assert_eq!(v.task.updated_at, ts1);
+        assert_eq!(fs::read(&path).unwrap(), bytes1);
+        // unset → false, persisted
+        let v = store.task_set_human_accepted("p", 1, false).unwrap();
+        assert!(!v.task.human_accepted);
+        assert!(fs::read(&path).unwrap() != bytes1);
+        assert!(
+            !Store::new(_dir.path())
+                .task_get("p", 1)
+                .unwrap()
+                .task
+                .human_accepted
+        );
+        // missing task
+        assert_eq!(
+            store
+                .task_set_human_accepted("p", 42, true)
+                .unwrap_err()
+                .to_string(),
+            "task not found: #42 in project 'p'"
+        );
+    }
+
+    #[test]
+    fn task_update_resets_human_accepted_on_leaving_completed() {
+        let (_dir, store) = setup();
+        store.project_create("p").unwrap();
+        store
+            .task_create("p", "t", "", Some("completed"), None, None, None)
+            .unwrap();
+        store.task_set_human_accepted("p", 1, true).unwrap();
+        // full no-op update does NOT reset
+        let v = store
+            .task_update("p", 1, None, None, None, None, None, None, None)
+            .unwrap();
+        assert!(v.task.human_accepted);
+        // update without status change does NOT reset
+        let v = store
+            .task_update("p", 1, Some("t2"), None, None, None, None, None, None)
+            .unwrap();
+        assert!(v.task.human_accepted);
+        // explicit same status is not a transition: no reset
+        let v = store
+            .task_update("p", 1, None, None, None, Some("completed"), None, None, None)
+            .unwrap();
+        assert!(v.task.human_accepted);
+        // completed → in_progress resets and persists
+        let v = store
+            .task_update("p", 1, None, None, None, Some("in_progress"), None, None, None)
+            .unwrap();
+        assert!(!v.task.human_accepted);
+        assert_eq!(v.task.status, Status::InProgress);
+        assert!(
+            !Store::new(_dir.path())
+                .task_get("p", 1)
+                .unwrap()
+                .task
+                .human_accepted
+        );
+        // completed → deleted resets too
+        store
+            .task_update("p", 1, None, None, None, Some("completed"), None, None, None)
+            .unwrap();
+        store.task_set_human_accepted("p", 1, true).unwrap();
+        let v = store
+            .task_update("p", 1, None, None, None, Some("deleted"), None, None, None)
+            .unwrap();
+        assert!(!v.task.human_accepted);
     }
 }

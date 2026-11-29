@@ -28,8 +28,8 @@ ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_EXE = ROOT / "target" / "release" / "taskcraft-cli.exe"
 LABELS = ["Бэклог", "В проработке", "Очередь", "В разработке", "На тестировании", "Заблокированы", "Готово"]
 TASK_KEYS = {
-    "id", "project", "subject", "description", "result", "status", "priority", "owner",
-    "blocked_by", "created_at", "updated_at", "blocks",
+    "id", "project", "subject", "description", "result", "status", "priority",
+    "human_accepted", "owner", "blocked_by", "created_at", "updated_at", "blocks",
 }
 RES_TEXT = "Итог: строка 1\nстрока 2"
 

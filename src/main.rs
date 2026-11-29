@@ -157,23 +157,42 @@ fn print_task_short(v: &TaskView) {
     println!("#{} [{}] {}{}", v.task.id, v.task.status, v.task.subject, owner);
 }
 
-fn print_task_full(v: &TaskView) {
-    print_task_short(v);
+/// Full task output (`task get`/create/update): line order is part of the CLI contract.
+fn format_task_full(v: &TaskView) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let owner = v
+        .task
+        .owner
+        .as_deref()
+        .map(|o| format!(" (owner: {o})"))
+        .unwrap_or_default();
+    let _ = writeln!(
+        out,
+        "#{} [{}] {}{}",
+        v.task.id, v.task.status, v.task.subject, owner
+    );
     let t = &v.task;
     if !t.description.is_empty() {
-        println!("  {}", t.description.replace('\n', "\n  "));
+        let _ = writeln!(out, "  {}", t.description.replace('\n', "\n  "));
     }
     if !t.result.is_empty() {
-        println!("  result: {}", t.result.replace('\n', "\n  "));
+        let _ = writeln!(out, "  result: {}", t.result.replace('\n', "\n  "));
     }
     if !t.blocked_by.is_empty() {
-        println!("  blocked_by: {:?}", t.blocked_by);
+        let _ = writeln!(out, "  blocked_by: {:?}", t.blocked_by);
     }
     if !v.blocks.is_empty() {
-        println!("  blocks: {:?}", v.blocks);
+        let _ = writeln!(out, "  blocks: {:?}", v.blocks);
     }
-    println!("  priority: {}", t.priority);
-    println!("  created: {}  updated: {}", t.created_at, t.updated_at);
+    let _ = writeln!(out, "  priority: {}", t.priority);
+    let _ = writeln!(out, "  human_accepted: {}", t.human_accepted);
+    let _ = writeln!(out, "  created: {}  updated: {}", t.created_at, t.updated_at);
+    out
+}
+
+fn print_task_full(v: &TaskView) {
+    print!("{}", format_task_full(v));
 }
 
 async fn run(cli: Cli) -> anyhow::Result<()> {
@@ -292,6 +311,65 @@ async fn main() -> ExitCode {
         Err(e) => {
             eprintln!("error: {e:#}");
             ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use store::{Priority, Status, Task};
+
+    fn view(human_accepted: bool) -> TaskView {
+        TaskView {
+            task: Task {
+                id: 7,
+                project: "p".into(),
+                subject: "t".into(),
+                description: String::new(),
+                result: String::new(),
+                status: Status::Completed,
+                priority: Priority::Medium,
+                human_accepted,
+                owner: None,
+                blocked_by: vec![],
+                created_at: "2026-11-29T12:00:00Z".into(),
+                updated_at: "2026-11-29T12:00:00Z".into(),
+            },
+            blocks: vec![],
+        }
+    }
+
+    #[test]
+    fn task_get_prints_human_accepted_after_priority() {
+        let text = format_task_full(&view(true));
+        assert!(
+            text.contains("  priority: medium\n  human_accepted: true\n"),
+            "{text}"
+        );
+        let text = format_task_full(&view(false));
+        assert!(
+            text.contains("  priority: medium\n  human_accepted: false\n"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn cli_help_has_no_human_accepted_flag() {
+        use clap::CommandFactory;
+        let mut cmd = Cli::command();
+        let mut texts = vec![cmd.render_help().to_string()];
+        if let Some(task) = cmd.find_subcommand_mut("task") {
+            texts.push(task.render_help().to_string());
+            for sc in ["create", "update", "list", "get"] {
+                if let Some(sub) = task.find_subcommand_mut(sc) {
+                    texts.push(sub.render_help().to_string());
+                }
+            }
+        }
+        assert!(texts.len() >= 5, "task subcommand help not rendered");
+        for t in &texts {
+            assert!(!t.contains("human_accepted"), "help leaks the flag: {t}");
         }
     }
 }
