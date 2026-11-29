@@ -1,6 +1,6 @@
 {
   "project": "taskcraft",
-  "next_id": 60,
+  "next_id": 61,
   "tasks": [
     {
       "id": 1,
@@ -793,13 +793,13 @@
       "subject": "[PT#34-PILOT] task import (§8.1 срез 1): парсер markdown-чеклиста, атомарная запись, CLI",
       "description": "ПИЛОТНАЯ DEV-ТАСКА прогона #34 (родитель #40 «D пилот», umbrella #34). Первая таска конвейера, которая ведётся ЦЕЛИКОМ в трекере taskcraft: нативный таск-лист Qwen не создаётся и не меняется (AC 7). Скоуп утверждён юзером (Q4): только `task import`, экспорт — отдельная backlog-таска.\n\nФИЧА: трекер taskcraft #3 «task import + --markdown экспорт (§8)», срез 1 = ТОЛЬКО `task import`. Источник правды: B:\\code\\taskcraft\\docs\\storage-and-tools-spec.md §8/§8.1 (7 граничных решений лидера + 5 проверок приёмки) и декомпозиция в C:\\Users\\109\\.qwen\\product-teams\\taskcraft\\phaseA-package.md (разделы 2, 3).\n\nЧТО РЕАЛИЗОВАТЬ:\n1) Парсер markdown-чеклиста: UTF-8 strict (ошибка на невалидных байтах), BOM пропускается, CRLF и LF, вложенный отступ сохраняется как есть, номер строки в ошибке — `line N`.\n2) Атомарная запись tasks.json под блокировкой каталога (тот же механизм, что в task_create): параллельный task_create во время импорта не теряется (P12).\n3) Skip дублей по subject (в т.ч. внутри одного файла — ссылка на строку первого вхождения), флаг --no-skip-duplicates.\n4) Флаги: --dry-run (вывод тот же, файлы не меняются), --status, --owner, --no-skip-duplicates; источник — файл-путь или stdin `-` (UTF-8).\n5) Умолчания импортированной таски: status=backlog, owner=null, blocked_by=[], result=\"\", created_at/updated_at = время импорта.\n6) Одна запись в B:\\code\\taskcraft\\data\\taskcraft\\JOURNAL.md на импорт (создано/пропущено, author); --dry-run не пишет.\n7) Вывод: `imported N tasks: #a–#b` и по строке `skipped: line N → #id` на каждый пропуск; при ошибке — exit ≠ 0 и stderr `import failed: line N: <причина>`, tasks.json байт-в-байт прежний.\n8) Модульные тесты парсера: CRLF, BOM, кириллица, вложенный отступ, номер строки ошибки, пустой файл.\n9) MCP НЕ меняется (инструментов остаётся 8), UI не трогается — живая доска 127.0.0.1:7878 вне риска.\n\nКРИТЕРИИ (полный список P1–P15 — phaseA-package.md раздел 3; реализация закрывает P1–P13 и P15):\nP1 25 пунктов → 25 тасок, id подряд, одна запись tasks.json, `imported 25 tasks: #a–#b`, exit 0. P2 повторный импорт → 0 создано/25 пропущено, файл не вырос. P3 ошибка в строке 17 → exit ≠ 0, stderr `import failed: line 17: ...`, sha256 tasks.json до = после. P4 кириллица/CRLF/BOM/вложенный отступ без искажений. P5 --dry-run: sha256 и mtime не меняются. P6 умолчания полей. P7 дубль внутри файла. P8 несуществующий проект → ошибка, каталог не создан. P9 пустой файл → `imported 0 tasks`, exit 0. P10 stdin `-` с UTF-8. P11 cargo build --release → 0, cargo test зелёный + новые тесты. P12 параллельный task_create не теряется. P13 одна запись JOURNAL.md. P15 --markdown экспорт НЕ реализуется, создана backlog-таска с blocked_by на id импорта (в этом прогоне она уже создана — см. таску C, id сообщит manager).\n\nПРАВИЛА РАБОТЫ (новые, действуют с пилота): ТЗ читается из этого description (taskcraft), сообщение manager'а — только указатель (project + id). По завершении итог пишется В RESULT этой таски (что сделано, файлы file:line, команды проверок и их ФАКТИЧЕСКИЙ вывод: cargo build/test, sha256 до/после, строка `imported N tasks: #a–#b`) + статус, затем send_message manager'у. MCP у тиммейтов в 0.29.1 не экспонируется → работать через CLI: B:\\code\\taskcraft\\target\\release\\taskcraft-cli.exe --data-dir B:\\code\\taskcraft\\data task get|update taskcraft <id> ... (кириллица/длинные тексты — python + subprocess со списком аргументов, UTF-8).\n\nОГРАНИЧЕНИЯ: все прогоны в TEMP (--data-dir %TEMP%\\tc-pilot-import-N), живую доску 127.0.0.1:7878 не останавливать и не перезапускать (PID зафиксирован: 21996), live data\\ менять только через CLI/MCP; коммиты локальные, push/merge ЗАПРЕЩЕНЫ; модели ролей не менять; питфаль sccache stale include_str! — пересборка без wrapper + байт-проверка. human_accepted на пилотных тасках не выставлять (Q6).",
       "result": "",
-      "status": "pending",
+      "status": "in_progress",
       "priority": "high",
       "human_accepted": false,
       "owner": "developer2",
       "blocked_by": [],
       "created_at": "2026-11-29T21:33:10Z",
-      "updated_at": "2026-11-29T21:33:10Z"
+      "updated_at": "2026-11-29T22:00:35Z"
     },
     {
       "id": 56,
@@ -860,6 +860,20 @@
       "blocked_by": [],
       "created_at": "2026-11-29T21:57:08Z",
       "updated_at": "2026-11-29T21:57:08Z"
+    },
+    {
+      "id": 60,
+      "project": "taskcraft",
+      "subject": "[DEF-4] CLI: без --data-dir ошибка «project not found» вместо подсказки про data-dir",
+      "description": "Дефект из независимой приёмки фазы C прогона #34 (tester2, 2026-11-30, DEF-4, severity low; источник: C:\\Users\\109\\.qwen\\product-teams\\taskcraft\\phaseC1-report.md).\n\nФАКТ: вызов `taskcraft-cli.exe task list <project>` БЕЗ `--data-dir` и без env `TASKCRAFT_DATA_DIR` использует дефолт `data` относительно cwd и завершается с `project not found`, exit 1 — без указания, что причина в каталоге данных. Для агента это выглядит как «проекта нет», хотя проект существует в другом data-dir (тихая, вводящая в заблуждение ошибка).\n\nОЖИДАНИЕ: сообщение об ошибке называет фактический data-dir, который использован, и подсказывает как его задать: `--data-dir <path>` или env `TASKCRAFT_DATA_DIR`. Например: `project \"taskcraft\" not found in data dir \"C:\\cwd\\data\" (set --data-dir or TASKCRAFT_DATA_DIR)`. Тот же текст — в MCP-ответе (error message инструмента).\n\nREPRO: cd в каталог без data\\ → `taskcraft-cli.exe task list taskcraft` → stderr `project not found`, exit 1.\n\nСКОУП ФИКСА: сообщения об ошибках в store/CLI (и MCP), без изменения поведения поиска проекта; опционально — явный вывод data-dir в `project list`. Тест: юнит/интеграция на текст ошибки при отсутствии проекта в указанном data-dir.\n\nСвязь: переход продуктовой группы на taskcraft (#34) — роли работают через CLI-fallback (MCP не экспонируется in-process тиммейтам, #44), поэтому понятная ошибка про data-dir снижает риск ложных «проекта нет» у агентов.",
+      "result": "",
+      "status": "backlog",
+      "priority": "low",
+      "human_accepted": false,
+      "owner": null,
+      "blocked_by": [],
+      "created_at": "2026-11-29T22:00:06Z",
+      "updated_at": "2026-11-29T22:00:06Z"
     }
   ]
 }
