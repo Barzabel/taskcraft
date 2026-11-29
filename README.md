@@ -50,6 +50,7 @@ taskcraft-cli task create <project> <subject> [--status <st>] [--priority <p>] [
 taskcraft-cli task update <project> <id> [--subject ...] [--description ...] [--status ...] [--priority ...] [--owner ...] [--blocked-by ...]
 taskcraft-cli task list <project> [--status <st>] [--priority <p>] [--owner <name>]
 taskcraft-cli task get <project> <id>
+taskcraft-cli task import <project> <file|-> [--status <st>] [--owner <name>] [--author <name>] [--dry-run] [--no-skip-duplicates]
 taskcraft-cli journal append <project> <text> [--author <name>]
 taskcraft-cli journal read <project> [--limit <N>]
 ```

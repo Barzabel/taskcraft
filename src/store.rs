@@ -14,6 +14,8 @@ use std::time::{Duration, Instant};
 use chrono::{SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 
+use crate::import::ImportItem;
+
 pub const ALLOWED_STATUSES: &str =
     "backlog, refinement, pending, in_progress, testing, blocked, completed, deleted";
 
@@ -328,6 +330,42 @@ fn normalize_blocked_by(mut ids: Vec<u64>) -> Vec<u64> {
     ids
 }
 
+/// Why one imported line was skipped (§8: duplicate subject).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ImportSkipTarget {
+    /// The subject already exists in the project (non-deleted task) → that task's id.
+    ExistingTask(u64),
+    /// The subject already occurred earlier in the SAME file (§8.1 п.4): line of the first
+    /// occurrence, plus its id when that occurrence was created by this very import.
+    EarlierLine { line: usize, id: Option<u64> },
+}
+
+/// One skipped import line, reported as `skipped: line N → …` (§8.1 п.3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportSkip {
+    pub line: usize,
+    pub subject: String,
+    pub target: ImportSkipTarget,
+}
+
+/// Outcome of one `task import` call: created views (ascending ids) + skips.
+/// Dry-run is not flagged here: the output contract is identical either way (P5).
+#[derive(Debug, Clone)]
+pub struct ImportReport {
+    pub created: Vec<TaskView>,
+    pub skipped: Vec<ImportSkip>,
+}
+
+impl ImportReport {
+    pub fn first_id(&self) -> Option<u64> {
+        self.created.first().map(|v| v.task.id)
+    }
+
+    pub fn last_id(&self) -> Option<u64> {
+        self.created.last().map(|v| v.task.id)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Store {
     root: PathBuf,
@@ -493,6 +531,113 @@ impl Store {
         data.tasks.push(task.clone());
         write_json_atomic(&dir, "tasks.json", &data)?;
         Ok(Self::view(&data, &task))
+    }
+
+    /// Import parsed checklist items as tasks (§8, §8.1).
+    ///
+    /// Parsing and syntax validation happen in `crate::import` BEFORE this call (§8.1 п.2:
+    /// «разбор/синтаксис — до захвата»), so a bad file never reaches the storage. Here:
+    /// flags are validated, the project must already exist (§8.1 п.5), then ONE lock, ONE
+    /// read of tasks.json, consecutive ids, ONE atomic write, and ONE journal entry.
+    /// `dry_run` runs the whole path without writing anything (§8.1: P5, P13).
+    #[allow(clippy::too_many_arguments)]
+    pub fn task_import(
+        &self,
+        project: &str,
+        items: &[ImportItem],
+        status: Option<&str>,
+        owner: Option<String>,
+        author: Option<&str>,
+        skip_duplicates: bool,
+        dry_run: bool,
+    ) -> Result<ImportReport> {
+        // Import seeds the backlog by default (§8 decision в).
+        let status = match status {
+            None => Status::Backlog,
+            Some(s) => Status::parse(s)?,
+        };
+        if status == Status::Deleted {
+            return Err(StoreError::DeletedOnCreate);
+        }
+        let priority = Priority::default();
+        let dir = self.project_dir(project)?;
+
+        let report = {
+            let _lock = acquire_lock(&dir)?;
+            let mut data = self.load_tasks(&dir, project)?;
+            let ts = now();
+            let mut report = ImportReport {
+                created: Vec::new(),
+                skipped: Vec::new(),
+            };
+            // Subjects already seen in THIS file: (subject, first line, id assigned there).
+            let mut in_file: Vec<(String, usize, Option<u64>)> = Vec::new();
+            for item in items {
+                if skip_duplicates {
+                    // In-file duplicates are reported against the line of their FIRST
+                    // occurrence (§8.1 п.4) — check them before the project-wide subjects,
+                    // because tasks created by this very import are already in `data`.
+                    if let Some((_, line, id)) =
+                        in_file.iter().find(|(s, _, _)| *s == item.subject)
+                    {
+                        report.skipped.push(ImportSkip {
+                            line: item.line,
+                            subject: item.subject.clone(),
+                            target: ImportSkipTarget::EarlierLine { line: *line, id: *id },
+                        });
+                        continue;
+                    }
+                    if let Some(existing) = data
+                        .tasks
+                        .iter()
+                        .find(|t| t.status != Status::Deleted && t.subject == item.subject)
+                    {
+                        report.skipped.push(ImportSkip {
+                            line: item.line,
+                            subject: item.subject.clone(),
+                            target: ImportSkipTarget::ExistingTask(existing.id),
+                        });
+                        continue;
+                    }
+                }
+                let task = Task {
+                    id: data.next_id,
+                    project: project.to_string(),
+                    subject: item.subject.clone(),
+                    description: item.description.clone(),
+                    result: String::new(),
+                    status,
+                    priority,
+                    human_accepted: false,
+                    owner: owner.clone(),
+                    blocked_by: Vec::new(),
+                    created_at: ts.clone(),
+                    updated_at: ts.clone(),
+                };
+                data.next_id += 1;
+                data.tasks.push(task.clone());
+                in_file.push((item.subject.clone(), item.line, Some(task.id)));
+                report.created.push(Self::view(&data, &task));
+            }
+            if !dry_run && !report.created.is_empty() {
+                write_json_atomic(&dir, "tasks.json", &data)?;
+            }
+            report
+        }; // lock dropped here: journal_append re-acquires it (the lock is not re-entrant)
+
+        if !dry_run {
+            let created = report.created.len();
+            let range = match (report.first_id(), report.last_id()) {
+                (Some(a), Some(b)) if created > 0 => format!(" (#{a}–#{b})"),
+                _ => String::new(),
+            };
+            let text = format!(
+                "import: created {created} task(s){range}, skipped {}",
+                report.skipped.len()
+            );
+            self.journal_append(project, &text, author)?;
+        }
+        Ok(report)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1629,5 +1774,161 @@ mod tests {
             .task_update("p", 1, None, None, None, Some("deleted"), None, None, None)
             .unwrap();
         assert!(!v.task.human_accepted);
+    }
+
+    // ---- §8/§8.1 import (task_import) ----
+
+    fn items(text: &str) -> Vec<crate::import::ImportItem> {
+        crate::import::parse_checklist(text).unwrap()
+    }
+
+    fn tasks_bytes(dir: &TempDir, p: &str) -> Vec<u8> {
+        fs::read(dir.path().join(p).join("tasks.json")).unwrap()
+    }
+
+    #[test]
+    fn import_creates_consecutive_ids_with_backlog_defaults() {
+        let (_dir, store) = setup();
+        store.project_create("p").unwrap();
+        let r = store
+            .task_import("p", &items("- Первая\n    Описание\n- Вторая\n"), None, None, Some("dev"), true, false)
+            .unwrap();
+        assert_eq!(r.created.len(), 2);
+        assert!(r.skipped.is_empty());
+        assert_eq!((r.first_id(), r.last_id()), (Some(1), Some(2)));
+        let t = &r.created[0].task;
+        assert_eq!(t.subject, "Первая");
+        assert_eq!(t.description, "Описание");
+        assert_eq!(t.status, Status::Backlog, "§8: умолчание импорта — backlog");
+        assert_eq!(t.priority, Priority::default());
+        assert_eq!(t.owner, None);
+        assert_eq!(t.result, "");
+        assert!(t.blocked_by.is_empty());
+        assert!(!t.human_accepted);
+        assert_eq!(t.created_at, t.updated_at);
+        assert_eq!(store.task_list("p", None, None, None).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn import_ids_continue_after_existing_tasks() {
+        let (_dir, store) = setup();
+        store.project_create("p").unwrap();
+        create_task(&store, "p", "one");
+        create_task(&store, "p", "two");
+        let r = store
+            .task_import("p", &items("- three\n- four\n"), None, None, None, true, false)
+            .unwrap();
+        assert_eq!((r.first_id(), r.last_id()), (Some(3), Some(4)));
+    }
+
+    #[test]
+    fn import_skips_existing_and_in_file_duplicates() {
+        let (_dir, store) = setup();
+        store.project_create("p").unwrap();
+        create_task(&store, "p", "Уже есть");
+        let r = store
+            .task_import("p", &items("- Уже есть\n- Новая\n- Новая\n"), None, None, None, true, false)
+            .unwrap();
+        assert_eq!(r.created.len(), 1);
+        assert_eq!(r.created[0].task.subject, "Новая");
+        assert_eq!(r.skipped.len(), 2);
+        assert_eq!(r.skipped[0].line, 1);
+        assert_eq!(r.skipped[0].target, ImportSkipTarget::ExistingTask(1));
+        assert_eq!(r.skipped[1].line, 3);
+        match r.skipped[1].target {
+            ImportSkipTarget::EarlierLine { line, id } => {
+                assert_eq!(line, 2, "ссылка на строку первого вхождения (§8.1 п.4)");
+                assert_eq!(id, Some(2), "id первой вхожденческой записи этого импорта");
+            }
+            ref other => panic!("unexpected skip target: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn import_no_skip_duplicates_creates_twins() {
+        let (_dir, store) = setup();
+        store.project_create("p").unwrap();
+        let r = store
+            .task_import("p", &items("- Одна\n- Одна\n"), None, None, None, false, false)
+            .unwrap();
+        assert_eq!(r.created.len(), 2);
+        assert!(r.skipped.is_empty());
+    }
+
+    #[test]
+    fn import_dry_run_writes_nothing() {
+        let (dir, store) = setup();
+        store.project_create("p").unwrap();
+        let before = tasks_bytes(&dir, "p");
+        let journal = dir.path().join("p").join("JOURNAL.md");
+        assert!(!journal.exists());
+        let r = store
+            .task_import("p", &items("- Проба\n"), None, None, Some("dev"), true, true)
+            .unwrap();
+        assert_eq!(r.created.len(), 1);
+        assert_eq!(r.created[0].task.id, 1, "dry-run показывает те же id");
+        assert_eq!(tasks_bytes(&dir, "p"), before, "tasks.json байт-в-байт прежний");
+        assert!(!journal.exists(), "dry-run не пишет журнал");
+        assert!(store.task_list("p", None, None, None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn import_all_skipped_keeps_tasks_json_and_logs_once() {
+        let (dir, store) = setup();
+        store.project_create("p").unwrap();
+        create_task(&store, "p", "a");
+        let before = tasks_bytes(&dir, "p");
+        let r = store
+            .task_import("p", &items("- a\n"), None, None, None, true, false)
+            .unwrap();
+        assert!(r.created.is_empty());
+        assert_eq!(r.first_id(), None);
+        assert_eq!(r.skipped.len(), 1);
+        assert_eq!(tasks_bytes(&dir, "p"), before, "P2: файл не расширился");
+        assert_eq!(store.journal_read("p", None).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn import_missing_project_errors_and_creates_nothing() {
+        let (dir, store) = setup();
+        let err = store
+            .task_import("nope", &items("- x\n"), None, None, None, true, false)
+            .unwrap_err();
+        assert!(matches!(err, StoreError::ProjectNotFound(_)), "{err}");
+        assert!(!dir.path().join("nope").exists(), "§8.1 п.5: каталог не создаётся");
+    }
+
+    #[test]
+    fn import_writes_exactly_one_journal_entry() {
+        let (_dir, store) = setup();
+        store.project_create("p").unwrap();
+        store
+            .task_import("p", &items("- a\n- b\n- a\n"), None, None, Some("developer2"), true, false)
+            .unwrap();
+        let entries = store.journal_read("p", None).unwrap();
+        assert_eq!(entries.len(), 1, "P13: одна запись на импорт");
+        assert_eq!(entries[0].author.as_deref(), Some("developer2"));
+        assert!(entries[0].text.contains("created 2 task(s) (#1–#2)"), "{}", entries[0].text);
+        assert!(entries[0].text.contains("skipped 1"), "{}", entries[0].text);
+    }
+
+    #[test]
+    fn import_honours_status_and_owner_and_rejects_bad_status() {
+        let (_dir, store) = setup();
+        store.project_create("p").unwrap();
+        let r = store
+            .task_import("p", &items("- x\n"), Some("pending"), Some("developer2".to_string()), None, true, false)
+            .unwrap();
+        assert_eq!(r.created[0].task.status, Status::Pending);
+        assert_eq!(r.created[0].task.owner.as_deref(), Some("developer2"));
+        let err = store
+            .task_import("p", &items("- y\n"), Some("deleted"), None, None, true, false)
+            .unwrap_err();
+        assert!(matches!(err, StoreError::DeletedOnCreate), "{err}");
+        let err = store
+            .task_import("p", &items("- y\n"), Some("nope"), None, None, true, false)
+            .unwrap_err();
+        assert!(matches!(err, StoreError::InvalidStatus(_)), "{err}");
+        assert_eq!(store.task_list("p", None, None, None).unwrap().len(), 1);
     }
 }
