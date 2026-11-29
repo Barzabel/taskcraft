@@ -15,7 +15,7 @@ use chrono::{SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 
 pub const ALLOWED_STATUSES: &str =
-    "backlog, refinement, pending, in_progress, blocked, completed, deleted";
+    "backlog, refinement, pending, in_progress, testing, blocked, completed, deleted";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -24,6 +24,7 @@ pub enum Status {
     Refinement,
     Pending,
     InProgress,
+    Testing,
     Blocked,
     Completed,
     Deleted,
@@ -36,6 +37,7 @@ impl Status {
             Status::Refinement => "refinement",
             Status::Pending => "pending",
             Status::InProgress => "in_progress",
+            Status::Testing => "testing",
             Status::Blocked => "blocked",
             Status::Completed => "completed",
             Status::Deleted => "deleted",
@@ -48,6 +50,7 @@ impl Status {
             "refinement" => Ok(Status::Refinement),
             "pending" => Ok(Status::Pending),
             "in_progress" => Ok(Status::InProgress),
+            "testing" => Ok(Status::Testing),
             "blocked" => Ok(Status::Blocked),
             "completed" => Ok(Status::Completed),
             "deleted" => Ok(Status::Deleted),
@@ -57,6 +60,45 @@ impl Status {
 }
 
 impl fmt::Display for Status {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+pub const ALLOWED_PRIORITIES: &str = "low, medium, high, critical";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Priority {
+    Low,
+    #[default]
+    Medium,
+    High,
+    Critical,
+}
+
+impl Priority {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Priority::Low => "low",
+            Priority::Medium => "medium",
+            Priority::High => "high",
+            Priority::Critical => "critical",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Priority> {
+        match s {
+            "low" => Ok(Priority::Low),
+            "medium" => Ok(Priority::Medium),
+            "high" => Ok(Priority::High),
+            "critical" => Ok(Priority::Critical),
+            _ => Err(StoreError::InvalidPriority(s.to_string())),
+        }
+    }
+}
+
+impl fmt::Display for Priority {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
     }
@@ -76,6 +118,9 @@ pub struct Task {
     pub subject: String,
     pub description: String,
     pub status: Status,
+    /// Absent in v0.1 files — serde(default) reads them as medium.
+    #[serde(default)]
+    pub priority: Priority,
     pub owner: Option<String>,
     pub blocked_by: Vec<u64>,
     pub created_at: String,
@@ -112,6 +157,7 @@ pub enum StoreError {
     TaskNotFound(u64, String),
     EmptySubject,
     InvalidStatus(String),
+    InvalidPriority(String),
     DeletedOnCreate,
     BlockedByNotFound(u64, String),
     BlockedByDeleted(u64),
@@ -136,6 +182,9 @@ impl fmt::Display for StoreError {
             StoreError::EmptySubject => write!(f, "task subject must not be empty"),
             StoreError::InvalidStatus(v) => {
                 write!(f, "invalid status: '{v}' (allowed: {ALLOWED_STATUSES})")
+            }
+            StoreError::InvalidPriority(v) => {
+                write!(f, "invalid priority: '{v}' (allowed: {ALLOWED_PRIORITIES})")
             }
             StoreError::DeletedOnCreate => write!(f, "invalid status for create: 'deleted'"),
             StoreError::BlockedByNotFound(id, p) => write!(
@@ -389,6 +438,7 @@ impl Store {
         subject: &str,
         description: &str,
         status: Option<&str>,
+        priority: Option<&str>,
         owner: Option<String>,
         blocked_by: Option<Vec<u64>>,
     ) -> Result<TaskView> {
@@ -402,6 +452,10 @@ impl Store {
         if status == Status::Deleted {
             return Err(StoreError::DeletedOnCreate);
         }
+        let priority = match priority {
+            None => Priority::default(),
+            Some(p) => Priority::parse(p)?,
+        };
         let dir = self.project_dir(project)?;
         let _lock = acquire_lock(&dir)?;
         let mut data = self.load_tasks(&dir, project)?;
@@ -414,6 +468,7 @@ impl Store {
             subject: subject.to_string(),
             description: description.to_string(),
             status,
+            priority,
             owner,
             blocked_by,
             created_at: ts.clone(),
@@ -433,6 +488,7 @@ impl Store {
         subject: Option<&str>,
         description: Option<&str>,
         status: Option<&str>,
+        priority: Option<&str>,
         owner: Option<Option<String>>,
         blocked_by: Option<Vec<u64>>,
     ) -> Result<TaskView> {
@@ -444,6 +500,10 @@ impl Store {
         let new_status = match status {
             None => None,
             Some(s) => Some(Status::parse(s)?),
+        };
+        let new_priority = match priority {
+            None => None,
+            Some(p) => Some(Priority::parse(p)?),
         };
         let dir = self.project_dir(project)?;
         let _lock = acquire_lock(&dir)?;
@@ -467,6 +527,9 @@ impl Store {
         }
         if let Some(s) = new_status {
             updated.status = s;
+        }
+        if let Some(p) = new_priority {
+            updated.priority = p;
         }
         if let Some(o) = owner {
             updated.owner = o;
@@ -501,10 +564,15 @@ impl Store {
         project: &str,
         status: Option<&str>,
         owner: Option<&str>,
+        priority: Option<&str>,
     ) -> Result<Vec<TaskView>> {
         let filter = match status {
             None => None,
             Some(s) => Some(Status::parse(s)?),
+        };
+        let priority_filter = match priority {
+            None => None,
+            Some(p) => Some(Priority::parse(p)?),
         };
         let dir = self.project_dir(project)?;
         let data = self.load_tasks(&dir, project)?;
@@ -518,6 +586,10 @@ impl Store {
             .filter(|t| match owner {
                 None => true,
                 Some(o) => t.owner.as_deref() == Some(o),
+            })
+            .filter(|t| match priority_filter {
+                None => true,
+                Some(p) => t.priority == p,
             })
             .map(|t| Self::view(&data, t))
             .collect())
@@ -668,7 +740,7 @@ mod tests {
 
     fn create_task(store: &Store, p: &str, subject: &str) -> TaskView {
         store
-            .task_create(p, subject, "", None, None, None)
+            .task_create(p, subject, "", None, None, None, None)
             .unwrap()
     }
 
@@ -711,7 +783,7 @@ mod tests {
         let (_dir, store) = setup();
         store.project_create("p").unwrap();
         let v = store
-            .task_create("p", "Схема хранения", "desc", None, None, None)
+            .task_create("p", "Схема хранения", "desc", None, None, None, None)
             .unwrap();
         assert_eq!(v.task.id, 1);
         assert_eq!(v.task.project, "p");
@@ -729,25 +801,25 @@ mod tests {
     fn status_rules() {
         let (_dir, store) = setup();
         store.project_create("p").unwrap();
-        for s in ["backlog", "refinement", "pending", "in_progress", "blocked", "completed"] {
+        for s in ["backlog", "refinement", "pending", "in_progress", "testing", "blocked", "completed"] {
             let v = store
-                .task_create("p", "t", "", Some(s), None, None)
+                .task_create("p", "t", "", Some(s), None, None, None)
                 .unwrap();
             assert_eq!(v.task.status.as_str(), s);
         }
         assert!(matches!(
-            store.task_create("p", "t", "", Some("deleted"), None, None),
+            store.task_create("p", "t", "", Some("deleted"), None, None, None),
             Err(StoreError::DeletedOnCreate)
         ));
         assert_eq!(
             store
-                .task_create("p", "t", "", Some("done"), None, None)
+                .task_create("p", "t", "", Some("done"), None, None, None)
                 .unwrap_err()
                 .to_string(),
-            "invalid status: 'done' (allowed: backlog, refinement, pending, in_progress, blocked, completed, deleted)"
+            "invalid status: 'done' (allowed: backlog, refinement, pending, in_progress, testing, blocked, completed, deleted)"
         );
         assert_eq!(
-            store.task_create("p", "  ", "", None, None, None).unwrap_err().to_string(),
+            store.task_create("p", "  ", "", None, None, None, None).unwrap_err().to_string(),
             "task subject must not be empty"
         );
     }
@@ -760,27 +832,27 @@ mod tests {
         create_task(&store, "p", "b"); // 2
         // sorted + deduped
         let v = store
-            .task_create("p", "c", "", None, None, Some(vec![2, 1, 2]))
+            .task_create("p", "c", "", None, None, None, Some(vec![2, 1, 2]))
             .unwrap();
         assert_eq!(v.task.blocked_by, [1, 2]);
         assert_eq!(store.task_get("p", 1).unwrap().blocks, [3]);
         assert_eq!(store.task_get("p", 2).unwrap().blocks, [3]);
         // self-block
         assert!(matches!(
-            store.task_update("p", 1, None, None, None, None, Some(vec![1])),
+            store.task_update("p", 1, None, None, None, None, None, Some(vec![1])),
             Err(StoreError::SelfBlock(1))
         ));
         // missing referent
         assert!(matches!(
-            store.task_create("p", "d", "", None, None, Some(vec![99])),
+            store.task_create("p", "d", "", None, None, None, Some(vec![99])),
             Err(StoreError::BlockedByNotFound(99, _))
         ));
         // deleted referent
         store
-            .task_update("p", 2, None, None, Some("deleted"), None, None)
+            .task_update("p", 2, None, None, Some("deleted"), None, None, None)
             .unwrap();
         assert!(matches!(
-            store.task_create("p", "e", "", None, None, Some(vec![2])),
+            store.task_create("p", "e", "", None, None, None, Some(vec![2])),
             Err(StoreError::BlockedByDeleted(2))
         ));
     }
@@ -791,18 +863,18 @@ mod tests {
         store.project_create("p").unwrap();
         create_task(&store, "p", "a"); // 1
         store
-            .task_create("p", "b", "", None, None, Some(vec![1]))
+            .task_create("p", "b", "", None, None, None, Some(vec![1]))
             .unwrap(); // 2 blocked_by [1]
         store
-            .task_update("p", 1, None, None, Some("deleted"), None, None)
+            .task_update("p", 1, None, None, Some("deleted"), None, None, None)
             .unwrap();
         assert_eq!(store.task_get("p", 2).unwrap().task.blocked_by, Vec::<u64>::new());
         // deleted hidden by default, visible via task_get and explicit filter
-        let list = store.task_list("p", None, None).unwrap();
+        let list = store.task_list("p", None, None, None).unwrap();
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].task.id, 2);
         assert_eq!(store.task_get("p", 1).unwrap().task.status, Status::Deleted);
-        let deleted = store.task_list("p", Some("deleted"), None).unwrap();
+        let deleted = store.task_list("p", Some("deleted"), None, None).unwrap();
         assert_eq!(deleted.len(), 1);
         assert_eq!(deleted[0].task.id, 1);
         // ids are never reused
@@ -815,36 +887,36 @@ mod tests {
         let (_dir, store) = setup();
         store.project_create("p").unwrap();
         store
-            .task_create("p", "t", "d", None, Some("analyst".into()), None)
+            .task_create("p", "t", "d", None, None, Some("analyst".into()), None)
             .unwrap();
         // owner null clears
         let v = store
-            .task_update("p", 1, None, None, None, Some(None), None)
+            .task_update("p", 1, None, None, None, None, Some(None), None)
             .unwrap();
         assert_eq!(v.task.owner, None);
         // description "" clears
         let v = store
-            .task_update("p", 1, None, Some(""), None, None, None)
+            .task_update("p", 1, None, Some(""), None, None, None, None)
             .unwrap();
         assert_eq!(v.task.description, "");
         // no-op: updated_at unchanged, file bytes unchanged
         let before = fs::read(_dir.path().join("p/tasks.json")).unwrap();
         let ts_before = store.task_get("p", 1).unwrap().task.updated_at;
-        let v = store.task_update("p", 1, None, None, None, None, None).unwrap();
+        let v = store.task_update("p", 1, None, None, None, None, None, None).unwrap();
         assert_eq!(v.task.updated_at, ts_before);
         assert_eq!(fs::read(_dir.path().join("p/tasks.json")).unwrap(), before);
         // missing task
         assert_eq!(
-            store.task_update("p", 42, Some("x"), None, None, None, None).unwrap_err().to_string(),
+            store.task_update("p", 42, Some("x"), None, None, None, None, None).unwrap_err().to_string(),
             "task not found: #42 in project 'p'"
         );
         // owner filter
         store
-            .task_update("p", 1, None, None, None, Some(Some("dev".into())), None)
+            .task_update("p", 1, None, None, None, None, Some(Some("dev".into())), None)
             .unwrap();
         create_task(&store, "p", "other");
-        assert_eq!(store.task_list("p", None, Some("dev")).unwrap().len(), 1);
-        assert_eq!(store.task_list("p", None, Some("nobody")).unwrap().len(), 0);
+        assert_eq!(store.task_list("p", None, Some("dev"), None).unwrap().len(), 1);
+        assert_eq!(store.task_list("p", None, Some("nobody"), None).unwrap().len(), 0);
     }
 
     #[test]
@@ -900,7 +972,7 @@ mod tests {
         let (dir, store) = setup();
         store.project_create("p").unwrap();
         store
-            .task_create("p", "Задача", "описание", Some("in_progress"), Some("dev".into()), None)
+            .task_create("p", "Задача", "описание", Some("in_progress"), None, Some("dev".into()), None)
             .unwrap();
         store.journal_append("p", "запись", None).unwrap();
         let reopened = Store::new(dir.path());
@@ -921,7 +993,7 @@ mod tests {
     fn file_format_lf_indent_no_bom() {
         let (dir, store) = setup();
         store.project_create("p").unwrap();
-        store.task_create("p", "Кириллица", "", None, None, None).unwrap();
+        store.task_create("p", "Кириллица", "", None, None, None, None).unwrap();
         let bytes = fs::read(dir.path().join("p/tasks.json")).unwrap();
         assert_ne!(&bytes[..3], b"\xef\xbb\xbf");
         let text = String::from_utf8(bytes).unwrap();
@@ -948,10 +1020,10 @@ mod tests {
         let path = dir.path().join("p/tasks.json");
         let broken = b"{ not json at all".to_vec();
         fs::write(&path, &broken).unwrap();
-        let err = store.task_list("p", None, None).unwrap_err();
+        let err = store.task_list("p", None, None, None).unwrap_err();
         assert!(err.to_string().starts_with("corrupt file: "), "{err}");
         assert!(matches!(
-            store.task_create("p", "x", "", None, None, None),
+            store.task_create("p", "x", "", None, None, None, None),
             Err(StoreError::Corrupt(_))
         ));
         assert_eq!(fs::read(&path).unwrap(), broken);
@@ -966,7 +1038,7 @@ mod tests {
         // a fresh foreign lock makes writes time out with the exact message
         let lock = dir.path().join("p/tasks.json.lock");
         fs::write(&lock, "pid=99999 time=now").unwrap();
-        let err = store.task_create("p", "x", "", None, None, None).unwrap_err();
+        let err = store.task_create("p", "x", "", None, None, None, None).unwrap_err();
         assert_eq!(
             err.to_string(),
             format!("storage busy: lock timeout in {}\\", dir.path().join("p").display())
@@ -984,7 +1056,7 @@ mod tests {
                 let root = root.clone();
                 std::thread::spawn(move || {
                     Store::new(root)
-                        .task_create("p", &format!("task {i}"), "", None, None, None)
+                        .task_create("p", &format!("task {i}"), "", None, None, None, None)
                         .unwrap()
                         .task
                         .id
@@ -994,7 +1066,7 @@ mod tests {
         let mut ids: Vec<u64> = handles.into_iter().map(|h| h.join().unwrap()).collect();
         ids.sort_unstable();
         assert_eq!(ids, (1..=8).collect::<Vec<u64>>());
-        assert_eq!(store.task_list("p", None, None).unwrap().len(), 8);
+        assert_eq!(store.task_list("p", None, None, None).unwrap().len(), 8);
     }
 
     #[test]
@@ -1003,9 +1075,147 @@ mod tests {
         store.project_create("a").unwrap();
         store.project_create("b").unwrap();
         create_task(&store, "a", "only-a");
-        let b = store.task_list("b", None, None).unwrap();
+        let b = store.task_list("b", None, None, None).unwrap();
         assert!(b.is_empty());
-        assert_eq!(store.task_list("a", None, None).unwrap().len(), 1);
+        assert_eq!(store.task_list("a", None, None, None).unwrap().len(), 1);
         assert_eq!(store.project_list().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn testing_status_create_update_list() {
+        let (_dir, store) = setup();
+        store.project_create("p").unwrap();
+        let v = store
+            .task_create("p", "t", "", Some("testing"), None, None, None)
+            .unwrap();
+        assert_eq!(v.task.status, Status::Testing);
+        assert_eq!(v.task.status.as_str(), "testing");
+        // update into and out of testing
+        create_task(&store, "p", "u"); // 2, pending
+        let v = store
+            .task_update("p", 2, None, None, Some("testing"), None, None, None)
+            .unwrap();
+        assert_eq!(v.task.status, Status::Testing);
+        let v = store
+            .task_update("p", 2, None, None, Some("completed"), None, None, None)
+            .unwrap();
+        assert_eq!(v.task.status, Status::Completed);
+        // list filter
+        let list = store.task_list("p", Some("testing"), None, None).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].task.id, 1);
+    }
+
+    #[test]
+    fn priority_default_and_explicit_create() {
+        let (_dir, store) = setup();
+        store.project_create("p").unwrap();
+        let v = create_task(&store, "p", "default");
+        assert_eq!(v.task.priority, Priority::Medium);
+        for p in ["low", "medium", "high", "critical"] {
+            let v = store
+                .task_create("p", "t", "", None, Some(p), None, None)
+                .unwrap();
+            assert_eq!(v.task.priority.as_str(), p);
+        }
+        assert_eq!(
+            store
+                .task_create("p", "t", "", None, Some("urgent"), None, None)
+                .unwrap_err()
+                .to_string(),
+            "invalid priority: 'urgent' (allowed: low, medium, high, critical)"
+        );
+    }
+
+    #[test]
+    fn priority_update_and_noop() {
+        let (_dir, store) = setup();
+        store.project_create("p").unwrap();
+        create_task(&store, "p", "t"); // 1, medium
+        let path = _dir.path().join("p/tasks.json");
+        let ts_before = store.task_get("p", 1).unwrap().task.updated_at;
+        let before = fs::read(&path).unwrap();
+        // same value → no-op: file bytes and updated_at unchanged
+        let v = store
+            .task_update("p", 1, None, None, None, Some("medium"), None, None)
+            .unwrap();
+        assert_eq!(v.task.priority, Priority::Medium);
+        assert_eq!(v.task.updated_at, ts_before);
+        assert_eq!(fs::read(&path).unwrap(), before);
+        // change → new value persisted
+        let v = store
+            .task_update("p", 1, None, None, None, Some("critical"), None, None)
+            .unwrap();
+        assert_eq!(v.task.priority, Priority::Critical);
+        assert!(fs::read(&path).unwrap() != before);
+        // absent priority → unchanged
+        let v = store
+            .task_update("p", 1, Some("t2"), None, None, None, None, None)
+            .unwrap();
+        assert_eq!(v.task.priority, Priority::Critical);
+        assert_eq!(
+            store
+                .task_update("p", 1, None, None, None, Some("urgent"), None, None)
+                .unwrap_err()
+                .to_string(),
+            "invalid priority: 'urgent' (allowed: low, medium, high, critical)"
+        );
+    }
+
+    #[test]
+    fn priority_filter_and_combinations() {
+        let (_dir, store) = setup();
+        store.project_create("p").unwrap();
+        store
+            .task_create("p", "a", "", None, Some("high"), Some("dev".into()), None)
+            .unwrap(); // 1
+        store
+            .task_create("p", "b", "", None, Some("low"), Some("dev".into()), None)
+            .unwrap(); // 2
+        store
+            .task_create("p", "c", "", None, Some("high"), None, None)
+            .unwrap(); // 3
+        create_task(&store, "p", "d"); // 4, medium
+        let ids = |list: Vec<TaskView>| list.iter().map(|v| v.task.id).collect::<Vec<_>>();
+        assert_eq!(
+            ids(store.task_list("p", None, None, Some("high")).unwrap()),
+            [1, 3]
+        );
+        // combined with status and owner filters (AND)
+        assert_eq!(
+            ids(store.task_list("p", Some("pending"), Some("dev"), Some("high")).unwrap()),
+            [1]
+        );
+        assert!(store.task_list("p", None, None, Some("critical")).unwrap().is_empty());
+        assert_eq!(
+            store.task_list("p", None, None, Some("urgent")).unwrap_err().to_string(),
+            "invalid priority: 'urgent' (allowed: low, medium, high, critical)"
+        );
+    }
+
+    #[test]
+    fn old_file_without_priority_reads_as_medium() {
+        let (dir, store) = setup();
+        store.project_create("p").unwrap();
+        // v0.1 file: no priority key at all
+        fs::write(
+            dir.path().join("p/tasks.json"),
+            "{\"project\":\"p\",\"next_id\":2,\"tasks\":[{\"id\":1,\"project\":\"p\",\
+             \"subject\":\"старая\",\"description\":\"\",\"status\":\"pending\",\"owner\":null,\
+             \"blocked_by\":[],\"created_at\":\"2026-11-29T12:00:00Z\",\
+             \"updated_at\":\"2026-11-29T12:00:00Z\"}]}\n",
+        )
+        .unwrap();
+        let v = store.task_get("p", 1).unwrap();
+        assert_eq!(v.task.priority, Priority::Medium);
+        assert_eq!(store.task_list("p", None, None, Some("medium")).unwrap().len(), 1);
+        // a write persists the field explicitly; reopen reads it back
+        store
+            .task_update("p", 1, None, None, None, Some("high"), None, None)
+            .unwrap();
+        let text = fs::read_to_string(dir.path().join("p/tasks.json")).unwrap();
+        assert!(text.contains("\"priority\": \"high\""));
+        let reopened = Store::new(dir.path());
+        assert_eq!(reopened.task_get("p", 1).unwrap().task.priority, Priority::High);
     }
 }

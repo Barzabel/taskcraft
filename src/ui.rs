@@ -167,7 +167,10 @@ fn projects_payload(store: &Store) -> Result<Vec<u8>, StoreError> {
         .into_iter()
         .map(|p| {
             // The selector must keep working when one project's tasks.json is broken.
-            let task_count = store.task_list(&p.name, None, None).map(|v| v.len()).unwrap_or(0);
+            let task_count = store
+                .task_list(&p.name, None, None, None)
+                .map(|v| v.len())
+                .unwrap_or(0);
             ProjectWithCount {
                 name: p.name,
                 created_at: p.created_at,
@@ -180,7 +183,7 @@ fn projects_payload(store: &Store) -> Result<Vec<u8>, StoreError> {
 
 fn tasks_payload(store: &Store, project: &str) -> Result<Vec<u8>, (u16, String)> {
     let tasks = store
-        .task_list(project, None, None)
+        .task_list(project, None, None, None)
         .map_err(|e| (error_status(&e), e.to_string()))?;
     let body = serde_json::json!({ "project": project, "tasks": tasks });
     Ok(serde_json::to_vec(&body).expect("serialize tasks"))
@@ -239,12 +242,13 @@ mod tests {
     }
 
     #[test]
-    fn index_html_embeds_six_columns_and_cli_hint() {
+    fn index_html_embeds_seven_columns_and_cli_hint() {
         for label in [
             "Бэклог",
             "В проработке",
             "Очередь",
-            "В работе",
+            "В разработке",
+            "На тестировании",
             "Заблокированы",
             "Готово",
         ] {
@@ -258,7 +262,7 @@ mod tests {
 
     #[test]
     fn index_html_uses_snake_case_fields_only() {
-        for f in ["blocked_by", "created_at", "updated_at", "subject", "owner", "blocks"] {
+        for f in ["blocked_by", "created_at", "updated_at", "subject", "owner", "blocks", "priority"] {
             assert!(INDEX_HTML.contains(f), "missing field {f}");
         }
         for camel in ["blockedBy", "createdAt", "updatedAt", "taskCount"] {
@@ -325,17 +329,18 @@ mod tests {
         let store = Store::new(dir.path());
         store.project_create("p").unwrap();
         store
-            .task_create("p", "Схема", "", None, Some("dev".into()), None)
+            .task_create("p", "Схема", "", None, None, Some("dev".into()), None)
             .unwrap();
         let body = tasks_payload(&store, "p").unwrap();
         let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(v["project"], "p");
         assert_eq!(v["tasks"][0]["subject"], "Схема");
         assert_eq!(v["tasks"][0]["owner"], "dev");
+        assert_eq!(v["tasks"][0]["priority"], "medium");
         assert!(v["tasks"][0]["blocks"].is_array());
         assert!(v.get("skipped").is_none());
         store
-            .task_update("p", 1, None, None, Some("deleted"), None, None)
+            .task_update("p", 1, None, None, Some("deleted"), None, None, None)
             .unwrap();
         let body = tasks_payload(&store, "p").unwrap();
         let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
@@ -357,10 +362,10 @@ mod tests {
         let store = Store::new(dir.path());
         store.project_create("a").unwrap();
         store.project_create("broken").unwrap();
-        store.task_create("a", "one", "", None, None, None).unwrap();
-        store.task_create("a", "two", "", None, None, None).unwrap();
+        store.task_create("a", "one", "", None, None, None, None).unwrap();
+        store.task_create("a", "two", "", None, None, None, None).unwrap();
         store
-            .task_update("a", 2, None, None, Some("deleted"), None, None)
+            .task_update("a", 2, None, None, Some("deleted"), None, None, None)
             .unwrap();
         std::fs::write(dir.path().join("broken/tasks.json"), "{ nope").unwrap();
         let body = projects_payload(&store).unwrap();

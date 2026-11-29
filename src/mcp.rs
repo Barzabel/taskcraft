@@ -45,10 +45,13 @@ pub struct TaskCreateArgs {
     /// Detailed description (default "").
     #[serde(default)]
     pub description: Option<String>,
-    /// Initial status: backlog|refinement|pending|in_progress|blocked|completed
+    /// Initial status: backlog|refinement|pending|in_progress|testing|blocked|completed
     /// (default pending; deleted is not allowed on create).
     #[serde(default)]
     pub status: Option<String>,
+    /// Priority: low|medium|high|critical (default medium).
+    #[serde(default)]
+    pub priority: Option<String>,
     /// Owner name (default null).
     #[serde(default)]
     pub owner: Option<String>,
@@ -69,9 +72,12 @@ pub struct TaskUpdateArgs {
     /// New description (absent = unchanged, "" = clear).
     #[serde(default)]
     pub description: Option<String>,
-    /// New status (any of the 7, including deleted).
+    /// New status (any of the 8, including deleted).
     #[serde(default)]
     pub status: Option<String>,
+    /// New priority: low|medium|high|critical (absent = unchanged).
+    #[serde(default)]
+    pub priority: Option<String>,
     /// New owner; explicit null unassigns, absent = unchanged.
     #[serde(default, deserialize_with = "double_option")]
     pub owner: Option<Option<String>>,
@@ -90,6 +96,9 @@ pub struct TaskListArgs {
     /// Filter by owner name.
     #[serde(default)]
     pub owner: Option<String>,
+    /// Filter by priority: low|medium|high|critical.
+    #[serde(default)]
+    pub priority: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -162,6 +171,7 @@ impl TaskCraftServer {
             &args.subject,
             args.description.as_deref().unwrap_or(""),
             args.status.as_deref(),
+            args.priority.as_deref(),
             args.owner,
             args.blocked_by,
         ) {
@@ -171,7 +181,7 @@ impl TaskCraftServer {
     }
 
     #[tool(
-        description = "Update a task: subject, description, status (7 values incl. deleted), owner (null unassigns), blocked_by (full replacement). Absent fields are unchanged."
+        description = "Update a task: subject, description, status (8 values incl. deleted), priority (low/medium/high/critical), owner (null unassigns), blocked_by (full replacement). Absent fields are unchanged."
     )]
     fn task_update(
         &self,
@@ -183,6 +193,7 @@ impl TaskCraftServer {
             args.subject.as_deref(),
             args.description.as_deref(),
             args.status.as_deref(),
+            args.priority.as_deref(),
             args.owner,
             args.blocked_by,
         ) {
@@ -192,16 +203,18 @@ impl TaskCraftServer {
     }
 
     #[tool(
-        description = "List tasks by ascending id. Deleted tasks are hidden unless status='deleted'. Optional owner filter."
+        description = "List tasks by ascending id. Deleted tasks are hidden unless status='deleted'. Optional owner and priority filters."
     )]
     fn task_list(
         &self,
         Parameters(args): Parameters<TaskListArgs>,
     ) -> CallToolResult {
-        match self
-            .store
-            .task_list(&args.project, args.status.as_deref(), args.owner.as_deref())
-        {
+        match self.store.task_list(
+            &args.project,
+            args.status.as_deref(),
+            args.owner.as_deref(),
+            args.priority.as_deref(),
+        ) {
             Ok(v) => ok(v),
             Err(e) => err(e),
         }
@@ -251,7 +264,8 @@ impl ServerHandler for TaskCraftServer {
             "Local per-project task tracker. Create a project first (project_create), \
              then manage tasks (task_create/task_update/task_list/task_get) and keep a \
              decision log (journal_append/journal_read). Statuses: backlog, refinement, \
-             pending, in_progress, blocked, completed, deleted. Data is human-readable \
+             pending, in_progress, testing, blocked, completed, deleted. Priorities: low, medium, \
+             high, critical (default medium). Data is human-readable \
              under <data-root>/<project>/."
                 .into(),
         );
@@ -339,6 +353,7 @@ mod tests {
             subject: "Кириллица".into(),
             description: Some("описание".into()),
             status: Some("in_progress".into()),
+            priority: None,
             owner: Some("dev".into()),
             blocked_by: None,
         })));
@@ -352,6 +367,7 @@ mod tests {
             subject: " ".into(),
             description: None,
             status: None,
+            priority: None,
             owner: None,
             blocked_by: None,
         }));
@@ -366,6 +382,7 @@ mod tests {
             subject: "t".into(),
             description: None,
             status: None,
+            priority: None,
             owner: Some("dev".into()),
             blocked_by: None,
         }));
@@ -396,6 +413,7 @@ mod tests {
             subject: "a".into(),
             description: None,
             status: None,
+            priority: None,
             owner: None,
             blocked_by: None,
         }));
@@ -406,12 +424,14 @@ mod tests {
             project: "p".into(),
             status: None,
             owner: None,
+            priority: None,
         })));
         assert_eq!(v.as_array().unwrap().len(), 0);
         let v = structured(&s.task_list(Parameters(TaskListArgs {
             project: "p".into(),
             status: Some("deleted".into()),
             owner: None,
+            priority: None,
         })));
         assert_eq!(v[0]["id"], 1);
         // task_get returns deleted too
@@ -461,7 +481,96 @@ mod tests {
             project: "ghost".into(),
             status: None,
             owner: None,
+            priority: None,
         }));
         assert_eq!(error_text(&r), "project not found: 'ghost'");
+    }
+
+    #[test]
+    fn tool_testing_status_create_update_filter() {
+        let (_dir, s) = server();
+        let args: TaskCreateArgs = serde_json::from_value(
+            json!({"project": "p", "subject": "t", "status": "testing"}),
+        )
+        .unwrap();
+        let v = structured(&s.task_create(Parameters(args)));
+        assert_eq!(v["status"], "testing");
+        s.task_create(Parameters(TaskCreateArgs {
+            project: "p".into(),
+            subject: "d".into(),
+            description: None,
+            status: None,
+            priority: None,
+            owner: None,
+            blocked_by: None,
+        })); // 2, pending
+        let args: TaskUpdateArgs =
+            serde_json::from_value(json!({"project": "p", "id": 2, "status": "testing"})).unwrap();
+        let v = structured(&s.task_update(Parameters(args)));
+        assert_eq!(v["status"], "testing");
+        let v = structured(&s.task_list(Parameters(TaskListArgs {
+            project: "p".into(),
+            status: Some("testing".into()),
+            owner: None,
+            priority: None,
+        })));
+        assert_eq!(v.as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn tool_priority_default_update_and_filter() {
+        let (_dir, s) = server();
+        // absent priority → medium
+        let v = structured(&s.task_create(Parameters(TaskCreateArgs {
+            project: "p".into(),
+            subject: "a".into(),
+            description: None,
+            status: None,
+            priority: None,
+            owner: None,
+            blocked_by: None,
+        })));
+        assert_eq!(v["priority"], "medium");
+        // explicit priority on create
+        let args: TaskCreateArgs = serde_json::from_value(
+            json!({"project": "p", "subject": "b", "priority": "critical"}),
+        )
+        .unwrap();
+        let v = structured(&s.task_create(Parameters(args)));
+        assert_eq!(v["priority"], "critical");
+        // invalid priority → domain error with the exact message
+        let args: TaskCreateArgs = serde_json::from_value(
+            json!({"project": "p", "subject": "c", "priority": "urgent"}),
+        )
+        .unwrap();
+        assert_eq!(
+            error_text(&s.task_create(Parameters(args))),
+            "invalid priority: 'urgent' (allowed: low, medium, high, critical)"
+        );
+        // update priority; absent priority keeps the value
+        let args: TaskUpdateArgs =
+            serde_json::from_value(json!({"project": "p", "id": 1, "priority": "high"})).unwrap();
+        let v = structured(&s.task_update(Parameters(args)));
+        assert_eq!(v["priority"], "high");
+        let args: TaskUpdateArgs =
+            serde_json::from_value(json!({"project": "p", "id": 1, "subject": "a2"})).unwrap();
+        assert!(args.priority.is_none());
+        let v = structured(&s.task_update(Parameters(args)));
+        assert_eq!(v["priority"], "high");
+        // list filter by priority
+        let v = structured(&s.task_list(Parameters(TaskListArgs {
+            project: "p".into(),
+            status: None,
+            owner: None,
+            priority: Some("high".into()),
+        })));
+        assert_eq!(v.as_array().unwrap().len(), 1);
+        assert_eq!(v[0]["id"], 1);
+        let args: TaskListArgs =
+            serde_json::from_value(json!({"project": "p", "priority": "urgent"})).unwrap();
+        assert_eq!(
+            error_text(&s.task_list(Parameters(args))),
+            "invalid priority: 'urgent' (allowed: low, medium, high, critical)"
+        );
     }
 }

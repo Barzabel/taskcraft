@@ -94,13 +94,16 @@ code { font-size: 12px; color: var(--text); }
 .card:hover { border-color: var(--border-hover); }
 .card.is-changed { background: var(--changed); transition: none; }
 .card.is-open { box-shadow: inset 2px 0 0 var(--accent); }
-.card-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 4px; }
+.card-row { display: flex; align-items: center; gap: 4px; margin-bottom: 4px; }
 .card-chip { flex: none; padding: 2px 6px; border-radius: var(--radius-chip); background: var(--bg); font-family: var(--mono); font-variant-numeric: tabular-nums; font-size: 12px; color: var(--text-3); }
-.card-owner { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; color: var(--text-2); }
+.card-priority { flex: none; padding: 2px 6px; border-radius: var(--radius-chip); background: var(--bg); font-family: var(--mono); font-variant-numeric: tabular-nums; font-size: 12px; font-weight: 400; color: var(--text-2); }
+.card-priority.is-critical { color: var(--text); font-weight: 500; }
+.card-owner { margin-left: auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; color: var(--text-2); }
 .card-subject { margin: 0; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; font: 500 14px/1.4 var(--font); color: var(--text); overflow-wrap: anywhere; }
 .card-block { display: inline-block; margin-top: 8px; padding: 2px 6px; border-radius: var(--radius-chip); background: var(--bg); font-family: var(--mono); font-variant-numeric: tabular-nums; font-size: 12px; color: var(--warn); }
 .card-more { color: var(--text-2); }
 .card.is-done .card-subject { color: var(--text-2); }
+.card.is-done .card-priority { color: var(--text-3); font-weight: 400; }
 .card.is-done .card-block { opacity: .7; }
 
 /* ---------- full-area states ---------- */
@@ -208,11 +211,20 @@ code { font-size: 12px; color: var(--text); }
     { key: 'backlog', label: 'Бэклог', dot: 'hollow muted' },
     { key: 'refinement', label: 'В проработке', dot: 'hollow accent' },
     { key: 'pending', label: 'Очередь', dot: 'muted' },
-    { key: 'in_progress', label: 'В работе', dot: 'accent' },
+    { key: 'in_progress', label: 'В разработке', dot: 'accent' },
+    { key: 'testing', label: 'На тестировании', dot: 'accent' },
     { key: 'blocked', label: 'Заблокированы', dot: 'warn' },
     { key: 'completed', label: 'Готово', dot: 'ok' },
   ];
   const STATUS_BY_KEY = Object.fromEntries(STATUSES.map((s) => [s.key, s]));
+  // Rank drives the within-column order: critical first, ties by ascending id.
+  const PRIORITIES = [
+    { key: 'critical', rank: 0 },
+    { key: 'high', rank: 1 },
+    { key: 'medium', rank: 2 },
+    { key: 'low', rank: 3 },
+  ];
+  const PRIORITY_BY_KEY = Object.fromEntries(PRIORITIES.map((p) => [p.key, p]));
   const $ = (id) => document.getElementById(id);
   const el = {
     selectorBtn: $('selector-btn'), selectorName: $('selector-name'), selectorList: $('selector-list'),
@@ -225,7 +237,7 @@ code { font-size: 12px; color: var(--text); }
   const state = {
     projects: [],     // [{name, created_at, task_count}] from /api/projects
     project: null,    // selected project name
-    tasks: [],        // non-deleted tasks of the selected project, sorted by id
+    tasks: [],        // non-deleted tasks, sorted by priority (critical first), then id
     byId: new Map(),
     started: false,   // first successful /api/projects
     loaded: false,    // first successful /api/tasks for the selected project
@@ -278,6 +290,10 @@ code { font-size: 12px; color: var(--text); }
   function statusDot(t) {
     const s = STATUS_BY_KEY[t.status];
     return s ? s.dot : 'muted';
+  }
+  // Missing/unknown priority degrades to medium (the default), never crashes.
+  function priorityInfo(t) {
+    return PRIORITY_BY_KEY[t.priority] || PRIORITY_BY_KEY.medium;
   }
 
   async function getJson(url) {
@@ -352,6 +368,7 @@ code { font-size: 12px; color: var(--text); }
     const card = h('div', { class: 'card', role: 'button', tabindex: '0', 'data-id': t.id, 'aria-haspopup': 'dialog' },
       h('div', { class: 'card-row' },
         h('span', { class: 'card-chip', text: '#' + t.id }),
+        h('span', { class: 'card-priority' }),
         h('span', { class: 'card-owner' })),
       h('p', { class: 'card-subject' }),
       h('span', { class: 'card-block', hidden: true }));
@@ -367,7 +384,13 @@ code { font-size: 12px; color: var(--text); }
     owner.textContent = t.owner ? String(t.owner) : '';
     owner.hidden = !t.owner;
     card.querySelector('.card-subject').textContent = String(t.subject);
-    card.setAttribute('aria-label', '#' + t.id + ' ' + statusLabel(t) + ': ' + t.subject);
+    const prio = priorityInfo(t);
+    const prioChip = card.querySelector('.card-priority');
+    // Raw enum value, always visible (incl. medium) per ui-spec §4.1.
+    prioChip.textContent = prio.key;
+    prioChip.classList.toggle('is-critical', prio.key === 'critical');
+    card.setAttribute('aria-label', '#' + t.id + ' ' + statusLabel(t)
+      + ', приоритет ' + prio.key + ': ' + t.subject);
     const block = card.querySelector('.card-block');
     const waiting = waitingFor(t);
     block.replaceChildren();
@@ -395,7 +418,7 @@ code { font-size: 12px; color: var(--text); }
   }
 
   function syncTasks(tasks, withFlash) {
-    state.tasks = tasks.slice().sort((a, b) => a.id - b.id);
+    state.tasks = tasks.slice().sort((a, b) => priorityInfo(a).rank - priorityInfo(b).rank || a.id - b.id);
     state.byId = new Map(state.tasks.map((t) => [t.id, t]));
     const seen = new Set();
     const ordered = new Map(STATUSES.map((s) => [s.key, []]));
@@ -734,10 +757,12 @@ code { font-size: 12px; color: var(--text); }
   }
   function renderDrawer(t) {
     el.drawerTitle.textContent = 'Таска #' + t.id;
+    const prio = priorityInfo(t);
     el.drawerBody.replaceChildren(
       h('div', { class: 'drawer-meta' },
         h('span', { class: 'mono', text: '#' + t.id }),
-        h('span', { class: 'drawer-status' }, h('span', { class: 'dot ' + statusDot(t), 'aria-hidden': 'true' }), statusLabel(t))),
+        h('span', { class: 'drawer-status' }, h('span', { class: 'dot ' + statusDot(t), 'aria-hidden': 'true' }), statusLabel(t)),
+        h('span', { class: 'card-priority' + (prio.key === 'critical' ? ' is-critical' : ''), text: prio.key })),
       h('h3', { class: 'drawer-subject', text: t.subject }),
       field('Исполнитель', t.owner ? h('span', { text: t.owner }) : h('span', { class: 'chip-none', text: 'не назначен' })),
       t.description ? field('Описание', h('p', { class: 'drawer-desc', text: t.description })) : null,
