@@ -84,6 +84,7 @@ taskcraft-cli task create <project> <subject> [--status <st>] [--description <te
 taskcraft-cli task update <project> <id> [--subject <text>] [--description <text>] [--status <st>] [--owner <name>] [--blocked-by <id,id>]
 taskcraft-cli task list <project> [--status <st>] [--owner <name>]
 taskcraft-cli task get <project> <id>
+taskcraft-cli task import <project> <file|-> [--status <st>] [--owner <name>] [--author <name>] [--dry-run] [--no-skip-duplicates]
 taskcraft-cli journal append <project> <text> [--author <name>]
 taskcraft-cli journal read <project> [--limit <N>]
 Глобально --data-dir <path> (env TASKCRAFT_DATA_DIR). Вывод — в stdout (`#<id> [<status>] <subject>` + owner, если есть), ошибки — в stderr с кодом ≠ 0; в режиме mcp на stdout только протокол.
@@ -160,6 +161,24 @@ store (схема из п.1) → mcp и cli (п.2–3, README, probe) → ui (п
 5. Несуществующий проект: ошибка (те же проверки, что в task_create), НЕ создавать.
 6. Журнал: одна запись в JOURNAL.md на импорт (создано/пропущено, author); --dry-run — не пишет.
 7. Модульные тесты парсера/импорта в cargo test — обязательны: CRLF, BOM, кириллица, вложенный отступ, номер строки ошибки.
+
+### 8.2. Реализация среза 1 — `task import` (таска #55, developer2, 2026-11-30)
+
+Реализовано ТОЛЬКО импортирование; `--markdown`-экспорт НЕ реализован (отдельная backlog-таска #57, blocked_by #55 — AC 14/P15).
+
+Код: парсер и строгая UTF-8 декодировка — `src/import.rs` (`decode_input`, `parse_checklist`, модульные тесты: CRLF, BOM, кириллица, вложенный отступ, номер строки ошибки, пустой файл, `- [ ]`/`- [x]`, чужой bracket `[WIP]`, позиция байта); хранение — `Store::task_import` в `src/store.rs` (типы `ImportReport`, `ImportSkip`, `ImportSkipTarget`); CLI — `TaskCmd::Import` и `print_import_report` в `src/main.rs`. MCP не менялся: инструментов по-прежнему 8. UI не менялся.
+
+As-built контракт:
+- `taskcraft-cli task import <project> <file|-> [--status <st>] [--owner <name>] [--author <name>] [--dry-run] [--no-skip-duplicates]`; `-` вместо файла = stdin как UTF-8 байты.
+- Умолчания импортированной таски: `status=backlog` (или `--status`), `priority=medium`, `owner=null` (или `--owner`), `blocked_by=[]`, `result=""`, `human_accepted=false`, `created_at=updated_at` = время импорта. `--status deleted` отклоняется (как в create).
+- Порядок: разбор и все синтаксические проверки — ДО захвата блокировки; затем одна блокировка каталога, одно чтение tasks.json, подряд идущие id, ОДНА атомарная запись (tmp+rename). Параллельный `task create` во время импорта не теряется (P12 проверен: 400 импортированных + 10 параллельных = 410 записей, id уникальны).
+- Проект обязан существовать: при `project not found` ничего не создаётся (каталог не появляется).
+- Пропуск дублей по точному subject среди неудалённых тасок; `--no-skip-duplicates` отключает. Дубль внутри одного файла ссылается на строку первого вхождения.
+- Вывод (stdout): `imported <N> tasks: #<a>–#<b>` (N>0, en dash) либо `imported <N> tasks` (N=0); на каждый пропуск строка `skipped: line <N> → #<id>` (дубль с существующей таской) или `skipped: line <N> → line <M> (#<id>)` / `skipped: line <N> → line <M>` (дубль внутри файла; id в скобках, если первое вхождение создано этим же импортом). `--dry-run` печатает ТОТ ЖЕ вывод и не пишет ни tasks.json, ни JOURNAL.md.
+- Ошибки (stderr, код ≠ 0): `import failed: line <N>: <причина>` для синтаксиса и `import failed: invalid UTF-8 at byte <N>` для невалидного UTF-8; прочие ошибки хранилища — общий формат `error: <текст>`. При ошибке tasks.json байт-в-байт прежний.
+- Журнал: ровно одна запись на импорт (`--dry-run` не пишет), текст `import: created <N> task(s) (#<a>–#<b>), skipped <M>`, author — из `--author` (без флага — без автора). Запись делается ПОСЛЕ снятия блокировки tasks.json (блокировка каталога не реентерабельна).
+
+Проверки: `cargo test` — 84 passed (12 тестов парсера + 9 тестов `task_import`); `cargo build --release` — 0; `cargo clippy --all-targets` — 0 errors, 6 warnings, все предсуществующие (`src/store.rs:299,300,656`, `src/ui.rs:293,326,483` — чужой код, не трогал); `cargo fmt --check` НЕ проходит и до этих правок (репозиторий не fmt-чист: диффы в `src/mcp.rs`, `src/ui.rs`), поэтому fmt не запускался, чтобы не перезаписывать чужие файлы. E2E-прогон P1–P13/P15 на TEMP-каталогах: 24/24 PASS (скрипт `C:\Users\109\.qwen\tmp\pilot_e2e_import.py`).
 
 ## 9. Дельта v0.2: priority + статус testing + колонка «В разработке» (лидер-анализ, 2026-11-29; перекрывает conflicting места §1–6)
 

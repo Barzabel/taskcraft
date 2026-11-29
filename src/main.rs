@@ -1,6 +1,7 @@
 //! taskcraft-cli: human CLI + `mcp` subcommand (stdio MCP server) + `ui` (board; human writes via UI).
 //! CLI surface per docs/storage-and-tools-spec.md §3, ui per §4.
 
+mod import;
 mod mcp;
 mod store;
 mod ui;
@@ -10,6 +11,25 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use store::{Store, TaskView};
+
+/// Import failure with a preformatted message: printed VERBATIM (without the usual
+/// `error: ` prefix), because the CLI contract is exactly `import failed: line N: <reason>`
+/// on stderr with a non-zero exit code (§8).
+struct ImportFailure(String);
+
+impl std::fmt::Debug for ImportFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::fmt::Display for ImportFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ImportFailure {}
 
 #[derive(Parser)]
 #[command(
@@ -117,6 +137,26 @@ enum TaskCmd {
     },
     /// Show one task (including deleted).
     Get { project: String, id: u64 },
+    /// Import tasks from a Markdown checklist (§8). `-` reads stdin as UTF-8 bytes.
+    Import {
+        project: String,
+        /// Path to the markdown checklist, or `-` for stdin
+        file: String,
+        /// backlog | refinement | pending | in_progress | testing | blocked | completed (default backlog)
+        #[arg(long)]
+        status: Option<String>,
+        #[arg(long)]
+        owner: Option<String>,
+        /// Author recorded in the single JOURNAL.md entry for this import
+        #[arg(long)]
+        author: Option<String>,
+        /// Parse and report exactly as a real import, but write nothing
+        #[arg(long)]
+        dry_run: bool,
+        /// Create duplicates instead of skipping subjects that already exist
+        #[arg(long)]
+        no_skip_duplicates: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -193,6 +233,28 @@ fn format_task_full(v: &TaskView) -> String {
 
 fn print_task_full(v: &TaskView) {
     print!("{}", format_task_full(v));
+}
+
+/// §8 output contract: `imported N tasks: #a–#b` (or `imported 0 tasks`) plus one
+/// `skipped: line N → …` line per skipped duplicate. `--dry-run` prints exactly the same
+/// output as a real import (P5) — no extra markers.
+fn print_import_report(r: &store::ImportReport) {
+    let n = r.created.len();
+    match (r.first_id(), r.last_id()) {
+        (Some(a), Some(b)) => println!("imported {n} tasks: #{a}–#{b}"),
+        _ => println!("imported {n} tasks"),
+    }
+    for s in &r.skipped {
+        match s.target {
+            store::ImportSkipTarget::ExistingTask(id) => println!("skipped: line {} → #{id}", s.line),
+            store::ImportSkipTarget::EarlierLine { line, id: Some(id) } => {
+                println!("skipped: line {} → line {line} (#{id})", s.line)
+            }
+            store::ImportSkipTarget::EarlierLine { line, id: None } => {
+                println!("skipped: line {} → line {line}", s.line)
+            }
+        }
+    }
 }
 
 async fn run(cli: Cli) -> anyhow::Result<()> {
@@ -278,6 +340,40 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             TaskCmd::Get { project, id } => {
                 print_task_full(&store.task_get(&project, id)?);
             }
+            TaskCmd::Import {
+                project,
+                file,
+                status,
+                owner,
+                author,
+                dry_run,
+                no_skip_duplicates,
+            } => {
+                let bytes = if file == "-" {
+                    let mut buf = Vec::new();
+                    std::io::Read::read_to_end(&mut std::io::stdin(), &mut buf)
+                        .map_err(|e| anyhow::anyhow!("read stdin: {e}"))?;
+                    buf
+                } else {
+                    std::fs::read(&file).map_err(|e| anyhow::anyhow!("read {file}: {e}"))?
+                };
+                // Strict UTF-8 (§8: ошибка с позицией байта) and syntax checks happen
+                // BEFORE the store is touched, so a bad file cannot mutate tasks.json.
+                let text = import::decode_input(&bytes)
+                    .map_err(|e| ImportFailure(format!("import failed: {e}")))?;
+                let items = import::parse_checklist(&text)
+                    .map_err(|e| ImportFailure(format!("import failed: {e}")))?;
+                let report = store.task_import(
+                    &project,
+                    &items,
+                    status.as_deref(),
+                    owner,
+                    author.as_deref(),
+                    !no_skip_duplicates,
+                    dry_run,
+                )?;
+                print_import_report(&report);
+            }
         },
         Command::Journal { cmd } => match cmd {
             JournalCmd::Append {
@@ -308,10 +404,17 @@ async fn main() -> ExitCode {
     let cli = Cli::parse();
     match run(cli).await {
         Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
-            eprintln!("error: {e:#}");
-            ExitCode::FAILURE
-        }
+        Err(e) => match e.downcast::<ImportFailure>() {
+            // Import errors are printed verbatim: the contract is `import failed: line N: <reason>`.
+            Ok(f) => {
+                eprintln!("{}", f.0);
+                ExitCode::FAILURE
+            }
+            Err(e) => {
+                eprintln!("error: {e:#}");
+                ExitCode::FAILURE
+            }
+        },
     }
 }
 
