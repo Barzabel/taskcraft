@@ -1,0 +1,841 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>taskcraft</title>
+<style>
+:root {
+  --bg: #F4F6F7;
+  --surface: #FFFFFF;
+  --border: #E2E6E9;
+  --border-hover: #C9D1D7;
+  --text: #1F2429;
+  --text-2: #5B646D;
+  --text-3: #8A929B;
+  --accent: #245E9E;
+  --accent-hover: #1D4F86;
+  --ok: #2E7D4F;
+  --warn: #9A6700;
+  --err: #B3261E;
+  --changed: #EAF1F8;
+  --warn-bg: #FBF3E4;
+  --err-bg: #FBEDEB;
+  --font: system-ui, "Segoe UI", sans-serif;
+  --mono: ui-monospace, "Cascadia Mono", Consolas, monospace;
+  --radius-card: 6px;
+  --radius-chip: 4px;
+  --header-h: 56px;
+}
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+body { font: 14px/1.4 var(--font); color: var(--text); background: var(--bg); }
+.mono, code { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+button { font: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer; }
+button:disabled { cursor: default; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+[hidden] { display: none !important; }
+code { font-size: 12px; color: var(--text); }
+
+.app { height: 100vh; display: flex; flex-direction: column; }
+.content { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+
+/* ---------- header ---------- */
+.top { flex: none; height: var(--header-h); display: flex; align-items: center; gap: 16px; padding: 0 24px; background: var(--surface); border-bottom: 1px solid var(--border); }
+.wordmark { font: 600 15px/1 var(--mono); color: var(--text); }
+.src-path { margin-left: auto; font-size: 12px; color: var(--text-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.sync { display: inline-flex; align-items: center; gap: 8px; height: 28px; padding: 0 6px; border-radius: var(--radius-chip); font-size: 12px; color: var(--text-2); white-space: nowrap; }
+.sync:hover { background: var(--bg); color: var(--text); }
+.sync-dot { background: var(--text-3); }
+.sync[data-state="ok"] .sync-dot { background: var(--ok); }
+.sync[data-state="warn"] .sync-dot { background: var(--warn); }
+.sync[data-state="err"] .sync-dot { background: var(--err); }
+.mode { font-size: 12px; color: var(--text-3); }
+
+.selector { position: relative; }
+.selector-btn { display: inline-flex; align-items: center; gap: 8px; height: 32px; padding: 0 8px 0 12px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-card); font: 500 16px/1 var(--font); color: var(--text); }
+.selector-btn:hover { border-color: var(--border-hover); }
+.selector-btn .icon { color: var(--text-2); transition: transform 120ms ease; }
+.selector-btn[aria-expanded="true"] .icon { transform: rotate(180deg); }
+.selector-list { position: absolute; top: calc(100% + 4px); left: 0; z-index: 5; min-width: 240px; max-height: 320px; overflow-y: auto; display: flex; flex-direction: column; gap: 2px; padding: 4px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-card); }
+.selector-option { display: flex; align-items: center; justify-content: space-between; gap: 16px; height: 32px; padding: 0 8px; border-radius: var(--radius-chip); text-align: left; white-space: nowrap; }
+.selector-option.is-active { background: var(--bg); }
+.selector-option[aria-selected="true"] { color: var(--accent); }
+.selector-option .mono { font-size: 12px; color: var(--text-3); }
+
+/* ---------- banners ---------- */
+.banner { flex: none; padding: 8px 24px; font-size: 13px; line-height: 1.4; border-bottom: 1px solid var(--border); }
+.banner[data-kind="warn"] { background: var(--warn-bg); color: var(--warn); }
+.banner[data-kind="err"] { background: var(--err-bg); color: var(--err); }
+.banner code { color: inherit; word-break: break-all; }
+
+/* ---------- board ---------- */
+.board-wrap { flex: 1; min-height: 0; overflow-x: auto; overflow-y: hidden; }
+.board { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(240px, 360px); justify-content: start; gap: 16px; height: 100%; padding: 12px 24px 0; }
+.col { display: flex; flex-direction: column; min-height: 0; min-width: 0; padding: 0 12px; }
+.col-head { flex: none; display: flex; align-items: center; gap: 8px; height: 32px; }
+.col-title { margin: 0; font: 500 13px/1 var(--font); color: var(--text-2); }
+.col-count { font-size: 12px; color: var(--text-3); }
+.lane { flex: 1; min-height: 0; overflow-y: auto; padding-bottom: 12px; scrollbar-gutter: stable; }
+.lane-cards, .lane-skel { display: flex; flex-direction: column; gap: 8px; }
+.lane-empty { margin: 4px 0 0; font-size: 13px; line-height: 1.4; color: var(--text-3); }
+.lane-hint { margin: 4px 0 0; font-size: 12px; line-height: 1.4; color: var(--text-3); }
+.skel { height: 76px; background: var(--bg); border: 1px solid var(--border); border-radius: var(--radius-card); }
+
+.dot { flex: none; width: 8px; height: 8px; border-radius: 50%; }
+.dot.muted { background: var(--text-3); }
+.dot.accent { background: var(--accent); }
+.dot.warn { background: var(--warn); }
+.dot.ok { background: var(--ok); }
+.dot.hollow { background: transparent; border: 2px solid var(--text-3); }
+.dot.hollow.accent { border-color: var(--accent); }
+
+.card { display: block; width: 100%; text-align: left; padding: 12px 16px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-card); transition: background-color 600ms ease, border-color 120ms ease; }
+.card:hover { border-color: var(--border-hover); }
+.card.is-changed { background: var(--changed); transition: none; }
+.card.is-open { box-shadow: inset 2px 0 0 var(--accent); }
+.card-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 4px; }
+.card-chip { flex: none; padding: 2px 6px; border-radius: var(--radius-chip); background: var(--bg); font-family: var(--mono); font-variant-numeric: tabular-nums; font-size: 12px; color: var(--text-3); }
+.card-owner { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; color: var(--text-2); }
+.card-subject { margin: 0; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; font: 500 14px/1.4 var(--font); color: var(--text); overflow-wrap: anywhere; }
+.card-block { display: inline-block; margin-top: 8px; padding: 2px 6px; border-radius: var(--radius-chip); background: var(--bg); font-family: var(--mono); font-variant-numeric: tabular-nums; font-size: 12px; color: var(--warn); }
+.card-more { color: var(--text-2); }
+.card.is-done .card-subject { color: var(--text-2); }
+.card.is-done .card-block { opacity: .7; }
+
+/* ---------- full-area states ---------- */
+.state { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; padding: 24px; text-align: center; }
+.state-title { margin: 0; font: 500 16px/1.4 var(--font); color: var(--text); }
+.state-text { margin: 0; font-size: 14px; line-height: 1.4; color: var(--text-2); }
+.state-text code { color: var(--text); }
+.state-cmd { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 8px; margin-top: 8px; }
+.state-cmd code { padding: 8px 12px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-card); }
+.btn { display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 12px; border-radius: var(--radius-card); border: 1px solid transparent; font: 500 13px/1 var(--font); }
+.btn-quiet { background: var(--surface); border-color: var(--border); color: var(--text-2); }
+.btn-quiet:hover { border-color: var(--border-hover); color: var(--text); }
+.btn-primary { margin-top: 8px; background: var(--accent); border-color: var(--accent); color: #fff; }
+.btn-primary:hover { background: var(--accent-hover); border-color: var(--accent-hover); }
+.btn .icon { display: inline-flex; }
+
+/* ---------- drawer ---------- */
+.drawer-root { position: fixed; inset: var(--header-h) 0 0 0; z-index: 20; }
+.drawer-backdrop { position: absolute; inset: 0; }
+.drawer { position: absolute; top: 0; right: 0; bottom: 0; width: 400px; max-width: 100%; display: flex; flex-direction: column; background: var(--surface); border-left: 1px solid var(--border); }
+.drawer-head { flex: none; display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 16px 24px; border-bottom: 1px solid var(--border); }
+.drawer-title { margin: 0; font: 500 16px/1.4 var(--font); color: var(--text); }
+.icon-btn { display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 28px; border-radius: var(--radius-chip); color: var(--text-2); }
+.icon-btn:hover { background: var(--bg); color: var(--text); }
+.drawer-body { flex: 1; min-height: 0; overflow-y: auto; padding: 24px; font-size: 14px; line-height: 1.55; color: var(--text); }
+.drawer-meta { display: flex; align-items: center; gap: 12px; font-size: 12px; color: var(--text-3); }
+.drawer-status { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--text-2); }
+.drawer-subject { margin: 8px 0 16px; font: 500 16px/1.4 var(--font); color: var(--text); overflow-wrap: anywhere; }
+.field { margin-bottom: 16px; }
+.field-label { margin-bottom: 4px; font-size: 12px; line-height: 1.4; color: var(--text-3); }
+.drawer-desc { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.chips { display: flex; flex-wrap: wrap; gap: 4px; }
+.chip-link { padding: 2px 6px; border-radius: var(--radius-chip); background: var(--bg); font-family: var(--mono); font-variant-numeric: tabular-nums; font-size: 12px; color: var(--accent); }
+.chip-link:hover { text-decoration: underline; }
+.chip-link:disabled { color: var(--text-3); text-decoration: none; }
+.chip-none { font-size: 13px; color: var(--text-3); }
+.drawer-time { display: grid; grid-template-columns: auto 1fr; gap: 4px 16px; margin: 0; font-size: 12px; line-height: 1.5; color: var(--text-2); }
+.drawer-time dt { font-size: 12px; color: var(--text-3); }
+.drawer-time dd { margin: 0; font-family: var(--mono); font-variant-numeric: tabular-nums; }
+
+/* ---------- mobile ---------- */
+@media (max-width: 899px) {
+  .top { height: auto; flex-wrap: wrap; padding: 8px 24px; row-gap: 8px; }
+  .src-path { order: 10; flex-basis: 100%; margin-left: 0; white-space: normal; }
+  .board { grid-auto-columns: 85vw; }
+  .drawer-root { inset: 0; }
+  .drawer { width: 100%; border-left: 0; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .card, .selector-btn .icon { transition: none; }
+  .card.is-changed { background: var(--surface); }
+}
+</style>
+</head>
+<body>
+<div class="app">
+  <header class="top">
+    <span class="wordmark">taskcraft</span>
+    <div class="selector" id="selector">
+      <button type="button" class="selector-btn" id="selector-btn" role="combobox" aria-haspopup="listbox" aria-expanded="false" aria-controls="selector-list" aria-label="Проект">
+        <span id="selector-name">Проект</span>
+        <svg class="icon" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 6l4.5 4.5L12.5 6"/></svg>
+      </button>
+      <div class="selector-list" id="selector-list" role="listbox" aria-label="Проекты" hidden></div>
+    </div>
+    <span class="src-path mono" id="src-path"></span>
+    <button type="button" class="sync" id="sync" data-state="idle" title="Обновить сейчас">
+      <span class="dot sync-dot" aria-hidden="true"></span>
+      <span class="mono" id="sync-text" aria-live="polite">обновление</span>
+    </button>
+    <span class="mode">read-only</span>
+  </header>
+  <div class="banner" id="banner" role="status" hidden></div>
+  <main class="content">
+    <div class="board-wrap" id="board-wrap">
+      <div class="board" id="board"></div>
+    </div>
+    <div class="state" id="state" hidden></div>
+  </main>
+</div>
+<div class="drawer-root" id="drawer-root" hidden>
+  <div class="drawer-backdrop" id="drawer-backdrop"></div>
+  <aside class="drawer" role="dialog" aria-modal="true" aria-labelledby="drawer-title">
+    <header class="drawer-head">
+      <h2 class="drawer-title" id="drawer-title">Таска</h2>
+      <button type="button" class="icon-btn" id="drawer-close" aria-label="Закрыть">
+        <svg class="icon" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg>
+      </button>
+    </header>
+    <div class="drawer-body" id="drawer-body"></div>
+  </aside>
+</div>
+<template id="tpl-copy-icon">
+  <svg class="icon" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5.5" y="5.5" width="8" height="8" rx="1.5"/><path d="M3 10.5A1.5 1.5 0 0 1 1.5 9V3A1.5 1.5 0 0 1 3 1.5h6A1.5 1.5 0 0 1 10.5 3"/></svg>
+</template>
+<script>
+(() => {
+  'use strict';
+
+  const STORAGE_KEY = 'taskcraft.ui.project';
+  const POLL_MS = 5000;
+  const SKELETON_MS = 200;
+  const STATUSES = [
+    { key: 'backlog', label: 'Бэклог', dot: 'hollow muted' },
+    { key: 'refinement', label: 'В проработке', dot: 'hollow accent' },
+    { key: 'pending', label: 'Очередь', dot: 'muted' },
+    { key: 'in_progress', label: 'В работе', dot: 'accent' },
+    { key: 'blocked', label: 'Заблокированы', dot: 'warn' },
+    { key: 'completed', label: 'Готово', dot: 'ok' },
+  ];
+  const STATUS_BY_KEY = Object.fromEntries(STATUSES.map((s) => [s.key, s]));
+  const $ = (id) => document.getElementById(id);
+  const el = {
+    selectorBtn: $('selector-btn'), selectorName: $('selector-name'), selectorList: $('selector-list'),
+    srcPath: $('src-path'), sync: $('sync'), syncText: $('sync-text'), banner: $('banner'),
+    boardWrap: $('board-wrap'), board: $('board'), state: $('state'),
+    drawerRoot: $('drawer-root'), drawerBackdrop: $('drawer-backdrop'), drawerTitle: $('drawer-title'),
+    drawerClose: $('drawer-close'), drawerBody: $('drawer-body'),
+  };
+
+  const state = {
+    projects: [],     // [{name, created_at, task_count}] from /api/projects
+    project: null,    // selected project name
+    tasks: [],        // non-deleted tasks of the selected project, sorted by id
+    byId: new Map(),
+    started: false,   // first successful /api/projects
+    loaded: false,    // first successful /api/tasks for the selected project
+    loading: false,
+    netError: false,  // request did not reach the server
+    readError: null,  // 4xx/5xx text from /api/tasks
+  };
+
+  const cards = new Map();   // task id -> { el, snapshot, waiting }
+  const columns = new Map(); // status key -> { cards, skel, empty, hint, count }
+  let pollTimer = null;
+  let skeletonTimer = null;
+  let inflight = false;
+  const drawerStack = [];    // open task ids, last = current
+  let drawerReturnFocus = null;
+  let selectorActive = 0;
+
+  // ---------- helpers ----------
+  function h(tag, attrs, ...children) {
+    const node = document.createElement(tag);
+    if (attrs) {
+      for (const [k, v] of Object.entries(attrs)) {
+        if (v === null || v === undefined || v === false) continue;
+        if (k === 'class') node.className = v;
+        else if (k === 'text') node.textContent = v;
+        else node.setAttribute(k, v === true ? '' : String(v));
+      }
+    }
+    for (const c of children.flat(Infinity)) {
+      if (c !== null && c !== undefined && c !== false) node.append(c);
+    }
+    return node;
+  }
+  const pad = (n) => String(n).padStart(2, '0');
+  function fmtDateTime(iso) {
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return String(iso);
+    return pad(d.getDate()) + '.' + pad(d.getMonth() + 1) + '.' + d.getFullYear() + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes());
+  }
+  function fmtTime(d) {
+    return pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds());
+  }
+  function sourcePath() {
+    return state.project ? 'data\\' + state.project + '\\tasks.json' : '';
+  }
+  function statusLabel(t) {
+    const s = STATUS_BY_KEY[t.status];
+    return s ? s.label : String(t.status);
+  }
+  function statusDot(t) {
+    const s = STATUS_BY_KEY[t.status];
+    return s ? s.dot : 'muted';
+  }
+
+  async function getJson(url) {
+    let res;
+    try {
+      res = await fetch(url, { cache: 'no-store', headers: { Accept: 'application/json' } });
+    } catch (e) {
+      const err = new Error('network');
+      err.network = true;
+      throw err;
+    }
+    let body = null;
+    try { body = await res.json(); } catch (e) { body = null; }
+    if (!res.ok) {
+      const err = new Error(body && body.error ? String(body.error) : 'HTTP ' + res.status);
+      err.status = res.status;
+      throw err;
+    }
+    return body;
+  }
+
+  // ---------- board skeleton (built once) ----------
+  function buildBoard() {
+    el.board.replaceChildren();
+    columns.clear();
+    for (const s of STATUSES) {
+      const skel = h('div', { class: 'lane-skel', 'aria-hidden': 'true' });
+      const cardsBox = h('div', { class: 'lane-cards' });
+      const empty = h('p', { class: 'lane-empty', text: 'Нет задач', hidden: true });
+      const hint = h('p', { class: 'lane-hint', text: 'В бэклоге есть задачи; статус меняется через CLI/MCP', hidden: true });
+      const count = h('span', { class: 'col-count mono', text: '0' });
+      const col = h('section', { class: 'col', 'data-status': s.key, 'aria-labelledby': 'col-' + s.key },
+        h('header', { class: 'col-head' },
+          h('span', { class: 'dot ' + s.dot, 'aria-hidden': 'true' }),
+          h('h2', { class: 'col-title', id: 'col-' + s.key, text: s.label }),
+          count),
+        h('div', { class: 'lane' }, skel, cardsBox, empty, hint));
+      el.board.append(col);
+      columns.set(s.key, { cards: cardsBox, skel, empty, hint, count });
+    }
+  }
+
+  function showSkeletons() {
+    for (const c of columns.values()) {
+      c.skel.replaceChildren(...[1, 2, 3].map(() => h('div', { class: 'skel' })));
+    }
+  }
+  function hideSkeletons() {
+    for (const c of columns.values()) c.skel.replaceChildren();
+  }
+
+  function updateColumns() {
+    const counts = new Map([...columns].map(([key, c]) => [key, c.cards.children.length]));
+    for (const [key, c] of columns) {
+      const n = counts.get(key);
+      c.count.textContent = String(n);
+      c.empty.hidden = n > 0;
+      c.hint.hidden = !(key === 'pending' && n === 0 && counts.get('backlog') > 0);
+    }
+  }
+
+  // ---------- cards ----------
+  function waitingFor(t) {
+    const ids = Array.isArray(t.blocked_by) ? t.blocked_by : [];
+    return ids.filter((id) => {
+      const b = state.byId.get(id);
+      return b && b.status !== 'completed';
+    });
+  }
+
+  function buildCard(t) {
+    const card = h('div', { class: 'card', role: 'button', tabindex: '0', 'data-id': t.id, 'aria-haspopup': 'dialog' },
+      h('div', { class: 'card-row' },
+        h('span', { class: 'card-chip', text: '#' + t.id }),
+        h('span', { class: 'card-owner' })),
+      h('p', { class: 'card-subject' }),
+      h('span', { class: 'card-block', hidden: true }));
+    card.addEventListener('click', () => openDrawer(t.id, card));
+    card.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openDrawer(t.id, card); }
+    });
+    return card;
+  }
+
+  function updateCard(card, t) {
+    const owner = card.querySelector('.card-owner');
+    owner.textContent = t.owner ? String(t.owner) : '';
+    owner.hidden = !t.owner;
+    card.querySelector('.card-subject').textContent = String(t.subject);
+    card.setAttribute('aria-label', '#' + t.id + ' ' + statusLabel(t) + ': ' + t.subject);
+    const block = card.querySelector('.card-block');
+    const waiting = waitingFor(t);
+    block.replaceChildren();
+    block.hidden = waiting.length === 0;
+    if (waiting.length) {
+      block.append(document.createTextNode('ждёт ' + waiting.slice(0, 2).map((id) => '#' + id).join(', ')));
+      if (waiting.length > 2) block.append(' ', h('span', { class: 'card-more', text: 'ещё ' + (waiting.length - 2) }));
+    }
+    card.classList.toggle('is-done', t.status === 'completed');
+  }
+
+  function flash(card) {
+    card.classList.remove('is-changed');
+    void card.offsetWidth;
+    card.classList.add('is-changed');
+    requestAnimationFrame(() => requestAnimationFrame(() => card.classList.remove('is-changed')));
+  }
+
+  function reconcileColumn(list, ordered) {
+    let cursor = list.firstElementChild;
+    for (const entry of ordered) {
+      if (entry.el === cursor) { cursor = cursor.nextElementSibling; continue; }
+      list.insertBefore(entry.el, cursor);
+    }
+  }
+
+  function syncTasks(tasks, withFlash) {
+    state.tasks = tasks.slice().sort((a, b) => a.id - b.id);
+    state.byId = new Map(state.tasks.map((t) => [t.id, t]));
+    const seen = new Set();
+    const ordered = new Map(STATUSES.map((s) => [s.key, []]));
+    const changed = new Set();
+    for (const t of state.tasks) {
+      seen.add(t.id);
+      const col = ordered.get(t.status);
+      if (!col) continue;
+      let entry = cards.get(t.id);
+      const snapshot = JSON.stringify(t);
+      if (!entry) {
+        entry = { el: buildCard(t), snapshot: null, waiting: null };
+        cards.set(t.id, entry);
+      }
+      if (entry.snapshot !== snapshot) {
+        entry.snapshot = snapshot;
+        changed.add(t.id);
+      }
+      col.push(entry);
+    }
+    for (const [id, entry] of cards) {
+      if (!seen.has(id)) { entry.el.remove(); cards.delete(id); }
+    }
+    for (const t of state.tasks) {
+      const entry = cards.get(t.id);
+      if (!entry) continue;
+      const waiting = waitingFor(t).join(',');
+      if (entry.waiting !== waiting) {
+        entry.waiting = waiting;
+        changed.add(t.id);
+      }
+    }
+    for (const id of changed) {
+      const entry = cards.get(id);
+      updateCard(entry.el, state.byId.get(id));
+      if (withFlash) flash(entry.el);
+    }
+    for (const [key, col] of ordered) reconcileColumn(columns.get(key).cards, col);
+    updateColumns();
+    refreshDrawer();
+  }
+
+  function resetBoard() {
+    closeDrawer();
+    cards.clear();
+    state.tasks = [];
+    state.byId = new Map();
+    state.loaded = false;
+    state.readError = null;
+    state.netError = false;
+    clearTimeout(skeletonTimer);
+    hideSkeletons();
+    for (const c of columns.values()) c.cards.replaceChildren();
+    updateColumns();
+  }
+
+  // ---------- header / banners / states ----------
+  function renderHeader() {
+    const has = state.projects.length > 0;
+    el.selectorBtn.hidden = !has;
+    el.selectorName.textContent = state.project ? state.project : 'Проект';
+    el.srcPath.textContent = has ? sourcePath() : '';
+    el.srcPath.title = sourcePath();
+  }
+
+  function setSync(kind, text) {
+    el.sync.dataset.state = kind;
+    el.syncText.textContent = text;
+  }
+
+  function renderBanner() {
+    if (state.netError) {
+      el.banner.dataset.kind = 'warn';
+      el.banner.replaceChildren(document.createTextNode('Сервер taskcraft ui не отвечает. Данные могут быть устаревшими.'));
+      el.banner.hidden = false;
+    } else if (state.readError) {
+      el.banner.dataset.kind = 'err';
+      el.banner.replaceChildren(
+        document.createTextNode('Не удалось прочитать '),
+        h('code', { text: sourcePath() }),
+        document.createTextNode(': ' + state.readError));
+      el.banner.hidden = false;
+    } else {
+      el.banner.hidden = true;
+      el.banner.replaceChildren();
+    }
+  }
+
+  // Inline copy icon lives in a <template> so it is cloned as a real SVG node.
+  const COPY_ICON = () => $('tpl-copy-icon').content.cloneNode(true);
+
+  function copyText(text) {
+    const area = h('textarea', { 'aria-hidden': 'true', tabindex: '-1' });
+    area.value = text;
+    area.style.position = 'fixed';
+    area.style.opacity = '0';
+    document.body.append(area);
+    area.select();
+    let ok = false;
+    try { ok = document.execCommand('copy'); } catch (e) { ok = false; }
+    area.remove();
+    return ok;
+  }
+
+  function viewNoProjects() {
+    const cmd = 'taskcraft-cli project create <name>';
+    const note = h('span', { class: 'state-text', 'aria-live': 'polite' });
+    const btn = h('button', { type: 'button', class: 'btn btn-quiet' }, COPY_ICON(), 'Скопировать');
+    btn.addEventListener('click', async () => {
+      let ok = false;
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        try { await navigator.clipboard.writeText(cmd); ok = true; } catch (e) { ok = false; }
+      }
+      if (!ok) ok = copyText(cmd);
+      btn.replaceChildren(COPY_ICON(), ok ? 'Скопировано' : 'Скопировать');
+      note.textContent = ok ? 'Команда скопирована в буфер обмена' : 'Не удалось скопировать команду';
+      setTimeout(() => { btn.replaceChildren(COPY_ICON(), 'Скопировать'); note.textContent = ''; }, 1500);
+    });
+    return [
+      h('h1', { class: 'state-title', text: 'Пока нет проектов' }),
+      h('p', { class: 'state-text', text: 'Создайте проект из терминала или через MCP' }),
+      h('div', { class: 'state-cmd' }, h('code', { text: cmd }), btn),
+      note,
+    ];
+  }
+
+  function viewNoTasks() {
+    return [
+      h('h1', { class: 'state-title', text: 'В этом проекте пока нет задач' }),
+      h('p', { class: 'state-text' }, 'Добавьте через CLI или MCP-инструмент ', h('code', { text: 'task_create' })),
+    ];
+  }
+
+  function viewServerDown() {
+    const btn = h('button', { type: 'button', class: 'btn btn-primary', text: 'Повторить' });
+    btn.addEventListener('click', () => {
+      state.netError = false;
+      state.started = false;
+      renderBanner();
+      renderState();
+      tick();
+    });
+    return [
+      h('h1', { class: 'state-title', text: 'Не удалось подключиться к taskcraft ui' }),
+      h('p', { class: 'state-text' }, 'Проверьте, что запущен ', h('code', { text: 'taskcraft ui' }), ', и обновите страницу'),
+      btn,
+    ];
+  }
+
+  function renderState() {
+    const down = !state.started && state.netError;
+    const noProjects = state.started && state.projects.length === 0;
+    const noTasks = !!state.project && state.loaded && !state.loading && state.tasks.length === 0 && !state.readError && !state.netError;
+    const view = down ? viewServerDown() : noProjects ? viewNoProjects() : noTasks ? viewNoTasks() : null;
+    if (view) {
+      el.state.replaceChildren(...view);
+      el.state.hidden = false;
+      el.boardWrap.hidden = true;
+    } else {
+      el.state.hidden = true;
+      el.state.replaceChildren();
+      el.boardWrap.hidden = false;
+    }
+  }
+
+  // ---------- projects ----------
+  function storedProject() {
+    try { return localStorage.getItem(STORAGE_KEY); } catch (e) { return null; }
+  }
+  function rememberProject(name) {
+    try { localStorage.setItem(STORAGE_KEY, name); } catch (e) { /* storage unavailable */ }
+  }
+
+  async function loadProjects(reselect) {
+    const list = await getJson('/api/projects');
+    // Deterministic "first alphabetical" (code points, Latin before Cyrillic) — same order as `project list`;
+    // localeCompare is locale-dependent (Cyrillic may sort first).
+    state.projects = (Array.isArray(list) ? list : []).slice().sort((a, b) => (String(a.name) < String(b.name) ? -1 : String(a.name) > String(b.name) ? 1 : 0));
+    state.started = true;
+    const missing = !state.projects.some((p) => p.name === state.project);
+    if (reselect && missing) {
+      const saved = storedProject();
+      const next = state.projects.find((p) => p.name === saved) || state.projects[0];
+      state.project = next ? next.name : null;
+      resetBoard();
+    }
+    renderHeader();
+    renderSelectorList();
+    if (!el.selectorList.hidden) updateSelectorActive();
+  }
+
+  function renderSelectorList() {
+    el.selectorList.replaceChildren(...state.projects.map((p, i) => {
+      // For the selected project the polled task list is the freshest count.
+      const count = p.name === state.project && state.loaded ? state.tasks.length : p.task_count;
+      const opt = h('div', {
+        class: 'selector-option', role: 'option', id: 'selector-opt-' + i,
+        'aria-selected': String(p.name === state.project), 'data-index': i,
+      }, h('span', { text: p.name }), h('span', { class: 'mono', text: String(count) }));
+      opt.addEventListener('mousedown', (e) => e.preventDefault());
+      opt.addEventListener('click', () => chooseProject(p.name));
+      return opt;
+    }));
+  }
+
+  function updateSelectorActive() {
+    Array.from(el.selectorList.children).forEach((o, i) => o.classList.toggle('is-active', i === selectorActive));
+    const active = el.selectorList.children[selectorActive];
+    if (active) {
+      el.selectorBtn.setAttribute('aria-activedescendant', active.id);
+      if (active.scrollIntoView) active.scrollIntoView({ block: 'nearest' });
+    }
+  }
+  function openSelector() {
+    if (!state.projects.length) return;
+    selectorActive = Math.max(0, state.projects.findIndex((p) => p.name === state.project));
+    renderSelectorList();
+    el.selectorList.hidden = false;
+    el.selectorBtn.setAttribute('aria-expanded', 'true');
+    updateSelectorActive();
+    loadProjects(false).catch(() => {});
+  }
+  function closeSelector() {
+    el.selectorList.hidden = true;
+    el.selectorBtn.setAttribute('aria-expanded', 'false');
+    el.selectorBtn.removeAttribute('aria-activedescendant');
+  }
+  function chooseProject(name) {
+    closeSelector();
+    if (name === state.project) return;
+    state.project = name;
+    rememberProject(name);
+    resetBoard();
+    setSync('idle', 'обновление');
+    renderHeader();
+    renderSelectorList();
+    renderBanner();
+    renderState();
+    schedule(0);
+  }
+
+  // ---------- tasks / polling ----------
+  async function refreshTasks() {
+    const project = state.project;
+    state.loading = true;
+    if (!state.loaded) {
+      clearTimeout(skeletonTimer);
+      skeletonTimer = setTimeout(showSkeletons, SKELETON_MS);
+    }
+    try {
+      const body = await getJson('/api/tasks?project=' + encodeURIComponent(project));
+      if (project !== state.project) return;
+      clearTimeout(skeletonTimer);
+      hideSkeletons();
+      const tasks = Array.isArray(body && body.tasks) ? body.tasks : [];
+      const withFlash = state.loaded;
+      state.readError = null;
+      state.netError = false;
+      state.loaded = true;
+      setSync('ok', 'обновлено ' + fmtTime(new Date()));
+      syncTasks(tasks, withFlash);
+    } catch (e) {
+      if (project !== state.project) return;
+      clearTimeout(skeletonTimer);
+      hideSkeletons();
+      state.loaded = true;
+      if (e.network) {
+        state.netError = true;
+        setSync('warn', 'нет связи, повтор через 5 с');
+      } else {
+        state.readError = e.message;
+        syncTasks([], false);
+        setSync('err', 'ошибка чтения');
+        if (e.status === 404) loadProjects(false).catch(() => {});
+      }
+    } finally {
+      state.loading = false;
+      if (project === state.project) {
+        renderHeader();
+        renderBanner();
+        renderState();
+      }
+    }
+  }
+
+  function schedule(ms) {
+    clearTimeout(pollTimer);
+    pollTimer = setTimeout(tick, ms === undefined ? POLL_MS : ms);
+  }
+
+  async function tick() {
+    if (document.hidden || inflight) return;
+    inflight = true;
+    try {
+      if (!state.started || state.projects.length === 0) {
+        try {
+          await loadProjects(true);
+          state.netError = false;
+        } catch (e) {
+          state.netError = true;
+        }
+        renderHeader();
+        renderBanner();
+        renderState();
+        if (!state.project) return;
+      }
+      await refreshTasks();
+    } finally {
+      inflight = false;
+      schedule();
+    }
+  }
+
+  // ---------- drawer ----------
+  function markOpen(id) {
+    for (const [cid, c] of cards) c.el.classList.toggle('is-open', cid === id);
+  }
+  function field(label, ...body) {
+    return h('div', { class: 'field' }, h('div', { class: 'field-label', text: label }), ...body);
+  }
+  function idChips(ids) {
+    if (!Array.isArray(ids) || ids.length === 0) return h('span', { class: 'chip-none', text: '—' });
+    const box = h('div', { class: 'chips' });
+    for (const id of ids) {
+      const other = state.byId.get(id);
+      const chip = h('button', {
+        type: 'button', class: 'chip-link', text: '#' + id,
+        title: other ? '#' + id + ' ' + other.subject : 'Таска #' + id + ' недоступна',
+        'aria-label': other ? 'Открыть таску #' + id + ': ' + other.subject : 'Таска #' + id,
+      });
+      if (other) chip.addEventListener('click', () => openDrawer(id));
+      else chip.disabled = true;
+      box.append(chip);
+    }
+    return box;
+  }
+  function renderDrawer(t) {
+    el.drawerTitle.textContent = 'Таска #' + t.id;
+    el.drawerBody.replaceChildren(
+      h('div', { class: 'drawer-meta' },
+        h('span', { class: 'mono', text: '#' + t.id }),
+        h('span', { class: 'drawer-status' }, h('span', { class: 'dot ' + statusDot(t), 'aria-hidden': 'true' }), statusLabel(t))),
+      h('h3', { class: 'drawer-subject', text: t.subject }),
+      field('Исполнитель', t.owner ? h('span', { text: t.owner }) : h('span', { class: 'chip-none', text: 'не назначен' })),
+      t.description ? field('Описание', h('p', { class: 'drawer-desc', text: t.description })) : null,
+      field('Ждёт', idChips(t.blocked_by)),
+      field('Блокирует', idChips(t.blocks)),
+      h('dl', { class: 'drawer-time' },
+        h('dt', { text: 'Создана' }), h('dd', { text: fmtDateTime(t.created_at) }),
+        h('dt', { text: 'Обновлена' }), h('dd', { text: fmtDateTime(t.updated_at) })),
+    );
+  }
+  function openDrawer(id, origin) {
+    const t = state.byId.get(id);
+    if (!t) return;
+    if (drawerStack.length === 0) {
+      drawerReturnFocus = origin || (cards.get(id) ? cards.get(id).el : null);
+    }
+    drawerStack.push(id);
+    renderDrawer(t);
+    markOpen(id);
+    el.drawerRoot.hidden = false;
+    el.drawerClose.focus();
+  }
+  function closeDrawer() {
+    const wasOpen = !el.drawerRoot.hidden;
+    const returnTo = drawerReturnFocus;
+    el.drawerRoot.hidden = true;
+    drawerStack.length = 0;
+    drawerReturnFocus = null;
+    markOpen(null);
+    if (!wasOpen) return;
+    if (returnTo && returnTo.isConnected) { returnTo.focus(); return; }
+    const first = el.board.querySelector('.card');
+    if (first && !el.boardWrap.hidden) first.focus();
+    else el.sync.focus();
+  }
+  function goBack() {
+    if (drawerStack.length > 1) {
+      drawerStack.pop();
+      const id = drawerStack[drawerStack.length - 1];
+      const t = state.byId.get(id);
+      if (t) {
+        renderDrawer(t);
+        markOpen(id);
+        el.drawerClose.focus();
+        return;
+      }
+    }
+    closeDrawer();
+  }
+  function refreshDrawer() {
+    if (el.drawerRoot.hidden) return;
+    while (drawerStack.length && !state.byId.has(drawerStack[drawerStack.length - 1])) drawerStack.pop();
+    if (!drawerStack.length) { closeDrawer(); return; }
+    const id = drawerStack[drawerStack.length - 1];
+    renderDrawer(state.byId.get(id));
+    markOpen(id);
+  }
+
+  // ---------- wiring ----------
+  el.sync.addEventListener('click', () => tick());
+
+  el.selectorBtn.addEventListener('click', () => {
+    if (el.selectorList.hidden) openSelector(); else closeSelector();
+  });
+  el.selectorBtn.addEventListener('keydown', (e) => {
+    const n = state.projects.length;
+    const open = !el.selectorList.hidden;
+    const move = (next) => { e.preventDefault(); selectorActive = (next + n) % n; updateSelectorActive(); };
+    if (e.key === 'ArrowDown') { if (!open) openSelector(); else move(selectorActive + 1); }
+    else if (e.key === 'ArrowUp') { if (!open) openSelector(); else move(selectorActive - 1); }
+    else if (open && e.key === 'Home') move(0);
+    else if (open && e.key === 'End') move(n - 1);
+    else if (open && e.key === 'Enter') { e.preventDefault(); chooseProject(state.projects[selectorActive].name); }
+    else if (open && e.key === 'Escape') { e.preventDefault(); closeSelector(); }
+    else if (!open && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); openSelector(); }
+  });
+  el.selectorBtn.addEventListener('blur', () => { setTimeout(() => { if (!el.selector.contains(document.activeElement)) closeSelector(); }, 0); });
+
+  el.drawerClose.addEventListener('click', closeDrawer);
+  el.drawerBackdrop.addEventListener('click', closeDrawer);
+  el.drawerRoot.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') { e.preventDefault(); goBack(); return; }
+    if (e.key !== 'Tab') return;
+    const focusables = el.drawerRoot.querySelectorAll('button:not([disabled])');
+    if (!focusables.length) return;
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+    else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+  });
+
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) tick(); });
+
+  buildBoard();
+  renderHeader();
+  renderState();
+  tick();
+})();
+</script>
+</body>
+</html>
