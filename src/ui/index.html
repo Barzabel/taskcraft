@@ -102,7 +102,7 @@ code { font-size: 12px; color: var(--text); }
 .card-owner { margin-left: auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; color: var(--text-2); }
 .card-subject { margin: 0; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; width: 100%; text-align: left; background: none; border: 0; padding: 0; cursor: pointer; font: 500 14px/1.4 var(--font); color: var(--text); overflow-wrap: anywhere; }
 .card-subject:focus, .card-subject:focus-visible { outline: none; }
-.card-accepted { display: inline-block; margin-top: 8px; margin-right: 4px; }
+.card-accepted { display: inline-block; margin-top: 8px; margin-right: 4px; padding: 1px 6px 2px; border-radius: 4px; border: 1px solid var(--border); background: transparent; font-family: var(--mono); font-variant-numeric: tabular-nums; font-size: 12px; color: var(--text-2); }
 .card-block { display: inline-block; margin-top: 8px; padding: 2px 6px; border-radius: var(--radius-chip); background: var(--bg); font-family: var(--mono); font-variant-numeric: tabular-nums; font-size: 12px; color: var(--warn); }
 .card-more { color: var(--text-2); }
 .card-action { display: block; margin-top: 8px; text-align: left; font: 400 12px/1.4 var(--font); color: var(--text-2); }
@@ -162,7 +162,14 @@ textarea.input { height: auto; min-height: 96px; padding: 8px 12px; line-height:
 /* ---------- human actions in drawer (§8.3, §8.4) ---------- */
 .transfer { margin-top: 24px; }
 .accept-label { display: flex; align-items: center; gap: 8px; cursor: pointer; }
-.accept-label input[type="checkbox"] { width: 16px; height: 16px; margin: 0; accent-color: var(--accent); }
+.accept-label input.accept-flag { position: absolute; opacity: 0; width: 18px; height: 18px; margin: 0; pointer-events: none; }
+.accept-box { display: inline-flex; width: 18px; height: 18px; flex-shrink: 0; align-items: center; justify-content: center; border-radius: var(--radius-chip); border: 1.5px solid var(--border); background: var(--surface); transition: border-color 120ms ease, background-color 120ms ease; }
+.accept-flag:checked + .accept-box { border-color: var(--accent); background: var(--accent); }
+.accept-flag:checked + .accept-box::after { content: ""; display: block; width: 12px; height: 12px; mask: url("data:image/svg+xml,%3Csvg viewBox='0 0 16 16' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3.5 7.5l2.5 2.5 5-5'/%3E%3C/svg%3E") center / contain no-repeat; -webkit-mask: url("data:image/svg+xml,%3Csvg viewBox='0 0 16 16' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3.5 7.5l2.5 2.5 5-5'/%3E%3C/svg%3E") center / contain no-repeat; background: var(--surface); }
+.accept-label:not(:has(.accept-flag:checked)):hover .accept-box { border-color: var(--accent); }
+.accept-flag:focus-visible + .accept-box { outline: 2px solid var(--accent); outline-offset: 2px; }
+.accept-flag:disabled + .accept-box { opacity: .55; cursor: default; }
+@media (prefers-reduced-motion: reduce) { .accept-box { transition: none; } }
 
 /* ---------- mobile ---------- */
 @media (max-width: 899px) {
@@ -881,10 +888,11 @@ textarea.input { height: auto; min-height: 96px; padding: 8px 12px; line-height:
   function acceptField(t) {
     const box = h('input', { type: 'checkbox', class: 'accept-flag' });
     box.checked = t.human_accepted === true;
+    const boxEl = h('span', { class: 'accept-box' });
     const err = h('p', { class: 'form-error', role: 'alert', hidden: true });
     box.addEventListener('change', () => submitAccept(t.id, box, err));
     return h('div', { class: 'field' },
-      h('label', { class: 'accept-label' }, box, 'Подтверждено человеком'),
+      h('label', { class: 'accept-label' }, box, boxEl, 'Подтверждено человеком'),
       err);
   }
   async function submitAccept(id, box, err) {
