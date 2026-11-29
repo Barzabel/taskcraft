@@ -1,5 +1,6 @@
-//! MCP stdio server (rmcp SDK): 11 tools per docs/storage-and-tools-spec.md §12.3
-//! and docs/bus-spec.md §5.1 (8 since v0.1 + task_claim/task_release/task_next, #46).
+//! MCP stdio server (rmcp SDK): 13 tools per docs/storage-and-tools-spec.md §12.3
+//! and docs/bus-spec.md §5.1 (8 since v0.1 + task_claim/task_release/task_next (#46)
+//! + task_comment_add/task_comments_read (#47)).
 //!
 //! Success: isError false, structuredContent = value, content[0].text = same JSON.
 //! Domain errors: isError true, text = message from the spec templates.
@@ -178,6 +179,32 @@ pub struct TaskNextArgs {
     pub require_owner: Option<bool>,
 }
 
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct TaskCommentAddArgs {
+    /// Project name.
+    pub project: String,
+    /// Task id the comment belongs to.
+    pub id: u64,
+    /// Author name: free string (who exactly, e.g. "developer2").
+    pub author: String,
+    /// Author role, one of the fixed set: человек, leader, manager, analyst, designer,
+    /// developer, tester, agent, system.
+    pub role: String,
+    /// Comment text, non-empty after trim. Append-only: a correction is a NEW comment.
+    pub text: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct TaskCommentsReadArgs {
+    /// Project name.
+    pub project: String,
+    /// Task id.
+    pub id: u64,
+    /// Return only the last N comments.
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
 #[derive(Clone)]
 pub struct TaskCraftServer {
     store: Store,
@@ -351,6 +378,35 @@ impl TaskCraftServer {
             Err(e) => err(e),
         }
     }
+
+    #[tool(
+        description = "Add a comment to a task (append-only, bus-spec 2.5). author is a free string, role must be one of человек/leader/manager/analyst/designer/developer/tester/agent/system, text must be non-empty. Comments live in comments/<task_id>.json, never in tasks.json, and do NOT change the task's updated_at. Editing is not supported - a correction is a new comment. Errors: \"invalid role: '<r>' (allowed: человек, leader, manager, analyst, designer, developer, tester, agent, system)\", \"comment text must not be empty\", \"comment author must not be empty\", \"task not found: #<id> in project '<p>'\"."
+    )]
+    fn task_comment_add(
+        &self,
+        Parameters(args): Parameters<TaskCommentAddArgs>,
+    ) -> CallToolResult {
+        match self
+            .store
+            .comment_add(&args.project, args.id, &args.author, &args.role, &args.text)
+        {
+            Ok(c) => ok(c),
+            Err(e) => err(e),
+        }
+    }
+
+    #[tool(
+        description = "Read the comments of a task: { task_id, comments[] } ordered by created_at then id; limit returns the last N. A task without a comments file returns an empty list - that is not an error."
+    )]
+    fn task_comments_read(
+        &self,
+        Parameters(args): Parameters<TaskCommentsReadArgs>,
+    ) -> CallToolResult {
+        match self.store.comments_read(&args.project, args.id, args.limit) {
+            Ok(v) => ok(v),
+            Err(e) => err(e),
+        }
+    }
 }
 
 #[tool_handler]
@@ -365,6 +421,8 @@ impl ServerHandler for TaskCraftServer {
              decision log (journal_append/journal_read). Agents coordinate through the bus: \
              task_claim (atomic claim of a pending task, lease 600 s by default), \
              task_release, task_next (next unclaimed, unblocked pending task; null means no work). \
+             Discuss work with append-only comments carrying the author role \
+             (task_comment_add/task_comments_read). \
              Statuses: backlog, refinement, \
              pending, in_progress, testing, blocked, completed, deleted. Priorities: low, medium, \
              high, critical (default medium). Data is human-readable \
@@ -411,7 +469,7 @@ mod tests {
     }
 
     #[test]
-    fn router_exposes_exactly_the_eleven_tools() {
+    fn router_exposes_exactly_the_thirteen_tools() {
         let router = TaskCraftServer::tool_router();
         let mut names: Vec<String> = router
             .list_all()
@@ -419,7 +477,7 @@ mod tests {
             .map(|t| t.name.to_string())
             .collect();
         names.sort();
-        // Д19: 8 (v0.1) → 11 после #46 (task_claim/task_release/task_next).
+        // Д19: 8 (v0.1) → 11 после #46 → 13 после #47 (task_comment_add/task_comments_read).
         assert_eq!(
             names,
             [
@@ -428,6 +486,8 @@ mod tests {
                 "project_create",
                 "project_list",
                 "task_claim",
+                "task_comment_add",
+                "task_comments_read",
                 "task_create",
                 "task_get",
                 "task_list",

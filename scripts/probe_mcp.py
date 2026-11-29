@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """MCP stdio probe for taskcraft-cli (docs/storage-and-tools-spec.md §5, Р.2–Р.7).
 
-Scenario: initialize -> tools/list (exactly 11) -> project_create -> task_create
+Scenario: initialize -> tools/list (exactly 13) -> project_create -> task_create
 -> task_get -> task_list (same subject) -> §11 human_accepted read-only checks
 -> journal roundtrip -> on-disk UTF-8 checks -> project isolation -> cwd
 independence -> cross-process persistence (same data dir) -> domain error ->
@@ -41,10 +41,13 @@ EXPECTED_TOOLS = {
     "task_get",
     "journal_append",
     "journal_read",
-    # v0.5 bus, фаза #46 (Д19: 8 → 11)
+    # v0.5 шина, фаза #46 (Д19: 8 → 11)
     "task_claim",
     "task_release",
     "task_next",
+    # v0.5 шина, фаза #47 (Д19: 11 → 13)
+    "task_comment_add",
+    "task_comments_read",
 }
 CYR_SUBJECT = "Задача с кириллицей — ёжик"
 CYR_DESC = "Описание: проверка UTF-8 и точного равенства строк"
@@ -238,7 +241,7 @@ def main() -> int:
         tools = client.request("tools/list").get("tools", [])
         names = {t["name"] for t in tools}
         check(
-            "tools/list: exactly 11 tools with inputSchema",
+            "tools/list: exactly 13 tools with inputSchema",
             names == EXPECTED_TOOLS and all("inputSchema" in t for t in tools),
             str(sorted(names)),
         )
@@ -398,6 +401,102 @@ def main() -> int:
             client.call_tool(
                 "task_update", {"project": "probe", "id": tid, "status": "deleted"}
             )
+
+        # v0.5 #47 (bus-spec §2.5): task_comment_add / task_comments_read
+        ct = client.call_tool(
+            "task_create",
+            {"project": "probe", "subject": "комменты", "status": "pending"},
+        )
+        cm_id = ct["id"]
+        empty = client.call_tool("task_comments_read", {"project": "probe", "id": cm_id})
+        check(
+            "comments: absent file = empty list, not an error (§6.1)",
+            empty.get("task_id") == cm_id and empty.get("comments") == [],
+            str(empty)[:160],
+        )
+        c1 = client.call_tool(
+            "task_comment_add",
+            {
+                "project": "probe",
+                "id": cm_id,
+                "author": "Андрей",
+                "role": "человек",
+                "text": "Первый — «ёлочки»",
+            },
+        )
+        check(
+            "comments: add returns id/author/role/text/created_at, Cyrillic exact",
+            c1.get("id") == 1
+            and c1.get("author") == "Андрей"
+            and c1.get("role") == "человек"
+            and c1.get("text") == "Первый — «ёлочки»"
+            and bool(c1.get("created_at")),
+            str(c1)[:200],
+        )
+        tasks_before = read_data_file(data_dir, "probe", "tasks.json")
+        for i in (2, 3):
+            client.call_tool(
+                "task_comment_add",
+                {
+                    "project": "probe",
+                    "id": cm_id,
+                    "author": "developer2",
+                    "role": "developer",
+                    "text": f"Комментарий {i}",
+                },
+            )
+        allc = client.call_tool("task_comments_read", {"project": "probe", "id": cm_id})
+        check(
+            "comments: read order = created_at/id ascending",
+            [c["id"] for c in allc["comments"]] == [1, 2, 3]
+            and allc["comments"][-1]["text"] == "Комментарий 3",
+            str(allc)[:200],
+        )
+        last2 = client.call_tool(
+            "task_comments_read", {"project": "probe", "id": cm_id, "limit": 2}
+        )
+        check(
+            "comments: limit returns the LAST N",
+            [c["id"] for c in last2["comments"]] == [2, 3],
+            str(last2)[:160],
+        )
+        check(
+            "comments: tasks.json byte-identical (updated_at задачи не меняется)",
+            read_data_file(data_dir, "probe", "tasks.json") == tasks_before,
+            "byte-compare tasks.json",
+        )
+        client.expect_tool_error(
+            "task_comment_add",
+            {"project": "probe", "id": cm_id, "author": "x", "role": "Dev", "text": "t"},
+            "invalid role: 'Dev' (allowed: человек, leader, manager, analyst, designer, "
+            "developer, tester, agent, system)",
+        )
+        client.expect_tool_error(
+            "task_comment_add",
+            {"project": "probe", "id": cm_id, "author": "x", "role": "developer", "text": "   "},
+            "comment text must not be empty",
+        )
+        client.expect_tool_error(
+            "task_comment_add",
+            {"project": "probe", "id": cm_id, "author": "  ", "role": "developer", "text": "t"},
+            "comment author must not be empty",
+        )
+        client.expect_tool_error(
+            "task_comment_add",
+            {"project": "probe", "id": 9999, "author": "x", "role": "developer", "text": "t"},
+            "task not found: #9999 in project 'probe'",
+        )
+        try:
+            client.call_tool_raw(
+                "task_comment_add",
+                {"project": "probe", "id": cm_id, "author": "x", "text": "t"},
+            )
+            check("comments: missing role rejected by schema (-32602)", False, "no error raised")
+        except ProbeError as e:
+            check("comments: missing role rejected by schema (-32602)", "-32602" in str(e), str(e)[:160])
+        client.call_tool(
+            "task_update", {"project": "probe", "id": cm_id, "status": "deleted"}
+        )
 
         # §10 result: create always "", extra key ignored, schema doc verbatim
         check('result: create defaults to ""', t.get("result") == "", str(t))

@@ -516,6 +516,83 @@ def main():
               st == 400 and (t or {}).get("error", "").startswith("unknown field `x`")
               and hashlib.sha256(wfile.read_bytes()).hexdigest() == sha_before, (st, t))
 
+        # --- v0.5 #47: комментарии — GET/POST /api/tasks/{id}/comments (§5.3) ---
+        run_cli(exe, data_dir, "task", "create", "w", "для комментариев", "--status", "pending")
+        cid = 3
+        cfile = data_dir / "w" / "comments" / f"{cid}.json"
+        st, _, body = http("GET", f"/api/tasks/{cid}/comments?project=w", port)
+        doc = json.loads(body.decode("utf-8"))
+        check("GET /api/tasks/{id}/comments -> 200 {task_id, comments[]}, без файла пусто",
+              st == 200 and doc == {"task_id": cid, "comments": []}, (st, doc))
+        st, t, _ = post_json(port, f"/api/tasks/{cid}/comments?project=w",
+                             {"author": "Андрей", "role": "человек", "text": "Первый — «ёлочки»"})
+        check("POST /api/tasks/{id}/comments -> 201 с комментарием (id, author, role, text, created_at)",
+              st == 201 and t.get("id") == 1 and t.get("author") == "Андрей"
+              and t.get("role") == "человек" and t.get("text") == "Первый — «ёлочки»"
+              and bool(t.get("created_at")), (st, t))
+        check("комментарий лежит в comments/<id>.json, а НЕ в tasks.json",
+              cfile.exists() and "Первый" not in wfile.read_text(encoding="utf-8")
+              and "comments" not in json.loads(wfile.read_text(encoding="utf-8")))
+        st, t, _ = post_json(port, f"/api/tasks/{cid}/comments?project=w",
+                             {"author": "developer2", "role": "developer", "text": "Второй"})
+        st, _, body = http("GET", f"/api/tasks/{cid}/comments?project=w", port)
+        doc = json.loads(body.decode("utf-8"))
+        check("GET отдаёт оба комментария в порядке добавления",
+              st == 200 and [c["id"] for c in doc["comments"]] == [1, 2]
+              and doc["comments"][1]["role"] == "developer", (st, doc))
+        st, t, _ = post_json(port, f"/api/tasks/{cid}/comments?project=w",
+                             {"author": "x", "role": "Dev", "text": "t"})
+        check("POST с ролью вне набора §2.4 -> 400 точная ошибка",
+              st == 400 and t == {"error": "invalid role: 'Dev' (allowed: человек, leader, manager, "
+                                           "analyst, designer, developer, tester, agent, system)"}, (st, t))
+        st, t, _ = post_json(port, f"/api/tasks/{cid}/comments?project=w",
+                             {"author": "x", "role": "developer", "text": "   "})
+        check("POST с пустым text -> 400 точная ошибка",
+              st == 400 and t == {"error": "comment text must not be empty"}, (st, t))
+        st, t, _ = post_json(port, f"/api/tasks/{cid}/comments?project=w",
+                             {"author": "x", "role": "developer", "text": "t", "id": 9})
+        check("POST с лишним ключом -> 400 unknown field (deny_unknown_fields)",
+              st == 400 and (t or {}).get("error", "").startswith("unknown field `id`"), (st, t))
+        st, t, _ = post_json(port, f"/api/tasks/{cid}/comments",
+                             {"author": "x", "role": "developer", "text": "t"})
+        check("POST comments без project -> 400 missing query parameter",
+              st == 400 and t == {"error": "missing query parameter: project"}, (st, t))
+        st, t, _ = post_json(port, "/api/tasks/99/comments?project=w",
+                             {"author": "x", "role": "developer", "text": "t"})
+        check("POST comments на несуществующую задачу -> 404 точная ошибка store",
+              st == 404 and t == {"error": "task not found: #99 in project 'w'"}, (st, t))
+        st, _, body = http("GET", "/api/tasks/99/comments?project=w", port)
+        check("GET comments несуществующей задачи -> 404", st == 404, (st, body[:80]))
+        sha_before = hashlib.sha256(cfile.read_bytes()).hexdigest()
+        st, t, _ = post_json(port, f"/api/tasks/{cid}/comments?project=w",
+                             {"author": "x", "role": "developer", "text": "t"},
+                             extra_headers=["Origin: http://evil.example"])
+        check("POST comments с чужим Origin -> 403 точная ошибка",
+              st == 403 and t == {"error": ERR_ORIGIN}, (st, t))
+        st, t, _ = post_json(port, f"/api/tasks/{cid}/comments?project=w",
+                             {"author": "x", "role": "developer", "text": "t"},
+                             host="evil.example:7878")
+        check("POST comments с чужим Host -> 403 точная ошибка",
+              st == 403 and t == {"error": ERR_HOST}, (st, t))
+        payload = json.dumps({"author": "x", "role": "developer", "text": "t"}).encode("utf-8")
+        text_ct = (f"POST /api/tasks/{cid}/comments?project=w HTTP/1.1\r\nHost: ".encode("utf-8")
+                   + ALLOWED_HOST.encode() + b"\r\nContent-Type: text/plain\r\nContent-Length: "
+                   + str(len(payload)).encode() + b"\r\nConnection: close\r\n\r\n" + payload)
+        st, _, rb = parse_response(raw_request(port, text_ct))
+        check("POST comments с Content-Type: text/plain -> 415 точная ошибка",
+              st == 415 and json.loads(rb.decode("utf-8")) == {"error": ERR_MEDIA_TYPE}, rb[:120])
+        check("security-отказы не мутировали файл комментариев (sha256)",
+              hashlib.sha256(cfile.read_bytes()).hexdigest() == sha_before)
+        st, hd, body = http("PUT", f"/api/tasks/{cid}/comments?project=w", port)
+        check("PUT /comments -> 405, Allow: GET, POST",
+              st == 405 and hd.get("Allow") == "GET, POST" and "error" in json_body(body), (st, hd))
+        st, _, body = http("GET", "/api/tasks?project=w", port)
+        tasks_w = {x["id"]: x for x in json.loads(body.decode("utf-8"))["tasks"]}
+        check("комментарии не меняют задачу: status и updated_at прежние",
+              tasks_w[cid]["status"] == "pending"
+              and tasks_w[cid]["updated_at"] == tasks_w[cid]["created_at"],
+              (tasks_w[cid]["created_at"], tasks_w[cid]["updated_at"]))
+
         # --- §13/#35: write-маршрут POST /api/tasks/{id}/status (slice A) ---
         # A1: backlog -> pending
         run_cli(exe, data_dir, "task", "create", "w", "для статуса", "--status", "backlog")

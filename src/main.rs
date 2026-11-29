@@ -195,6 +195,37 @@ enum TaskCmd {
         #[arg(long)]
         require_owner: bool,
     },
+    /// Append-only comments on a task (bus-spec §2.5, v0.5 #47).
+    Comment {
+        #[command(subcommand)]
+        cmd: CommentCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum CommentCmd {
+    /// Add a comment (append-only: a correction is a new comment).
+    Add {
+        project: String,
+        id: u64,
+        /// Author name (free string, e.g. developer2)
+        #[arg(long)]
+        author: String,
+        /// человек | leader | manager | analyst | designer | developer | tester | agent | system
+        #[arg(long)]
+        role: String,
+        /// Comment text (non-empty)
+        #[arg(long)]
+        text: String,
+    },
+    /// List comments ordered by created_at then id.
+    List {
+        project: String,
+        id: u64,
+        /// Show only the last N comments
+        #[arg(long)]
+        limit: Option<usize>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -459,6 +490,31 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                     print_task_full(&v);
                 }
             }
+            TaskCmd::Comment { cmd } => match cmd {
+                CommentCmd::Add {
+                    project,
+                    id,
+                    author,
+                    role,
+                    text,
+                } => {
+                    let c = store.comment_add(&project, id, &author, &role, &text)?;
+                    println!("added comment #{} at {}", c.id, c.created_at);
+                }
+                CommentCmd::List {
+                    project,
+                    id,
+                    limit,
+                } => {
+                    let v = store.comments_read(&project, id, limit)?;
+                    for c in &v.comments {
+                        println!(
+                            "[{}] {} {} ({}): {}",
+                            c.id, c.created_at, c.author, c.role, c.text
+                        );
+                    }
+                }
+            },
         },
         Command::Journal { cmd } => match cmd {
             JournalCmd::Append {

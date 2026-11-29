@@ -54,6 +54,8 @@ taskcraft-cli task import <project> <file|-> [--status <st>] [--owner <name>] [-
 taskcraft-cli task claim <project> <id> --agent <a> [--require-owner] [--lease-ttl <sec>]
 taskcraft-cli task release <project> <id> --agent <a> [--force]
 taskcraft-cli task next <project> --agent <a> [--role <r>] [--require-owner]
+taskcraft-cli task comment add <project> <id> --author <a> --role <r> --text <text>
+taskcraft-cli task comment list <project> <id> [--limit <n>]
 taskcraft-cli journal append <project> <text> [--author <name>]
 taskcraft-cli journal read <project> [--limit <N>]
 ```
@@ -81,6 +83,19 @@ taskcraft-cli task release myproject 12 --agent dev-a
 assignment — they are independent. A claimed task shows `claimed_by`/`claimed_at`/
 `lease_until` in `task get` output; a task moved to `completed`/`deleted` loses its claim.
 
+Discussion lives in append-only comments — one file per task
+(`data/<project>/comments/<task_id>.json`), never inside `tasks.json`, and they do not
+change the task's `updated_at`:
+
+```sh
+taskcraft-cli task comment add myproject 12 --author developer2 --role developer --text "сделано, жду приёмку"
+taskcraft-cli task comment list myproject 12 --limit 5
+```
+
+`role` comes from the fixed set: `человек`, `leader`, `manager`, `analyst`, `designer`,
+`developer`, `tester`, `agent`, `system`. There is no edit or delete — a correction is a
+new comment.
+
 ## MCP server
 
 ```sh
@@ -89,7 +104,7 @@ taskcraft-cli mcp
 
 Newline-delimited JSON-RPC over stdio; stdout carries protocol only, logs go to stderr; clean exit on stdin EOF. Built on [rmcp](https://crates.io/crates/rmcp).
 
-**Tools (11):** `project_list`, `project_create`, `task_create`, `task_update`, `task_list`, `task_get`, `journal_append`, `journal_read`, `task_claim`, `task_release`, `task_next`.
+**Tools (13):** `project_list`, `project_create`, `task_create`, `task_update`, `task_list`, `task_get`, `journal_append`, `journal_read`, `task_claim`, `task_release`, `task_next`, `task_comment_add`, `task_comments_read`.
 
 Success: `isError: false`, `structuredContent` + same JSON in `content[0].text`. Domain errors: `isError: true` with actionable messages. Invalid arguments: JSON-RPC `-32602`.
 
