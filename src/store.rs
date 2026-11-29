@@ -174,6 +174,10 @@ pub enum StoreError {
     Busy(String),
     EmptyJournalText,
     Io(std::io::Error),
+    /// §13/#35: status change errors with exact messages (no ALLOWED_STATUSES suffix).
+    StatusDeletedForbidden,
+    StatusSame(u64, String),
+    OwnerRequiredForInProgress,
 }
 
 impl fmt::Display for StoreError {
@@ -205,6 +209,9 @@ impl fmt::Display for StoreError {
             StoreError::Busy(dir) => write!(f, "storage busy: lock timeout in {dir}\\"),
             StoreError::EmptyJournalText => write!(f, "journal text must not be empty"),
             StoreError::Io(e) => write!(f, "io error: {e}"),
+            StoreError::StatusDeletedForbidden => write!(f, "invalid status for manual change: 'deleted'"),
+            StoreError::StatusSame(id, st) => write!(f, "task #{id} already has status '{st}'"),
+            StoreError::OwnerRequiredForInProgress => write!(f, "owner is required for in_progress"),
         }
     }
 }
@@ -571,6 +578,75 @@ impl Store {
         if task_changed {
             updated.updated_at = now();
         }
+        data.tasks[idx] = updated.clone();
+        write_json_atomic(&dir, "tasks.json", &data)?;
+        Ok(Self::view(&data, &updated))
+    }
+
+    /// §13/#35: manual status change via UI (slice A). Goes through the same
+    /// path as task_update to preserve auto-reset of human_accepted on leaving
+    /// completed. Payload: status (required, not 'deleted', not current),
+    /// owner (optional, required when transitioning to in_progress).
+    /// claimed_* fields are NOT set (claim is v0.5 #46).
+    pub fn task_set_status(
+        &self,
+        project: &str,
+        id: u64,
+        new_status: &str,
+        owner: Option<String>,
+    ) -> Result<TaskView> {
+        let parsed_status = Status::parse(new_status)?;
+        if parsed_status == Status::Deleted {
+            return Err(StoreError::StatusDeletedForbidden);
+        }
+        let dir = self.project_dir(project)?;
+        let _lock = acquire_lock(&dir)?;
+        let mut data = self.load_tasks(&dir, project)?;
+        let idx = data
+            .tasks
+            .iter()
+            .position(|t| t.id == id)
+            .ok_or_else(|| StoreError::TaskNotFound(id, project.to_string()))?;
+        let original = data.tasks[idx].clone();
+
+        // Same status → 400, no mutation
+        if original.status == parsed_status {
+            return Err(StoreError::StatusSame(id, parsed_status.as_str().to_string()));
+        }
+
+        // →in_progress requires owner (existing or provided)
+        if parsed_status == Status::InProgress {
+            let final_owner = owner.as_ref().or(original.owner.as_ref());
+            match final_owner {
+                Some(o) if o.trim().is_empty() => {
+                    return Err(StoreError::OwnerRequiredForInProgress);
+                }
+                Some(_) => {
+                    // owner will be set below
+                }
+                None => {
+                    return Err(StoreError::OwnerRequiredForInProgress);
+                }
+            }
+        }
+
+        // Use task_update logic for the actual write to preserve auto-reset
+        let mut updated = original.clone();
+        updated.status = parsed_status;
+        if let Some(o) = owner {
+            updated.owner = Some(o);
+        }
+        // §11: leaving completed revokes human confirmation automatically
+        if original.status == Status::Completed && updated.status != Status::Completed {
+            updated.human_accepted = false;
+        }
+        // claimed_* are NOT set (§13.2)
+
+        let task_changed = updated != original;
+        if !task_changed {
+            return Ok(Self::view(&data, &original));
+        }
+        updated.updated_at = now();
         data.tasks[idx] = updated.clone();
         write_json_atomic(&dir, "tasks.json", &data)?;
         Ok(Self::view(&data, &updated))
