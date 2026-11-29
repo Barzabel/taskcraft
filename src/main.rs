@@ -67,9 +67,12 @@ enum TaskCmd {
     Create {
         project: String,
         subject: String,
-        /// backlog | refinement | pending | in_progress | blocked | completed
+        /// backlog | refinement | pending | in_progress | testing | blocked | completed
         #[arg(long)]
         status: Option<String>,
+        /// low | medium | high | critical (default medium)
+        #[arg(long)]
+        priority: Option<String>,
         #[arg(long)]
         description: Option<String>,
         #[arg(long)]
@@ -86,9 +89,12 @@ enum TaskCmd {
         subject: Option<String>,
         #[arg(long)]
         description: Option<String>,
-        /// Any of the 7 statuses, including deleted
+        /// Any of the 8 statuses, including deleted
         #[arg(long)]
         status: Option<String>,
+        /// low | medium | high | critical
+        #[arg(long)]
+        priority: Option<String>,
         #[arg(long)]
         owner: Option<String>,
         /// Comma-separated task ids; empty string clears the list
@@ -102,6 +108,9 @@ enum TaskCmd {
         status: Option<String>,
         #[arg(long)]
         owner: Option<String>,
+        /// Filter: low | medium | high | critical
+        #[arg(long)]
+        priority: Option<String>,
     },
     /// Show one task (including deleted).
     Get { project: String, id: u64 },
@@ -157,6 +166,7 @@ fn print_task_full(v: &TaskView) {
     if !v.blocks.is_empty() {
         println!("  blocks: {:?}", v.blocks);
     }
+    println!("  priority: {}", t.priority);
     println!("  created: {}  updated: {}", t.created_at, t.updated_at);
 }
 
@@ -181,6 +191,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 project,
                 subject,
                 status,
+                priority,
                 description,
                 owner,
                 blocked_by,
@@ -191,6 +202,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                     &subject,
                     description.as_deref().unwrap_or(""),
                     status.as_deref(),
+                    priority.as_deref(),
                     owner,
                     blocked_by,
                 )?;
@@ -202,6 +214,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 subject,
                 description,
                 status,
+                priority,
                 owner,
                 blocked_by,
             } => {
@@ -214,6 +227,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                     subject.as_deref(),
                     description.as_deref(),
                     status.as_deref(),
+                    priority.as_deref(),
                     owner,
                     blocked_by,
                 )?;
@@ -223,8 +237,14 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 project,
                 status,
                 owner,
+                priority,
             } => {
-                for v in store.task_list(&project, status.as_deref(), owner.as_deref())? {
+                for v in store.task_list(
+                    &project,
+                    status.as_deref(),
+                    owner.as_deref(),
+                    priority.as_deref(),
+                )? {
                     print_task_short(&v);
                 }
             }

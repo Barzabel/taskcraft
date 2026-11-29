@@ -26,9 +26,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_EXE = ROOT / "target" / "release" / "taskcraft-cli.exe"
-LABELS = ["Бэклог", "В проработке", "Очередь", "В работе", "Заблокированы", "Готово"]
+LABELS = ["Бэклог", "В проработке", "Очередь", "В разработке", "На тестировании", "Заблокированы", "Готово"]
 TASK_KEYS = {
-    "id", "project", "subject", "description", "status", "owner",
+    "id", "project", "subject", "description", "status", "priority", "owner",
     "blocked_by", "created_at", "updated_at", "blocks",
 }
 
@@ -146,7 +146,7 @@ def main():
         check("HTML вшит, внешних хостов нет",
               html.lstrip().lower().startswith("<!doctype html>")
               and "http://" not in html and "https://" not in html)
-        check("6 колонок-статусов в HTML", all(label in html for label in LABELS))
+        check("7 колонок-статусов в HTML", all(label in html for label in LABELS))
 
         st, _, body = http("GET", "/api/projects", port)
         projects = json_body(body)
@@ -171,6 +171,7 @@ def main():
               and tasks.get(2, {}).get("blocks") == [3]
               and tasks.get(3, {}).get("blocked_by") == [2]
               and tasks.get(1, {}).get("owner") == "analyst"
+              and tasks.get(1, {}).get("priority") == "medium"
               and tasks.get(1, {}).get("description") == "строка 1\nстрока 2",
               body.decode("utf-8", "replace"))
 
