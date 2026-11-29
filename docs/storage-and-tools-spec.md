@@ -85,6 +85,9 @@ taskcraft-cli task update <project> <id> [--subject <text>] [--description <text
 taskcraft-cli task list <project> [--status <st>] [--owner <name>]
 taskcraft-cli task get <project> <id>
 taskcraft-cli task import <project> <file|-> [--status <st>] [--owner <name>] [--author <name>] [--dry-run] [--no-skip-duplicates]
+taskcraft-cli task claim <project> <id> --agent <a> [--require-owner] [--lease-ttl <sec>]
+taskcraft-cli task release <project> <id> --agent <a> [--force]
+taskcraft-cli task next <project> --agent <a> [--role <r>] [--require-owner]
 taskcraft-cli journal append <project> <text> [--author <name>]
 taskcraft-cli journal read <project> [--limit <N>]
 Глобально --data-dir <path> (env TASKCRAFT_DATA_DIR). Вывод — в stdout (`#<id> [<status>] <subject>` + owner, если есть), ошибки — в stderr с кодом ≠ 0; в режиме mcp на stdout только протокол.
@@ -272,6 +275,20 @@ Out of scope (deferred): полное UI-редактирование subject/de
 12.6. API UI: +`GET /api/tasks/{id}/comments`, +`POST /api/tasks/{id}/comments` (write, security §11). В GET /api/tasks поля claimed_* отдаются аддитивно.
 12.7. Обратная совместимость: старый tasks.json без новых полей читается; отсутствие comments/ = пусто; v0.1-потребители не ломаются.
 12.8. Критерии приёмки дельты (по фазам): #46 — build 0, cargo test + ≥6 новых тестов, 2 конкурентных claim → 1 успех, probe_mcp=11, probe_parallel OK; #47 — комментарии с ролью, append-only, probe_mcp=13; #49 — task_wait таймаут/появление задачи из второго процесса, probe_mcp=14; #50 — lease/перезахват/heartbeat, probe_mcp=15; #52 — сквозной сценарий + все probe зелёные + живой data/ не изменён.
+
+### 12.9. Реализация фазы #46 (claim/release/next) — as-built, 2026-11-30
+
+Код: поля и методы — `src/store.rs` (`claimed_by/claimed_at/lease_until`, `validate_agent`, `validate_lease_ttl`, `lease_until_from`, `lease_expired`, `priority_rank`, `clear_claim_if_finished`, `task_claim/task_release/task_next`); MCP — `src/mcp.rs` (`TaskClaimArgs/TaskReleaseArgs/TaskNextArgs`, 3 инструмента, итог 11); CLI — `src/main.rs` (`TaskCmd::Claim/Release/Next`).
+- Миграция Д20 выполнена одним шагом: три поля добавлены в `Task` после `owner` (key order §2.3), `#[serde(default)]` — старые файлы читаются; при любой записи недостающие ключи сериализуются как `null` (без `skip_serializing_if`), т.е. частичная миграция (R5) схлопывается при первой же записи задачи.
+- `lease_ttl`: настраиваемый (Д16) — `--lease-ttl <sec>` в CLI и опциональное поле `lease_ttl` в MCP-схеме `task_claim`; валидация 60..86400, дефолт 600. `lease_until = claimed_at + ttl`, оба в RFC 3339 UTC с точностью до секунды (сравнение строк лексикографически эквивалентно хронологическому).
+- Истечение lease: в #46 реализована ТОЛЬКО тривиальная проверка для `release --force` (§3.2 строка 3). Перезахват истёкшей задачи в `claim`/`next` и `heartbeat` — T6 (#50): до этого истёкший lease считается живым (консервативно), `lease_until == null` трактуется как «не истёк».
+- `--force` есть только в CLI; в MCP-схеме `task_release` поля `force` нет (сервер всегда вызывает `task_release(..., force=false)`).
+- §13-правило «owner is required for in_progress» к `claim` НЕ применяется (claim — не ручная смена статуса, идёт отдельным методом, не через `task_set_status`).
+- `claimed_*` чистятся при переводе в `completed`/`deleted` — и в `task_update`, и в `task_set_status` (UI-маршрут), чтобы завершённая задача не держала захват (§12.2).
+- CLI-вывод `task get` печатает `claimed_by`/`claimed_at`/`lease_until` ТОЛЬКО у захваченной задачи — вывод для незахваченных байт-в-байт прежний (контракт строки не сломан).
+- `task next` без работы: пустой stdout, exit 0 (MCP: `null`, isError=false).
+- Тексты ошибок — дословно по §3.1/§3.2/§3.5; в `already claimed by '<agent>'` подставляется ТЕКУЩИЙ держатель захвата (а не запрашивающий агент).
+- probe_mcp.py обновлён в этом же коммите: точный список 11 инструментов + сценарий claim/no-op/чужой захват/invalid agent/invalid lease_ttl/require_owner/release/blocked_by/priority-порядок.
 
 ## 13. Дельта: ручная смена статуса через доску (таска #35, срез A)
 

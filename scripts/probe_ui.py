@@ -38,6 +38,8 @@ LABELS = ["Бэклог", "В проработке", "Очередь", "В ра�
 TASK_KEYS = {
     "id", "project", "subject", "description", "result", "status", "priority",
     "human_accepted", "owner", "blocked_by", "created_at", "updated_at", "blocks",
+    # v0.5 шина (#46, §12.6): отдаются аддитивно, у незахваченной задачи = null
+    "claimed_by", "claimed_at", "lease_until",
 }
 RES_TEXT = "Итог: строка 1\nстрока 2"
 # §11: точные тексты security-ошибок (assert'ы на полное равенство)
@@ -364,6 +366,8 @@ def main():
               and tasks.get(3, {}).get("blocked_by") == [2]
               and tasks.get(1, {}).get("owner") == "analyst"
               and tasks.get(1, {}).get("priority") == "medium"
+              and all(tasks.get(1, {}).get(k) is None
+                      for k in ("claimed_by", "claimed_at", "lease_until"))
               and tasks.get(1, {}).get("description") == "строка 1\nстрока 2",
               body.decode("utf-8", "replace"))
         check("result в API: непустой побайтно равен (CLI --result set)",

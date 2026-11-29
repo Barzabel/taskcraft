@@ -1,4 +1,5 @@
-//! MCP stdio server (rmcp SDK): 8 tools per docs/storage-and-tools-spec.md.
+//! MCP stdio server (rmcp SDK): 11 tools per docs/storage-and-tools-spec.md §12.3
+//! and docs/bus-spec.md §5.1 (8 since v0.1 + task_claim/task_release/task_next, #46).
 //!
 //! Success: isError false, structuredContent = value, content[0].text = same JSON.
 //! Domain errors: isError true, text = message from the spec templates.
@@ -136,6 +137,47 @@ pub struct JournalReadArgs {
     pub limit: Option<usize>,
 }
 
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct TaskClaimArgs {
+    /// Project name.
+    pub project: String,
+    /// Task id within the project.
+    pub id: u64,
+    /// Agent id claiming the task: 1..64 chars of A-Za-z0-9._-
+    pub agent: String,
+    /// Refuse a task whose owner is somebody else (default false).
+    #[serde(default)]
+    pub require_owner: Option<bool>,
+    /// Lease length in seconds, 60..86400 (default 600 = 10 minutes).
+    #[serde(default)]
+    pub lease_ttl: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct TaskReleaseArgs {
+    /// Project name.
+    pub project: String,
+    /// Task id within the project.
+    pub id: u64,
+    /// Agent id that holds the claim.
+    pub agent: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct TaskNextArgs {
+    /// Project name.
+    pub project: String,
+    /// Agent id asking for work: 1..64 chars of A-Za-z0-9._-
+    pub agent: String,
+    /// Author role hint (человек, leader, manager, analyst, designer, developer, tester,
+    /// agent, system). Not a filter in v0.5 — informational only.
+    #[serde(default)]
+    pub role: Option<String>,
+    /// Only tasks with no owner or owned by this agent (default false).
+    #[serde(default)]
+    pub require_owner: Option<bool>,
+}
+
 #[derive(Clone)]
 pub struct TaskCraftServer {
     store: Store,
@@ -267,6 +309,48 @@ impl TaskCraftServer {
             Err(e) => err(e),
         }
     }
+
+    #[tool(
+        description = "Claim a pending task for this agent (atomic; bus-spec 3.1). Sets status=in_progress plus claimed_by/claimed_at/lease_until (now + lease_ttl, default 600 s, allowed 60..86400). Only pending tasks can be claimed; claiming your own live claim is a no-op (updated_at unchanged). require_owner=true refuses a task owned by another agent. Errors: \"invalid status for claim: '<st>' (allowed: pending)\", \"task #N already claimed by '<agent>'\", \"task #N is assigned to '<owner>', not '<agent>'\", \"invalid agent: '<v>' (allowed: 1..64 chars of A-Za-z0-9._-)\", \"invalid lease_ttl: <n> (allowed: 60..86400)\"."
+    )]
+    fn task_claim(&self, Parameters(args): Parameters<TaskClaimArgs>) -> CallToolResult {
+        match self.store.task_claim(
+            &args.project,
+            args.id,
+            &args.agent,
+            args.require_owner.unwrap_or(false),
+            args.lease_ttl,
+        ) {
+            Ok(v) => ok(v),
+            Err(e) => err(e),
+        }
+    }
+
+    #[tool(
+        description = "Release a claim (bus-spec 3.2): in_progress -> pending and clears claimed_by/claimed_at/lease_until. Errors: \"task #N is not claimed by '<agent>'\", \"task #N is not in progress\". The --force variant (somebody else's claim with an expired lease) exists in the CLI only."
+    )]
+    fn task_release(&self, Parameters(args): Parameters<TaskReleaseArgs>) -> CallToolResult {
+        match self.store.task_release(&args.project, args.id, &args.agent, false) {
+            Ok(v) => ok(v),
+            Err(e) => err(e),
+        }
+    }
+
+    #[tool(
+        description = "Next work item for this agent (bus-spec 3.3): status=pending, not claimed, every blocked_by task completed or deleted, and (when require_owner) owner is null or this agent. Ordered by priority (critical>high>medium>low) then ascending id. Returns null when there is no work - that is NOT an error. role is an informational hint, not a filter."
+    )]
+    fn task_next(&self, Parameters(args): Parameters<TaskNextArgs>) -> CallToolResult {
+        match self.store.task_next(
+            &args.project,
+            &args.agent,
+            args.role.as_deref(),
+            args.require_owner.unwrap_or(false),
+        ) {
+            Ok(Some(v)) => ok(v),
+            Ok(None) => ok(serde_json::Value::Null),
+            Err(e) => err(e),
+        }
+    }
 }
 
 #[tool_handler]
@@ -278,7 +362,10 @@ impl ServerHandler for TaskCraftServer {
         info.instructions = Some(
             "Local per-project task tracker. Create a project first (project_create), \
              then manage tasks (task_create/task_update/task_list/task_get) and keep a \
-             decision log (journal_append/journal_read). Statuses: backlog, refinement, \
+             decision log (journal_append/journal_read). Agents coordinate through the bus: \
+             task_claim (atomic claim of a pending task, lease 600 s by default), \
+             task_release, task_next (next unclaimed, unblocked pending task; null means no work). \
+             Statuses: backlog, refinement, \
              pending, in_progress, testing, blocked, completed, deleted. Priorities: low, medium, \
              high, critical (default medium). Data is human-readable \
              under <data-root>/<project>/."
@@ -324,7 +411,7 @@ mod tests {
     }
 
     #[test]
-    fn router_exposes_exactly_the_eight_tools() {
+    fn router_exposes_exactly_the_eleven_tools() {
         let router = TaskCraftServer::tool_router();
         let mut names: Vec<String> = router
             .list_all()
@@ -332,6 +419,7 @@ mod tests {
             .map(|t| t.name.to_string())
             .collect();
         names.sort();
+        // Д19: 8 (v0.1) → 11 после #46 (task_claim/task_release/task_next).
         assert_eq!(
             names,
             [
@@ -339,9 +427,12 @@ mod tests {
                 "journal_read",
                 "project_create",
                 "project_list",
+                "task_claim",
                 "task_create",
                 "task_get",
                 "task_list",
+                "task_next",
+                "task_release",
                 "task_update",
             ]
         );

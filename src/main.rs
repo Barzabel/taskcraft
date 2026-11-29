@@ -157,6 +157,44 @@ enum TaskCmd {
         #[arg(long)]
         no_skip_duplicates: bool,
     },
+    /// Claim a pending task for an agent (bus-spec §3.1): pending → in_progress + lease.
+    Claim {
+        project: String,
+        id: u64,
+        /// Agent id: 1..64 chars of A-Za-z0-9._-
+        #[arg(long)]
+        agent: String,
+        /// Refuse a task whose owner is somebody else
+        #[arg(long)]
+        require_owner: bool,
+        /// Lease length in seconds, 60..86400 (default 600)
+        #[arg(long)]
+        lease_ttl: Option<u64>,
+    },
+    /// Release a claim (bus-spec §3.2): in_progress → pending, claim fields cleared.
+    Release {
+        project: String,
+        id: u64,
+        /// Agent id that holds (or tries to release) the claim
+        #[arg(long)]
+        agent: String,
+        /// Release somebody else's claim once its lease_until has passed (CLI only)
+        #[arg(long)]
+        force: bool,
+    },
+    /// Next work item for an agent (bus-spec §3.3). No work = empty stdout, exit 0.
+    Next {
+        project: String,
+        /// Agent id: 1..64 chars of A-Za-z0-9._-
+        #[arg(long)]
+        agent: String,
+        /// Author role hint (not a filter in v0.5)
+        #[arg(long)]
+        role: Option<String>,
+        /// Only tasks with no owner or owned by this agent
+        #[arg(long)]
+        require_owner: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -227,6 +265,17 @@ fn format_task_full(v: &TaskView) -> String {
     }
     let _ = writeln!(out, "  priority: {}", t.priority);
     let _ = writeln!(out, "  human_accepted: {}", t.human_accepted);
+    // v0.5 claim fields (§12.1): printed ONLY when the task is claimed, so the output for
+    // unclaimed tasks stays byte-identical to the pre-v0.5 CLI contract.
+    if let Some(claimer) = &t.claimed_by {
+        let _ = writeln!(out, "  claimed_by: {claimer}");
+        if let Some(at) = &t.claimed_at {
+            let _ = writeln!(out, "  claimed_at: {at}");
+        }
+        if let Some(until) = &t.lease_until {
+            let _ = writeln!(out, "  lease_until: {until}");
+        }
+    }
     let _ = writeln!(out, "  created: {}  updated: {}", t.created_at, t.updated_at);
     out
 }
@@ -374,6 +423,42 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 )?;
                 print_import_report(&report);
             }
+            TaskCmd::Claim {
+                project,
+                id,
+                agent,
+                require_owner,
+                lease_ttl,
+            } => {
+                print_task_full(&store.task_claim(
+                    &project,
+                    id,
+                    &agent,
+                    require_owner,
+                    lease_ttl,
+                )?);
+            }
+            TaskCmd::Release {
+                project,
+                id,
+                agent,
+                force,
+            } => {
+                print_task_full(&store.task_release(&project, id, &agent, force)?);
+            }
+            TaskCmd::Next {
+                project,
+                agent,
+                role,
+                require_owner,
+            } => {
+                // "No work" is not an error: empty stdout and exit 0 (bus-spec §5.2).
+                if let Some(v) =
+                    store.task_next(&project, &agent, role.as_deref(), require_owner)?
+                {
+                    print_task_full(&v);
+                }
+            }
         },
         Command::Journal { cmd } => match cmd {
             JournalCmd::Append {
@@ -435,6 +520,9 @@ mod tests {
                 priority: Priority::Medium,
                 human_accepted,
                 owner: None,
+                claimed_by: None,
+                claimed_at: None,
+                lease_until: None,
                 blocked_by: vec![],
                 created_at: "2026-11-29T12:00:00Z".into(),
                 updated_at: "2026-11-29T12:00:00Z".into(),
