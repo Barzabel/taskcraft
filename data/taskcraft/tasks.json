@@ -1,6 +1,6 @@
 {
   "project": "taskcraft",
-  "next_id": 29,
+  "next_id": 30,
   "tasks": [
     {
       "id": 1,
@@ -255,12 +255,12 @@
       "subject": "#17 UI: спека-дельта drawer Ответ исполнителя (ui-spec.md 4.2/6)",
       "description": "Привести секцию Ответ исполнителя (Task.result) в docs/ui-spec.md к реальному паттерну полей drawer: единый field()-label 12/400 --text-3 вместо 12/500 --text-2, отступы через margin-bottom поля; зафиксировать позицию в renderDrawer (после Описание, перед Ждёт), truthy-проверку пустого result, отсутствие result на карточке, changed-сигнал при polling; сверить 6 с storage-and-tools-spec.md 10. Код не писать.",
       "result": "",
-      "status": "completed",
+      "status": "deleted",
       "priority": "medium",
       "owner": "designer",
       "blocked_by": [],
       "created_at": "2026-11-29T14:20:00Z",
-      "updated_at": "2026-11-29T14:20:00Z"
+      "updated_at": "2026-11-29T14:41:08Z"
     },
     {
       "id": 21,
@@ -268,12 +268,12 @@
       "subject": "#17 UI: спека-дельта drawer Ответ исполнителя (ui-spec.md 4.2/6)",
       "description": "Привести секцию Ответ исполнителя (Task.result) в docs/ui-spec.md к реальному паттерну полей drawer: единый field()-label 12/400 --text-3 вместо 12/500 --text-2, отступы через margin-bottom поля; зафиксировать позицию в renderDrawer (после Описание, перед Ждёт), truthy-проверку пустого result, отсутствие result на карточке, changed-сигнал при polling; сверить 6 с storage-and-tools-spec.md 10. Код не писать.",
       "result": "",
-      "status": "completed",
+      "status": "deleted",
       "priority": "medium",
       "owner": "designer",
       "blocked_by": [],
       "created_at": "2026-11-29T14:20:12Z",
-      "updated_at": "2026-11-29T14:20:12Z"
+      "updated_at": "2026-11-29T14:41:08Z"
     },
     {
       "id": 22,
@@ -281,12 +281,12 @@
       "subject": "#17 UI: спека-дельта drawer Ответ исполнителя (ui-spec.md 4.2/6)",
       "description": "Привести секцию Ответ исполнителя (Task.result) в docs/ui-spec.md к реальному паттерну полей drawer: единый field()-label 12/400 --text-3 вместо 12/500 --text-2, отступы через margin-bottom поля; зафиксировать позицию в renderDrawer (после Описание, перед Ждёт), truthy-проверку пустого result, отсутствие result на карточке, changed-сигнал при polling; сверить 6 с storage-and-tools-spec.md 10. Код не писать.",
       "result": "",
-      "status": "completed",
+      "status": "deleted",
       "priority": "medium",
       "owner": "designer",
       "blocked_by": [],
       "created_at": "2026-11-29T14:20:26Z",
-      "updated_at": "2026-11-29T14:20:26Z"
+      "updated_at": "2026-11-29T14:41:08Z"
     },
     {
       "id": 23,
@@ -294,12 +294,12 @@
       "subject": "#17 UI: спека-дельта drawer Ответ исполнителя (ui-spec.md 4.2/6)",
       "description": "Привести секцию Ответ исполнителя (Task.result) в docs/ui-spec.md к реальному паттерну полей drawer: единый field()-label 12/400 --text-3 вместо 12/500 --text-2, отступы через margin-bottom поля; позиция в renderDrawer (после Описание, перед Ждёт), truthy-проверку пустого result, отсутствие result на карточке, changed-сигнал при polling; сверить 6 с storage-and-tools-spec.md 10. Код не писать.",
       "result": "",
-      "status": "completed",
+      "status": "deleted",
       "priority": "medium",
       "owner": "designer",
       "blocked_by": [],
       "created_at": "2026-11-29T14:20:30Z",
-      "updated_at": "2026-11-29T14:20:30Z"
+      "updated_at": "2026-11-29T14:41:09Z"
     },
     {
       "id": 24,
@@ -307,12 +307,12 @@
       "subject": "UI delta result drawer (ui-spec 4.2/6, #17)",
       "description": "Sektsiya Otvet ispolnitelya (Task.result) v docs/ui-spec.md: edinyy field()-label 12/400 --text-3, otstupy cherez margin-bottom; pozitsiya v renderDrawer posle Opisanie pered Zhdyot; truthy-proverka pustogo result; na kartochke net; changed-signal pri polling; 6 sveren s 10. Kod ne pisat. Polnyy tekst postanovki i itog — v zhurnale trekera (journal_append author designer).",
       "result": "",
-      "status": "completed",
+      "status": "deleted",
       "priority": "medium",
       "owner": "designer",
       "blocked_by": [],
       "created_at": "2026-11-29T14:20:39Z",
-      "updated_at": "2026-11-29T14:20:39Z"
+      "updated_at": "2026-11-29T14:41:09Z"
     },
     {
       "id": 25,
@@ -320,12 +320,12 @@
       "subject": "UI delta result drawer (ui-spec 4.2/6, #17)",
       "description": "Sektsiya Otvet ispolnitelya (Task.result) v docs/ui-spec.md: edinyy field label 12/400 text-3 vmesto 12/500 text-2, otstupy cherez margin-bottom polya; pozitsiya v renderDrawer posle Opisanie pered Zhdyot; truthy proverka pustogo result; na kartochke net; changed signal pri polling; razdel 6 sveren s 10. Kod ne pisat. Polnyy tekst postanovki i itog v zhurnale trekera (author designer).",
       "result": "",
-      "status": "completed",
+      "status": "deleted",
       "priority": "medium",
       "owner": "designer",
       "blocked_by": [],
       "created_at": "2026-11-29T14:20:50Z",
-      "updated_at": "2026-11-29T14:20:50Z"
+      "updated_at": "2026-11-29T14:41:09Z"
     },
     {
       "id": 26,
@@ -333,12 +333,12 @@
       "subject": "#17 UI: спека-дельта drawer «Ответ исполнителя» (ui-spec.md §4.2/§6)",
       "description": "Привести секцию «Ответ исполнителя» (Task.result) в docs/ui-spec.md к реальному паттерну полей drawer: единый field()-label 12/400 --text-3 вместо 12/500 --text-2, отступы через margin-bottom поля; зафиксировать позицию в renderDrawer (после «Описание», перед «Ждёт»), truthy-проверку пустого result, отсутствие result на карточке, changed-сигнал при polling; сверить §6 с storage-and-tools-spec.md §10. Код не писать.",
       "result": "",
-      "status": "completed",
+      "status": "deleted",
       "priority": "medium",
       "owner": "designer",
       "blocked_by": [],
       "created_at": "2026-11-29T14:21:16Z",
-      "updated_at": "2026-11-29T14:21:16Z"
+      "updated_at": "2026-11-29T14:41:09Z"
     },
     {
       "id": 27,
@@ -365,6 +365,19 @@
       "blocked_by": [],
       "created_at": "2026-11-29T14:26:34Z",
       "updated_at": "2026-11-29T14:26:34Z"
+    },
+    {
+      "id": 29,
+      "project": "taskcraft",
+      "subject": "#2 фаза 4: приёмка result - 13 AC + полный A5 + дефект-гейт",
+      "description": "Team #10, owner tester. A Кр.1-8: cargo test 45/45, probe_mcp PROBE OK 22, CLI-смоук на ВРЕМЕННОМ data-dir: update --result установка/очистка пустой строкой/absent без изменений; get печатает result после description (пустой не печатается); list без изменений; create лишний result игнорируется; старый файл без result -> пустая строка. B Кр.9-10: секция Ответ исполнителя единым field()-паттерном, якоря designer: div.field с .field-label после Описания перед Ждёт; текст p.drawer-desc pre-wrap/anywhere 14/400 1.55 --text без trim/обрезки; label 12/400 --text-3 sentence case mb4, между полями 16px, нового CSS нет; пустой/отсутствующий result без секции и label, без плейсхолдеров; карточка без result; GET /api/tasks содержит result; probe_ui 28 OK; live #14 секция видна, пустой result скрыт; ПОСЕВОВ НЕ ДЕЛАТЬ. C Кр.11-12: build 0, probe зелёные, коммит 7dfcbac локальный без push, git log/status проверочно, status чист. D Кр.13: #14 result непустой (CLI get), итог в journal. E полный A5 + дефект-гейт: title/статусы/prio enum+is-critical/время ДД.ММ.ГГГГ ЧЧ:ММ/focusOnClose/focusBack; Esc при прямом открытии И после чип-навигации Ждёт #N (hidden=true); buttons=0; console 0 errors 0 warnings (TypeError :842 устранён). Регрессия #10 покрывается probe_ui. Доску НЕ останавливать, браузер закрыть. Вердикт PASS/FAIL по каждому критерию с доказательствами - manager.",
+      "result": "",
+      "status": "in_progress",
+      "priority": "high",
+      "owner": "tester",
+      "blocked_by": [],
+      "created_at": "2026-11-29T14:41:43Z",
+      "updated_at": "2026-11-29T14:41:43Z"
     }
   ]
 }
