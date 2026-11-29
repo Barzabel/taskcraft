@@ -74,3 +74,23 @@ A5 drawer (tester): структура по ui-spec:111 PASS (labels, enum-чи�
 
 Фиксы drawer-дефектов tester (developer3, гейт #9): БИСЕКТ — оба ПРЕДСУЩЕСТВУЮЩИЕ (код идентичен в f3cdf4c:842, не регрессия result-фичи). Дефект 1 TypeError contains: ключ selector отсутствовал в маппинге el (wrapper id=selector существует в markup) → blur кнопки селектора кидал TypeError; фикс — selector: $(selector) в маппинге (index.html:230). Дефект 2 Esc после чип-навигации: polling refreshDrawer перерисовывает drawerBody и уничтожает сфокусированный узел → фокус падает на BODY → Esc-обработчик на drawerRoot не получает событие; фикс — сохранение фокуса focusInBody → drawerClose.focus() (index.html:823-826). RED: воспроизведено playwright headless (TypeError :847; после polling Esc не закрывает). GREEN: console 0 errors 0 warnings, фокус сохранён, Esc закрывает, цикл чип-навигации #2→#1→Esc→#2→Esc→close корректен; result-секция приведена к field()-паттерну дельты дизайнера (принята лидером как часть фичи). Регрессия: cargo test 45/45, probe_mcp PROBE OK 22, probe_parallel 10/10, probe_ui UI PROBE OK 28. НЮАНС СБОРКИ: sccache (RUSTC_WRAPPER) вернул stale-объект при изменении include_str! index.html — бинарь не содержал фиксов; пересобрано с пустым RUSTC_WRAPPER + cargo clean -p taskcraft, проверено по отдаваемому HTML. Реальная доска перезапущена исправленным бинарём (PID 24964), HTTP 200, console 0; exe.old удалён; временные данные repro удалены. Коммит фичи amend'нут (ui-spec дельта + фиксы + data); актуальный hash сообщён лидеру и manager.
 
+## 2026-11-29T14:42:00Z — developer3
+
+Фиксация решений лидера по #6 «Human-in-the-loop» (от юзера, передано manager; записал developer3 до старта #6, код/спека пока не пишутся): Q1 transfer → in_progress + owner (колонка В разработке); Q2 галка human_accepted только на completed + auto-reset при уходе из completed; Q3 узкий скоуп, полное редактирование — трекер #2 (v0.2); Q4 CLI-write нет, human_accepted в MCP/CLI read-only, установка только человеком через UI (агент не self-confirm). Отложено юзером (V2): автоподхват менеджером из готово к работе. Спека §11 будет записана developer3 в docs/ при старте #6 ДО кода.
+
+## 2026-11-29T14:42:40Z — developer3
+
+Итог analyst по #6 human-in-the-loop (записал developer3 по поручению manager): delta-спека §11 + ui-spec, 20 бинарных критериев, решения D1–D7 (MCP/CLI read-only по human_accepted, write только через UI), 4 открытых вопроса manager. Решения лидера Q1–Q4 уже внесены записью 2026-11-29T14:42:00Z (transfer→in_progress+owner; галка только completed+auto-reset; узкий скоуп, полное редактирование — трекер #2; CLI-write нет, human_accepted read-only в MCP/CLI, установка только человеком через UI). Отложено юзером (V2): автоподхват менеджером. Полный текст анализа — в description таски трекера.
+
+## 2026-11-29T14:43:32Z — developer3
+
+Финальные тексты §11+ui-spec для #6 готовы (analyst), зафиксированы в трекере; developer3 запишет в docs/ при старте #6 ДО кода.
+
+## 2026-11-29T14:44:17Z — tester
+
+Приёмка #2 result (tester, team #10): PASS с оговорками. cargo test 45/45, build dev 0, probe_mcp 22, parallel 10/10, probe_ui 28 (--port 7899). CLI-смоук result set/clear/absent/get/list зелёный. Live drawer #14: field()-паттерн, позиция после Описания перед Ждёт, текст=API 748 байт без trim, label 12/400 mb4 --text-3, поле mb16, pre-wrap/anywhere/14/400/21.7px; пустой result без секции; карточка без result; Esc+focusBack; console 0/0 - TypeError устранён. Кр.13 CLI get #14 непустой. Live-гэпы (нет данных, посевы запрещены): Esc после чип-навигации, testing-label, is-critical - покрыты ранними посевами и probe. Кр.12: git status НЕ чист (M JOURNAL.md), HEAD 62292ae ahead 4 без push - коммит журнала за лидером.
+
+## 2026-11-29T14:45:53Z — developer3
+
+ФИНАЛЬНЫЙ ВЕРДИКТ приёмки #2 (Task.result, §10, дельта v0.3): PASS. Основания: tester-фаза #29 completed — PASS по 13 AC (cargo test 45/45, build 0, probe_mcp PROBE OK 22, probe_parallel 10/10, probe_ui UI PROBE OK 28, CLI-смоук set/clear/absent/get/list, live drawer field()-паттерн, console 0/0, TypeError устранён); оговорки tester — live-гэпы (Esc после чип-навигации, testing-label, is-critical) покрыты probe и ранними посевами, плюс Esc после чип-навигации продемонстрирован developer3 на repro-доске (RED→GREEN). Оговорка Кр.12 (git status не чист из-за пост-коммит append'ов журнала) СНЯТА данным acceptance-коммитом по личному разрешению лидера. Коммит фичи 7dfcbac, acceptance-коммит #2 — новый, не amend; без push. Конвейер #2 закрыт; далее #6 (human-in-the-loop) по GO.
+
