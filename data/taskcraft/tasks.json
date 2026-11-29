@@ -486,27 +486,27 @@
       "subject": "Доска: ручной перенос тасок между колонками (как в тимете) — сейчас руками не получается",
       "description": "Запрос юзера 2026-11-29 (доска v0.4): «перенести как в тимете руками в доске не получается». Юзер пытался перенести таску между колонками вручную (как в командной доске тимета) — не работает. Текущее состояние v0.4: смена статуса возможна только кнопкой «Передать в разработку» (backlog→in_progress с обязательным owner); drag&drop карточек между колонками и произвольная ручная смена статуса не реализованы (полное UI-редактирование — backlog v0.2). Скоуп уточнить у юзера/analyst: (а) drag&drop между колонками с валидацией переходов, (б) ручная смена статуса в drawer, (в) перенос в любые колонки vs только разрешённые переходы. Связь: backlog UI-редактирование v0.2, спека docs/ui-spec.md. При реализации: write-маршруты строго по §11-паттерну (security 415/403, strict payload, без мутации при отказе), human_accepted auto-reset при уходе из completed сохранять.",
       "result": "",
-      "status": "backlog",
+      "status": "refinement",
       "priority": "medium",
       "human_accepted": false,
-      "owner": null,
+      "owner": "analyst",
       "blocked_by": [],
       "created_at": "2026-11-29T20:33:58Z",
-      "updated_at": "2026-11-29T20:33:58Z"
+      "updated_at": "2026-11-29T21:15:09Z"
     },
     {
       "id": 36,
       "project": "taskcraft",
       "subject": "Доска: кнопка/чекбокс «Подтверждено человеком» — оформить красивее",
-      "description": "Запрос юзера 2026-11-29 (доска v0.4): «кнопка подтвердить не оч красивая». UI-полировка контрола человеческой приёмки в drawer completed-таски (чекбокс «Подтверждено человеком») и бейджа «подтверждено человеком» на карточке. Функциональность принята (PASS 20/20, AC 14) — менять поведение НЕЛЬЗЯ: установка/снятие только на completed, персистентность, auto-reset при уходе из completed, keyboard-контракт v0.4. Скоуп: визуальное оформление (стиль чекбокса/кнопки, бейдж, состояния hover/focus/disabled) — designer по ui-spec, реализация developer, регрессия probe_ui + браузер. Тексты финальны (§8) — правки формулировок только через юзера.",
+      "description": "Запрос юзера 2026-11-29 (доска v0.4): «кнопка подтвердить не оч красивая». UI-полировка контрола человеческой приёмки в drawer completed-таски (чекбокс «Подтверждено человеком») и бейджа «подтверждено человеком» на карточке. Функциональность принята (PASS 20/20, AC 14) — менять поведение НЕЛЬЗЯ: установка/снятие только на completed, персистентность, auto-reset при уходе из completed, keyboard-контракт v0.4. Скоуп: визуальное оформление (стиль чекбокса/кнопки, бейдж, состояния hover/focus/disabled) — designer по ui-spec, реализация developer, регрессия probe_ui + браузер. Тексты финальны (§8) — правки формулировок только через юзера. СПЕКА ГОТОВА (designer2, ernie free, 2026-11-30): C:\\Users\\109\\.qwen\\product-teams\\taskcraft\\ui-spec-36-accept-polish.md — кастомный чекбокс 18px .accept-box (галочка inline SVG, hover/focus-visible/disabled, prefers-reduced-motion), бейдж «печать» transparent+border --text-2; поведение/тексты/DOM-порядок/submitAccept НЕ менять; регрессия probe_ui + браузер. Реализация: developer-free (после smoke-check), sccache-питфаль include_str! учесть.",
       "result": "",
-      "status": "refinement",
+      "status": "pending",
       "priority": "medium",
       "human_accepted": false,
-      "owner": "designer2",
+      "owner": "developer-free",
       "blocked_by": [],
       "created_at": "2026-11-29T20:33:58Z",
-      "updated_at": "2026-11-29T21:13:10Z"
+      "updated_at": "2026-11-29T21:15:09Z"
     },
     {
       "id": 37,
@@ -629,20 +629,20 @@
       "project": "taskcraft",
       "subject": "[BUS] Спека шины v0.5: транспорт, идентичность, claim-контракт, доставка событий",
       "description": "Спроектировать шину taskcraft v0.5 под umbrella #42 ДО кода. Зафиксировать в docs/bus-spec.md: (1) транспорт — stdio-first (обоснование: работает у независимых процессов, доказано пробой) + второй режим mcp --listen 127.0.0.1:<port> как задел, decision-таблица плюсов/минусов; (2) модель идентичности агента (role, agent_id, claimed_by, claimed_at, lease) и key order в tasks.json; (3) claim-контракт: task_claim (pending→in_progress + claimed_by, отказ если уже claimed), task_next (выбрать следующую доступную задачу с учётом blocked_by), task_release (снять claim, вернуть в pending); точные тексты ошибок в стиле §2; (4) доставка: task_wait(project, agent, timeout_ms) long-poll, правило таймаута; (5) новый тул-сюрфейс: полный список инструментов и НОВОЕ число (было 8); (6) обратная совместимость старых tasks.json (serde default), влияние на MCP/CLI/UI/API; (7) обновление storage-and-tools-spec.md дельтой §12. Файлы пишет лидер по тексту analyst (read-only). Полный анализ: C:\\Users\\109\\.qwen\\product-teams\\taskcraft\\bus-analysis.md. Решения по вопросам (юзер делегировал лидеру 2026-11-30, приняты по рекомендации analyst'а): Q1 stdio-first, демон вторым шагом; Q2 (а) собственный лёгкий python MCP-раннер для POC (headless Qwen/внешние CLI — позже); Q3 свободный атомарный claim + опция «только после назначения owner» флагом; Q4 long-poll task_wait; Q5 комментарии append-only (правка = новый комментарий); Q6 lease 10 мин по умолчанию; Q7 только localhost, один data-dir.\nAC: 1) docs/bus-spec.md существует и содержит 7 разделов; 2) явно названо новое число MCP-инструментов и полный список; 3) claim/release/next/wait — таблица «состояние до → после → код ошибки»; 4) зафиксирован key order Task с новыми полями; 5) раздел «обратная совместимость: старый tasks.json без новых полей читается»; 6) дельта §12 в storage-and-tools-spec.md до начала кодирования.",
-      "result": "",
-      "status": "in_progress",
+      "result": "Спека сдана analyst (particle-1:free) 2026-11-30 и зафиксирована лидером: docs/bus-spec.md (7 разделов + журнал решений Д12–Д20, опечатка health-чек исправлена) + дельта §12 в docs/storage-and-tools-spec.md, коммит локальный без push. Д20 (все три claim-поля одной миграцией в T2) утверждён лидером, #46 дополнена. AC 1–6 выполнены: 7 разделов; число инструментов 15 + полный список (§5.1); таблицы до→после→ошибка (§3.1–3.4); key order (§2.3); обратная совместимость (§6); дельта §12 до кода.",
+      "status": "completed",
       "priority": "medium",
       "human_accepted": false,
       "owner": "analyst",
       "blocked_by": [],
       "created_at": "2026-11-29T21:12:35Z",
-      "updated_at": "2026-11-29T21:12:35Z"
+      "updated_at": "2026-11-29T21:15:09Z"
     },
     {
       "id": 46,
       "project": "taskcraft",
       "subject": "[BUS] claim/next/release: атомарный захват задач агентом (store + MCP + CLI)",
-      "description": "Реализовать по §12: поля Task claimed_by: Option<String>, claimed_at: Option<String> (serde default, key order после owner), методы store task_claim(project,id,agent)/task_release/task_next(project,agent,role?) — все под существующим локом каталога, одна атомарная запись; правила: claim только из pending; повторный claim тем же агентом — no-op без смены updated_at; claim чужой задачи → «task #N already claimed by '<agent>'»; release снимает claimed_*, возвращает pending; task_next пропускает задачи с непустым blocked_by и claimed_*. MCP: 3 новых инструмента с inputSchema и doc-комментариями; CLI: task claim/release/next с флагами --agent; обновить probe_mcp.py (ожидаемое число инструментов) и README. Тесты: race двух claim (один успех, один отказ), no-op, release, next с blocked_by, старый файл без полей. Спека: docs/bus-spec.md + bus-analysis.md (путь в T1).\nAC: 1) cargo build --release = 0, cargo test зелёные + ≥6 новых тестов; 2) 2 одновременных claim одной задачи → ровно 1 успех, второй получает точный текст ошибки, tasks.json валиден; 3) task_next не отдаёт задачу с непустым blocked_by и уже claimed; 4) release возвращает pending и чистит оба поля; 5) старый tasks.json без claimed_* читается без ошибок; 6) probe_mcp PROBE OK с новым числом, probe_parallel PARALLEL OK; 7) README/спека содержат CLI-примеры; 8) коммит локальный без push.",
+      "description": "Реализовать по §12: поля Task claimed_by: Option<String>, claimed_at: Option<String> (serde default, key order после owner), методы store task_claim(project,id,agent)/task_release/task_next(project,agent,role?) — все под существующим локом каталога, одна атомарная запись; правила: claim только из pending; повторный claim тем же агентом — no-op без смены updated_at; claim чужой задачи → «task #N already claimed by '<agent>'»; release снимает claimed_*, возвращает pending; task_next пропускает задачи с непустым blocked_by и claimed_*. MCP: 3 новых инструмента с inputSchema и doc-комментариями; CLI: task claim/release/next с флагами --agent; обновить probe_mcp.py (ожидаемое число инструментов) и README. Тесты: race двух claim (один успех, один отказ), no-op, release, next с blocked_by, старый файл без полей. Спека: docs/bus-spec.md + bus-analysis.md (путь в T1).\nAC: 1) cargo build --release = 0, cargo test зелёные + ≥6 новых тестов; 2) 2 одновременных claim одной задачи → ровно 1 успех, второй получает точный текст ошибки, tasks.json валиден; 3) task_next не отдаёт задачу с непустым blocked_by и уже claimed; 4) release возвращает pending и чистит оба поля; 5) старый tasks.json без claimed_* читается без ошибок; 6) probe_mcp PROBE OK с новым числом, probe_parallel PARALLEL OK; 7) README/спека содержат CLI-примеры; 8) коммит локальный без push. ДОПОЛНЕНИЕ ЛИДЕРА (Д20 утверждён 2026-11-30): ввести ВСЕ ТРИ поля claimed_by, claimed_at, lease_until одной миграцией в этой таске (key order по bus-spec §2.3); lease_ttl-логика истечения и heartbeat — в T6 (#50), но поле lease_until и его запись при claim (now+lease_ttl, дефолт 10 мин) — здесь. Источник правды: docs/bus-spec.md (§2, §3.1, §6) + дельта §12 storage-and-tools-spec.md. probe_mcp после этой таски = 11 инструментов (точный список).",
       "result": "",
       "status": "pending",
       "priority": "medium",
@@ -652,7 +652,7 @@
         45
       ],
       "created_at": "2026-11-29T21:12:35Z",
-      "updated_at": "2026-11-29T21:12:35Z"
+      "updated_at": "2026-11-29T21:15:09Z"
     },
     {
       "id": 47,
