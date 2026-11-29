@@ -180,7 +180,8 @@ def json_body(body):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--exe", default=str(DEFAULT_EXE))
-    ap.add_argument("--port", type=int, default=7879)
+    ap.add_argument("--port", type=int, default=7878,
+                    help="TCP port (default 7878; conflicts with live board — use --port <other> for parallel runs; write requests only accepted when server listens on 7878, see #59)")
     ap.add_argument("--keep-data", action="store_true")
     a = ap.parse_args()
 
