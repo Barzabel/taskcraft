@@ -499,14 +499,14 @@
       "project": "taskcraft",
       "subject": "Доска: кнопка/чекбокс «Подтверждено человеком» — оформить красивее",
       "description": "Запрос юзера 2026-11-29 (доска v0.4): «кнопка подтвердить не оч красивая». UI-полировка контрола человеческой приёмки в drawer completed-таски (чекбокс «Подтверждено человеком») и бейджа «подтверждено человеком» на карточке. Функциональность принята (PASS 20/20, AC 14) — менять поведение НЕЛЬЗЯ: установка/снятие только на completed, персистентность, auto-reset при уходе из completed, keyboard-контракт v0.4. Скоуп: визуальное оформление (стиль чекбокса/кнопки, бейдж, состояния hover/focus/disabled) — designer по ui-spec, реализация developer, регрессия probe_ui + браузер. Тексты финальны (§8) — правки формулировок только через юзера. СПЕКА ГОТОВА (designer2, ernie free, 2026-11-30): C:\\Users\\109\\.qwen\\product-teams\\taskcraft\\ui-spec-36-accept-polish.md — кастомный чекбокс 18px .accept-box (галочка inline SVG, hover/focus-visible/disabled, prefers-reduced-motion), бейдж «печать» transparent+border --text-2; поведение/тексты/DOM-порядок/submitAccept НЕ менять; регрессия probe_ui + браузер. Реализация: developer-free (после smoke-check), sccache-питфаль include_str! учесть.",
-      "result": "",
+      "result": "UI #36 accept-control polish implemented by developer-free (nemotron free). Code commit 2912243 (local, no push): custom 18px checkbox .accept-box + badge transparent+border per ui-spec-36-accept-polish.md; behavior/texts/DOM unchanged. probe_ui 78/78 PASS, spec section 5 regressions PASS. Independent browser acceptance scheduled in tester2 pass 2.",
       "status": "completed",
       "priority": "medium",
       "human_accepted": false,
       "owner": "developer-free",
       "blocked_by": [],
       "created_at": "2026-11-29T20:33:58Z",
-      "updated_at": "2026-11-29T21:23:29Z"
+      "updated_at": "2026-11-29T21:23:46Z"
     },
     {
       "id": 37,
