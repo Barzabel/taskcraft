@@ -1,0 +1,1011 @@
+//! Per-project file storage per docs/storage-and-tools-spec.md (утверждена лидером).
+//!
+//! Layout: `<data-root>\<project>\{project.json, tasks.json, JOURNAL.md}`.
+//! UTF-8 without BOM, LF, 2-space indent, trailing newline. Writes go under a
+//! `tasks.json.lock` directory lock; `tasks.json` is replaced atomically
+//! (tmp + rename), readers never lock. JOURNAL.md is append-only Markdown.
+
+use std::fmt;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use chrono::{SecondsFormat, Utc};
+use serde::{Deserialize, Serialize};
+
+pub const ALLOWED_STATUSES: &str =
+    "backlog, refinement, pending, in_progress, blocked, completed, deleted";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Status {
+    Backlog,
+    Refinement,
+    Pending,
+    InProgress,
+    Blocked,
+    Completed,
+    Deleted,
+}
+
+impl Status {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Status::Backlog => "backlog",
+            Status::Refinement => "refinement",
+            Status::Pending => "pending",
+            Status::InProgress => "in_progress",
+            Status::Blocked => "blocked",
+            Status::Completed => "completed",
+            Status::Deleted => "deleted",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Status> {
+        match s {
+            "backlog" => Ok(Status::Backlog),
+            "refinement" => Ok(Status::Refinement),
+            "pending" => Ok(Status::Pending),
+            "in_progress" => Ok(Status::InProgress),
+            "blocked" => Ok(Status::Blocked),
+            "completed" => Ok(Status::Completed),
+            "deleted" => Ok(Status::Deleted),
+            _ => Err(StoreError::InvalidStatus(s.to_string())),
+        }
+    }
+}
+
+impl fmt::Display for Status {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProjectMeta {
+    pub name: String,
+    pub created_at: String,
+}
+
+/// Task as stored in tasks.json (key order is part of the file format).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Task {
+    pub id: u64,
+    pub project: String,
+    pub subject: String,
+    pub description: String,
+    pub status: Status,
+    pub owner: Option<String>,
+    pub blocked_by: Vec<u64>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// Task as returned by MCP/UI: stored fields plus computed `blocks`.
+#[derive(Debug, Clone, Serialize)]
+pub struct TaskView {
+    #[serde(flatten)]
+    pub task: Task,
+    pub blocks: Vec<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JournalEntry {
+    pub ts: String,
+    pub author: Option<String>,
+    pub text: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct TasksFile {
+    project: String,
+    next_id: u64,
+    tasks: Vec<Task>,
+}
+
+#[derive(Debug)]
+pub enum StoreError {
+    ProjectNotFound(String),
+    ProjectExists(String),
+    InvalidProjectName(String),
+    TaskNotFound(u64, String),
+    EmptySubject,
+    InvalidStatus(String),
+    DeletedOnCreate,
+    BlockedByNotFound(u64, String),
+    BlockedByDeleted(u64),
+    SelfBlock(u64),
+    /// Prebuilt message: `corrupt file: <path> — <parse error>`.
+    Corrupt(String),
+    /// Project dir display path; message ends with a backslash per spec.
+    Busy(String),
+    EmptyJournalText,
+    Io(std::io::Error),
+}
+
+impl fmt::Display for StoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            StoreError::ProjectNotFound(n) => write!(f, "project not found: '{n}'"),
+            StoreError::ProjectExists(n) => write!(f, "project already exists: '{n}'"),
+            StoreError::InvalidProjectName(r) => write!(f, "invalid project name: {r}"),
+            StoreError::TaskNotFound(id, p) => {
+                write!(f, "task not found: #{id} in project '{p}'")
+            }
+            StoreError::EmptySubject => write!(f, "task subject must not be empty"),
+            StoreError::InvalidStatus(v) => {
+                write!(f, "invalid status: '{v}' (allowed: {ALLOWED_STATUSES})")
+            }
+            StoreError::DeletedOnCreate => write!(f, "invalid status for create: 'deleted'"),
+            StoreError::BlockedByNotFound(id, p) => write!(
+                f,
+                "invalid blocked_by: task #{id} not found in project '{p}'"
+            ),
+            StoreError::BlockedByDeleted(id) => {
+                write!(f, "invalid blocked_by: task #{id} is deleted")
+            }
+            StoreError::SelfBlock(id) => write!(f, "task #{id} cannot block itself"),
+            StoreError::Corrupt(msg) => write!(f, "{msg}"),
+            StoreError::Busy(dir) => write!(f, "storage busy: lock timeout in {dir}\\"),
+            StoreError::EmptyJournalText => write!(f, "journal text must not be empty"),
+            StoreError::Io(e) => write!(f, "io error: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for StoreError {}
+
+impl From<std::io::Error> for StoreError {
+    fn from(e: std::io::Error) -> Self {
+        StoreError::Io(e)
+    }
+}
+
+pub type Result<T> = std::result::Result<T, StoreError>;
+
+fn now() -> String {
+    Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true)
+}
+
+fn corrupt(path: &Path, e: impl fmt::Display) -> StoreError {
+    StoreError::Corrupt(format!("corrupt file: {} — {e}", path.display()))
+}
+
+/// IO error with operation + path context (diagnostics for Windows races).
+fn io_op(op: &str, path: &Path, e: std::io::Error) -> StoreError {
+    StoreError::Io(std::io::Error::new(
+        e.kind(),
+        format!("{op} {}: {e}", path.display()),
+    ))
+}
+
+pub fn validate_project_name(name: &str) -> Result<()> {
+    let reason = if name.is_empty() {
+        Some("must not be empty")
+    } else if name.len() > 100 {
+        Some("must be at most 100 characters")
+    } else if name == "." || name == ".." {
+        Some("must not be '.' or '..'")
+    } else if name.ends_with('.') || name.ends_with(' ') {
+        Some("must not end with a dot or space")
+    } else if name
+        .chars()
+        .any(|c| c.is_control() || "\\/:*?\"<>|".contains(c))
+    {
+        Some("must not contain \\ / : * ? \" < > | or control characters")
+    } else {
+        None
+    };
+    match reason {
+        Some(r) => Err(StoreError::InvalidProjectName(r.to_string())),
+        None => Ok(()),
+    }
+}
+
+/// Directory lock: `tasks.json.lock` via create_new, retry every 20 ms up to
+/// 5 s; a lock older than 10 s is considered broken and removed.
+struct ProjectLock {
+    path: PathBuf,
+}
+
+impl Drop for ProjectLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn acquire_lock(dir: &Path) -> Result<ProjectLock> {
+    let path = dir.join("tasks.json.lock");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(mut f) => {
+                let _ = writeln!(f, "pid={} time={}", std::process::id(), now());
+                return Ok(ProjectLock { path });
+            }
+            // Windows: ACCESS_DENIED here is transient — a just-deleted lock
+            // can stay delete-pending while a scanner (e.g. Defender) holds a
+            // handle, and CREATE_NEW on a delete-pending file fails with it.
+            // Treat it like AlreadyExists: retry until the deadline.
+            Err(e)
+                if e.kind() == std::io::ErrorKind::AlreadyExists
+                    || e.kind() == std::io::ErrorKind::PermissionDenied =>
+            {
+                if let Ok(meta) = fs::metadata(&path) {
+                    if let Ok(modified) = meta.modified() {
+                        if modified.elapsed().is_ok_and(|age| age > Duration::from_secs(10)) {
+                            let _ = fs::remove_file(&path);
+                            continue;
+                        }
+                    }
+                }
+                if Instant::now() >= deadline {
+                    return Err(StoreError::Busy(dir.display().to_string()));
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => return Err(io_op("lock create", &path, e)),
+        }
+    }
+}
+
+fn write_json_atomic<T: Serialize>(dir: &Path, name: &str, value: &T) -> Result<()> {
+    let mut json = serde_json::to_string_pretty(value).map_err(|e| corrupt(&dir.join(name), e))?;
+    json.push('\n');
+    let tmp = dir.join(format!("{name}.{}.tmp", std::process::id()));
+    let target = dir.join(name);
+    fs::write(&tmp, json).map_err(|e| io_op("write tmp", &tmp, e))?;
+    fs::rename(&tmp, &target).map_err(|e| io_op("rename", &target, e))?;
+    Ok(())
+}
+
+fn normalize_blocked_by(mut ids: Vec<u64>) -> Vec<u64> {
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+#[derive(Debug, Clone)]
+pub struct Store {
+    root: PathBuf,
+}
+
+impl Store {
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self { root: root.into() }
+    }
+
+    fn project_dir(&self, project: &str) -> Result<PathBuf> {
+        validate_project_name(project)?;
+        let dir = self.root.join(project);
+        if !dir.join("project.json").is_file() {
+            return Err(StoreError::ProjectNotFound(project.to_string()));
+        }
+        Ok(dir)
+    }
+
+    pub fn project_list(&self) -> Result<Vec<ProjectMeta>> {
+        let mut out = Vec::new();
+        if !self.root.exists() {
+            return Ok(out);
+        }
+        for entry in fs::read_dir(&self.root)? {
+            let path = entry?.path();
+            let meta_file = path.join("project.json");
+            if meta_file.is_file() {
+                let text = fs::read_to_string(&meta_file)?;
+                let meta: ProjectMeta =
+                    serde_json::from_str(&text).map_err(|e| corrupt(&meta_file, e))?;
+                out.push(meta);
+            }
+        }
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(out)
+    }
+
+    pub fn project_create(&self, name: &str) -> Result<ProjectMeta> {
+        validate_project_name(name)?;
+        fs::create_dir_all(&self.root)?;
+        let dir = self.root.join(name);
+        // Atomic: no exists-check; the loser of a race gets AlreadyExists.
+        match fs::create_dir(&dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Err(StoreError::ProjectExists(name.to_string()));
+            }
+            Err(e) => return Err(StoreError::Io(e)),
+        }
+        let _lock = acquire_lock(&dir)?;
+        let initial = TasksFile {
+            project: name.to_string(),
+            next_id: 1,
+            tasks: Vec::new(),
+        };
+        write_json_atomic(&dir, "tasks.json", &initial)?;
+        let meta = ProjectMeta {
+            name: name.to_string(),
+            created_at: now(),
+        };
+        // project.json is written last: dirs without it are not projects.
+        write_json_atomic(&dir, "project.json", &meta)?;
+        Ok(meta)
+    }
+
+    fn load_tasks(&self, dir: &Path, project: &str) -> Result<TasksFile> {
+        let path = dir.join("tasks.json");
+        let text = fs::read_to_string(&path).map_err(|e| io_op("read", &path, e))?;
+        let mut data: TasksFile =
+            serde_json::from_str(&text).map_err(|e| corrupt(&path, e))?;
+        // The directory name is the truth; the stored `project` is advisory.
+        data.project = project.to_string();
+        for t in &mut data.tasks {
+            t.project = project.to_string();
+        }
+        data.tasks.sort_by_key(|t| t.id);
+        Ok(data)
+    }
+
+    fn validate_blocked_by(
+        &self,
+        data: &TasksFile,
+        ids: &[u64],
+        self_id: Option<u64>,
+        project: &str,
+    ) -> Result<()> {
+        for &id in ids {
+            if self_id == Some(id) {
+                return Err(StoreError::SelfBlock(id));
+            }
+            match data.tasks.iter().find(|t| t.id == id) {
+                None => return Err(StoreError::BlockedByNotFound(id, project.to_string())),
+                Some(t) if t.status == Status::Deleted => {
+                    return Err(StoreError::BlockedByDeleted(id));
+                }
+                Some(_) => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn view(data: &TasksFile, task: &Task) -> TaskView {
+        let mut blocks: Vec<u64> = data
+            .tasks
+            .iter()
+            .filter(|t| t.blocked_by.contains(&task.id))
+            .map(|t| t.id)
+            .collect();
+        blocks.sort_unstable();
+        TaskView {
+            task: task.clone(),
+            blocks,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn task_create(
+        &self,
+        project: &str,
+        subject: &str,
+        description: &str,
+        status: Option<&str>,
+        owner: Option<String>,
+        blocked_by: Option<Vec<u64>>,
+    ) -> Result<TaskView> {
+        if subject.trim().is_empty() {
+            return Err(StoreError::EmptySubject);
+        }
+        let status = match status {
+            None => Status::Pending,
+            Some(s) => Status::parse(s)?,
+        };
+        if status == Status::Deleted {
+            return Err(StoreError::DeletedOnCreate);
+        }
+        let dir = self.project_dir(project)?;
+        let _lock = acquire_lock(&dir)?;
+        let mut data = self.load_tasks(&dir, project)?;
+        let blocked_by = normalize_blocked_by(blocked_by.unwrap_or_default());
+        self.validate_blocked_by(&data, &blocked_by, None, project)?;
+        let ts = now();
+        let task = Task {
+            id: data.next_id,
+            project: project.to_string(),
+            subject: subject.to_string(),
+            description: description.to_string(),
+            status,
+            owner,
+            blocked_by,
+            created_at: ts.clone(),
+            updated_at: ts,
+        };
+        data.next_id += 1;
+        data.tasks.push(task.clone());
+        write_json_atomic(&dir, "tasks.json", &data)?;
+        Ok(Self::view(&data, &task))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn task_update(
+        &self,
+        project: &str,
+        id: u64,
+        subject: Option<&str>,
+        description: Option<&str>,
+        status: Option<&str>,
+        owner: Option<Option<String>>,
+        blocked_by: Option<Vec<u64>>,
+    ) -> Result<TaskView> {
+        if let Some(s) = subject {
+            if s.trim().is_empty() {
+                return Err(StoreError::EmptySubject);
+            }
+        }
+        let new_status = match status {
+            None => None,
+            Some(s) => Some(Status::parse(s)?),
+        };
+        let dir = self.project_dir(project)?;
+        let _lock = acquire_lock(&dir)?;
+        let mut data = self.load_tasks(&dir, project)?;
+        let idx = data
+            .tasks
+            .iter()
+            .position(|t| t.id == id)
+            .ok_or_else(|| StoreError::TaskNotFound(id, project.to_string()))?;
+        let new_blocked_by = blocked_by.map(normalize_blocked_by);
+        if let Some(ids) = &new_blocked_by {
+            self.validate_blocked_by(&data, ids, Some(id), project)?;
+        }
+        let original = data.tasks[idx].clone();
+        let mut updated = original.clone();
+        if let Some(s) = subject {
+            updated.subject = s.to_string();
+        }
+        if let Some(d) = description {
+            updated.description = d.to_string();
+        }
+        if let Some(s) = new_status {
+            updated.status = s;
+        }
+        if let Some(o) = owner {
+            updated.owner = o;
+        }
+        if let Some(ids) = new_blocked_by {
+            updated.blocked_by = ids;
+        }
+        let task_changed = updated != original;
+        // Deleting a task removes its id from every blocked_by in the same write.
+        let mut cleanup_changed = false;
+        if updated.status == Status::Deleted && original.status != Status::Deleted {
+            for t in &mut data.tasks {
+                let before = t.blocked_by.len();
+                t.blocked_by.retain(|&b| b != id);
+                cleanup_changed |= t.blocked_by.len() != before;
+            }
+        }
+        if !task_changed && !cleanup_changed {
+            // No-op: return the task without writing, updated_at untouched.
+            return Ok(Self::view(&data, &original));
+        }
+        if task_changed {
+            updated.updated_at = now();
+        }
+        data.tasks[idx] = updated.clone();
+        write_json_atomic(&dir, "tasks.json", &data)?;
+        Ok(Self::view(&data, &updated))
+    }
+
+    pub fn task_list(
+        &self,
+        project: &str,
+        status: Option<&str>,
+        owner: Option<&str>,
+    ) -> Result<Vec<TaskView>> {
+        let filter = match status {
+            None => None,
+            Some(s) => Some(Status::parse(s)?),
+        };
+        let dir = self.project_dir(project)?;
+        let data = self.load_tasks(&dir, project)?;
+        Ok(data
+            .tasks
+            .iter()
+            .filter(|t| match filter {
+                None => t.status != Status::Deleted,
+                Some(s) => t.status == s,
+            })
+            .filter(|t| match owner {
+                None => true,
+                Some(o) => t.owner.as_deref() == Some(o),
+            })
+            .map(|t| Self::view(&data, t))
+            .collect())
+    }
+
+    pub fn task_get(&self, project: &str, id: u64) -> Result<TaskView> {
+        let dir = self.project_dir(project)?;
+        let data = self.load_tasks(&dir, project)?;
+        let task = data
+            .tasks
+            .iter()
+            .find(|t| t.id == id)
+            .ok_or_else(|| StoreError::TaskNotFound(id, project.to_string()))?;
+        Ok(Self::view(&data, task))
+    }
+
+    pub fn journal_append(
+        &self,
+        project: &str,
+        text: &str,
+        author: Option<&str>,
+    ) -> Result<JournalEntry> {
+        if text.trim().is_empty() {
+            return Err(StoreError::EmptyJournalText);
+        }
+        let dir = self.project_dir(project)?;
+        let _lock = acquire_lock(&dir)?;
+        let path = dir.join("JOURNAL.md");
+        let entry = JournalEntry {
+            ts: now(),
+            author: author.map(str::to_string),
+            text: text.to_string(),
+        };
+        let mut chunk = String::new();
+        if path.exists() {
+            let existing = fs::read(&path)?;
+            if !existing.is_empty() && !existing.ends_with(b"\n") {
+                chunk.push('\n');
+            }
+        }
+        chunk.push_str(&format!("## {}", entry.ts));
+        if let Some(a) = &entry.author {
+            chunk.push_str(&format!(" — {a}"));
+        }
+        chunk.push_str("\n\n");
+        chunk.push_str(&entry.text);
+        chunk.push_str("\n\n");
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .map_err(|e| io_op("journal open", &path, e))?;
+        file.write_all(chunk.as_bytes())
+            .map_err(|e| io_op("journal write", &path, e))?;
+        Ok(entry)
+    }
+
+    pub fn journal_read(&self, project: &str, limit: Option<usize>) -> Result<Vec<JournalEntry>> {
+        let dir = self.project_dir(project)?;
+        let path = dir.join("JOURNAL.md");
+        if !path.exists() {
+            return Ok(Vec::new());
+        }
+        let content = fs::read_to_string(&path)?;
+        let mut entries: Vec<JournalEntry> = Vec::new();
+        let mut current: Option<(String, Option<String>, Vec<String>)> = None;
+        for line in content.lines() {
+            if let Some((ts, author)) = parse_journal_header(line) {
+                if let Some((ts, author, body)) = current.take() {
+                    entries.push(JournalEntry {
+                        ts,
+                        author,
+                        text: body.join("\n").trim_matches('\n').to_string(),
+                    });
+                }
+                current = Some((ts, author, Vec::new()));
+            } else if let Some((_, _, body)) = &mut current {
+                body.push(line.to_string());
+            }
+            // Lines before the first header (file preamble) are ignored.
+        }
+        if let Some((ts, author, body)) = current {
+            entries.push(JournalEntry {
+                ts,
+                author,
+                text: body.join("\n").trim_matches('\n').to_string(),
+            });
+        }
+        if let Some(n) = limit {
+            let skip = entries.len().saturating_sub(n);
+            entries = entries.split_off(skip);
+        }
+        Ok(entries)
+    }
+}
+
+/// `## YYYY-MM-DDTHH:MM:SSZ` optionally followed by ` — author` or ` - author`.
+fn parse_journal_header(line: &str) -> Option<(String, Option<String>)> {
+    let rest = line.strip_prefix("## ")?;
+    if rest.len() < 20 {
+        return None;
+    }
+    let ts = &rest[..20];
+    let b = ts.as_bytes();
+    let digit = |i: usize| b[i].is_ascii_digit();
+    let ok = digit(0)
+        && digit(1)
+        && digit(2)
+        && digit(3)
+        && b[4] == b'-'
+        && digit(5)
+        && digit(6)
+        && b[7] == b'-'
+        && digit(8)
+        && digit(9)
+        && b[10] == b'T'
+        && digit(11)
+        && digit(12)
+        && b[13] == b':'
+        && digit(14)
+        && digit(15)
+        && b[16] == b':'
+        && digit(17)
+        && digit(18)
+        && b[19] == b'Z';
+    if !ok {
+        return None;
+    }
+    let tail = rest[20..].trim_start();
+    let author = tail
+        .strip_prefix('—')
+        .or_else(|| tail.strip_prefix('-'))
+        .map(|a| a.trim().to_string())
+        .filter(|a| !a.is_empty());
+    Some((ts.to_string(), author))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    fn setup() -> (TempDir, Store) {
+        let dir = TempDir::new().unwrap();
+        let store = Store::new(dir.path());
+        (dir, store)
+    }
+
+    fn create_task(store: &Store, p: &str, subject: &str) -> TaskView {
+        store
+            .task_create(p, subject, "", None, None, None)
+            .unwrap()
+    }
+
+    #[test]
+    fn project_create_and_list() {
+        let (_dir, store) = setup();
+        assert!(store.project_list().unwrap().is_empty());
+        store.project_create("beta").unwrap();
+        store.project_create("alpha").unwrap();
+        let names: Vec<_> = store
+            .project_list()
+            .unwrap()
+            .into_iter()
+            .map(|p| p.name)
+            .collect();
+        assert_eq!(names, ["alpha", "beta"]);
+        assert!(matches!(
+            store.project_create("alpha"),
+            Err(StoreError::ProjectExists(_))
+        ));
+    }
+
+    #[test]
+    fn invalid_project_names_rejected() {
+        let (_dir, store) = setup();
+        for name in ["", "..", ".", "a/b", "a\\b", "c:d", "x*", "name.", "a b "] {
+            assert!(
+                matches!(store.project_create(name), Err(StoreError::InvalidProjectName(_))),
+                "name {name:?} should be rejected"
+            );
+        }
+        assert_eq!(
+            StoreError::ProjectNotFound("ghost".into()).to_string(),
+            "project not found: 'ghost'"
+        );
+    }
+
+    #[test]
+    fn task_create_defaults_and_fields() {
+        let (_dir, store) = setup();
+        store.project_create("p").unwrap();
+        let v = store
+            .task_create("p", "Схема хранения", "desc", None, None, None)
+            .unwrap();
+        assert_eq!(v.task.id, 1);
+        assert_eq!(v.task.project, "p");
+        assert_eq!(v.task.subject, "Схема хранения");
+        assert_eq!(v.task.status, Status::Pending);
+        assert_eq!(v.task.owner, None);
+        assert_eq!(v.task.blocked_by, Vec::<u64>::new());
+        assert_eq!(v.blocks, Vec::<u64>::new());
+        assert!(v.task.created_at.ends_with('Z'));
+        let v2 = create_task(&store, "p", "second");
+        assert_eq!(v2.task.id, 2);
+    }
+
+    #[test]
+    fn status_rules() {
+        let (_dir, store) = setup();
+        store.project_create("p").unwrap();
+        for s in ["backlog", "refinement", "pending", "in_progress", "blocked", "completed"] {
+            let v = store
+                .task_create("p", "t", "", Some(s), None, None)
+                .unwrap();
+            assert_eq!(v.task.status.as_str(), s);
+        }
+        assert!(matches!(
+            store.task_create("p", "t", "", Some("deleted"), None, None),
+            Err(StoreError::DeletedOnCreate)
+        ));
+        assert_eq!(
+            store
+                .task_create("p", "t", "", Some("done"), None, None)
+                .unwrap_err()
+                .to_string(),
+            "invalid status: 'done' (allowed: backlog, refinement, pending, in_progress, blocked, completed, deleted)"
+        );
+        assert_eq!(
+            store.task_create("p", "  ", "", None, None, None).unwrap_err().to_string(),
+            "task subject must not be empty"
+        );
+    }
+
+    #[test]
+    fn blocked_by_validation_and_blocks() {
+        let (_dir, store) = setup();
+        store.project_create("p").unwrap();
+        create_task(&store, "p", "a"); // 1
+        create_task(&store, "p", "b"); // 2
+        // sorted + deduped
+        let v = store
+            .task_create("p", "c", "", None, None, Some(vec![2, 1, 2]))
+            .unwrap();
+        assert_eq!(v.task.blocked_by, [1, 2]);
+        assert_eq!(store.task_get("p", 1).unwrap().blocks, [3]);
+        assert_eq!(store.task_get("p", 2).unwrap().blocks, [3]);
+        // self-block
+        assert!(matches!(
+            store.task_update("p", 1, None, None, None, None, Some(vec![1])),
+            Err(StoreError::SelfBlock(1))
+        ));
+        // missing referent
+        assert!(matches!(
+            store.task_create("p", "d", "", None, None, Some(vec![99])),
+            Err(StoreError::BlockedByNotFound(99, _))
+        ));
+        // deleted referent
+        store
+            .task_update("p", 2, None, None, Some("deleted"), None, None)
+            .unwrap();
+        assert!(matches!(
+            store.task_create("p", "e", "", None, None, Some(vec![2])),
+            Err(StoreError::BlockedByDeleted(2))
+        ));
+    }
+
+    #[test]
+    fn delete_cleans_blocked_by_and_hides_from_list() {
+        let (_dir, store) = setup();
+        store.project_create("p").unwrap();
+        create_task(&store, "p", "a"); // 1
+        store
+            .task_create("p", "b", "", None, None, Some(vec![1]))
+            .unwrap(); // 2 blocked_by [1]
+        store
+            .task_update("p", 1, None, None, Some("deleted"), None, None)
+            .unwrap();
+        assert_eq!(store.task_get("p", 2).unwrap().task.blocked_by, Vec::<u64>::new());
+        // deleted hidden by default, visible via task_get and explicit filter
+        let list = store.task_list("p", None, None).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].task.id, 2);
+        assert_eq!(store.task_get("p", 1).unwrap().task.status, Status::Deleted);
+        let deleted = store.task_list("p", Some("deleted"), None).unwrap();
+        assert_eq!(deleted.len(), 1);
+        assert_eq!(deleted[0].task.id, 1);
+        // ids are never reused
+        let v = create_task(&store, "p", "c");
+        assert_eq!(v.task.id, 3);
+    }
+
+    #[test]
+    fn update_semantics() {
+        let (_dir, store) = setup();
+        store.project_create("p").unwrap();
+        store
+            .task_create("p", "t", "d", None, Some("analyst".into()), None)
+            .unwrap();
+        // owner null clears
+        let v = store
+            .task_update("p", 1, None, None, None, Some(None), None)
+            .unwrap();
+        assert_eq!(v.task.owner, None);
+        // description "" clears
+        let v = store
+            .task_update("p", 1, None, Some(""), None, None, None)
+            .unwrap();
+        assert_eq!(v.task.description, "");
+        // no-op: updated_at unchanged, file bytes unchanged
+        let before = fs::read(_dir.path().join("p/tasks.json")).unwrap();
+        let ts_before = store.task_get("p", 1).unwrap().task.updated_at;
+        let v = store.task_update("p", 1, None, None, None, None, None).unwrap();
+        assert_eq!(v.task.updated_at, ts_before);
+        assert_eq!(fs::read(_dir.path().join("p/tasks.json")).unwrap(), before);
+        // missing task
+        assert_eq!(
+            store.task_update("p", 42, Some("x"), None, None, None, None).unwrap_err().to_string(),
+            "task not found: #42 in project 'p'"
+        );
+        // owner filter
+        store
+            .task_update("p", 1, None, None, None, Some(Some("dev".into())), None)
+            .unwrap();
+        create_task(&store, "p", "other");
+        assert_eq!(store.task_list("p", None, Some("dev")).unwrap().len(), 1);
+        assert_eq!(store.task_list("p", None, Some("nobody")).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn journal_markdown_append_and_read() {
+        let (dir, store) = setup();
+        store.project_create("p").unwrap();
+        assert!(store.journal_read("p", None).unwrap().is_empty());
+        store.journal_append("p", "первая запись", Some("analyst")).unwrap();
+        store.journal_append("p", "многострочная\nвторая строка", None).unwrap();
+        store.journal_append("p", "третья", Some("dev")).unwrap();
+        let all = store.journal_read("p", None).unwrap();
+        assert_eq!(all.len(), 3);
+        assert_eq!(all[0].author.as_deref(), Some("analyst"));
+        assert_eq!(all[0].text, "первая запись");
+        assert_eq!(all[1].author, None);
+        assert_eq!(all[1].text, "многострочная\nвторая строка");
+        let last2 = store.journal_read("p", Some(2)).unwrap();
+        assert_eq!(last2[0].text, "многострочная\nвторая строка");
+        assert_eq!(last2[1].text, "третья");
+        // append-only: earlier bytes preserved
+        let path = dir.path().join("p/JOURNAL.md");
+        let prefix = fs::read(&path).unwrap();
+        store.journal_append("p", "четвёртая", None).unwrap();
+        let after = fs::read(&path).unwrap();
+        assert!(after.starts_with(&prefix));
+        let text = String::from_utf8(after).unwrap();
+        assert!(text.contains(" — analyst"));
+        assert!(!text.contains('\r'));
+        assert!(matches!(
+            store.journal_append("p", " ", None),
+            Err(StoreError::EmptyJournalText)
+        ));
+    }
+
+    #[test]
+    fn journal_parser_accepts_dash_and_ignores_preamble() {
+        let (dir, store) = setup();
+        store.project_create("p").unwrap();
+        fs::write(
+            dir.path().join("p/JOURNAL.md"),
+            "# шапка файла\n\n## 2026-11-29T12:00:00Z - dev\n\nтело\n\n## 2026-11-29T12:01:00Z — analyst\n\nещё\n\n",
+        )
+        .unwrap();
+        let entries = store.journal_read("p", None).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].author.as_deref(), Some("dev"));
+        assert_eq!(entries[0].text, "тело");
+        assert_eq!(entries[1].author.as_deref(), Some("analyst"));
+    }
+
+    #[test]
+    fn persistence_and_project_truth() {
+        let (dir, store) = setup();
+        store.project_create("p").unwrap();
+        store
+            .task_create("p", "Задача", "описание", Some("in_progress"), Some("dev".into()), None)
+            .unwrap();
+        store.journal_append("p", "запись", None).unwrap();
+        let reopened = Store::new(dir.path());
+        let v = reopened.task_get("p", 1).unwrap();
+        assert_eq!(v.task.subject, "Задача");
+        assert_eq!(v.task.status, Status::InProgress);
+        assert_eq!(reopened.journal_read("p", None).unwrap().len(), 1);
+        // stored project field is advisory: directory name wins on read
+        let path = dir.path().join("p/tasks.json");
+        let mut data: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        data["tasks"][0]["project"] = serde_json::json!("wrong");
+        fs::write(&path, serde_json::to_string_pretty(&data).unwrap()).unwrap();
+        assert_eq!(reopened.task_get("p", 1).unwrap().task.project, "p");
+    }
+
+    #[test]
+    fn file_format_lf_indent_no_bom() {
+        let (dir, store) = setup();
+        store.project_create("p").unwrap();
+        store.task_create("p", "Кириллица", "", None, None, None).unwrap();
+        let bytes = fs::read(dir.path().join("p/tasks.json")).unwrap();
+        assert_ne!(&bytes[..3], b"\xef\xbb\xbf");
+        let text = String::from_utf8(bytes).unwrap();
+        assert!(!text.contains('\r'));
+        assert!(text.ends_with('\n'));
+        assert!(text.contains("\n  \"next_id\": 2"));
+        assert!(text.contains("\"subject\": \"Кириллица\""));
+        // file key order: project, next_id, tasks; task key order: id, project, subject
+        let file_proj = text.find("\"project\"").unwrap();
+        let next_id = text.find("\"next_id\"").unwrap();
+        let tasks_pos = text.find("\"tasks\"").unwrap();
+        assert!(file_proj < next_id && next_id < tasks_pos);
+        let id_pos = text[tasks_pos..].find("\"id\"").unwrap();
+        let proj_pos = text[tasks_pos..].find("\"project\"").unwrap();
+        let subj_pos = text[tasks_pos..].find("\"subject\"").unwrap();
+        assert!(id_pos < proj_pos && proj_pos < subj_pos);
+    }
+
+    #[test]
+    fn corrupt_tasks_json_error_and_file_untouched() {
+        let (dir, store) = setup();
+        store.project_create("p").unwrap();
+        create_task(&store, "p", "t");
+        let path = dir.path().join("p/tasks.json");
+        let broken = b"{ not json at all".to_vec();
+        fs::write(&path, &broken).unwrap();
+        let err = store.task_list("p", None, None).unwrap_err();
+        assert!(err.to_string().starts_with("corrupt file: "), "{err}");
+        assert!(matches!(
+            store.task_create("p", "x", "", None, None, None),
+            Err(StoreError::Corrupt(_))
+        ));
+        assert_eq!(fs::read(&path).unwrap(), broken);
+    }
+
+    #[test]
+    fn lock_released_after_write_and_busy_timeout() {
+        let (dir, store) = setup();
+        store.project_create("p").unwrap();
+        create_task(&store, "p", "t");
+        assert!(!dir.path().join("p/tasks.json.lock").exists());
+        // a fresh foreign lock makes writes time out with the exact message
+        let lock = dir.path().join("p/tasks.json.lock");
+        fs::write(&lock, "pid=99999 time=now").unwrap();
+        let err = store.task_create("p", "x", "", None, None, None).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!("storage busy: lock timeout in {}\\", dir.path().join("p").display())
+        );
+        fs::remove_file(&lock).unwrap();
+    }
+
+    #[test]
+    fn concurrent_threads_get_unique_ids() {
+        let (dir, store) = setup();
+        store.project_create("p").unwrap();
+        let root = dir.path().to_path_buf();
+        let handles: Vec<_> = (0..8)
+            .map(|i| {
+                let root = root.clone();
+                std::thread::spawn(move || {
+                    Store::new(root)
+                        .task_create("p", &format!("task {i}"), "", None, None, None)
+                        .unwrap()
+                        .task
+                        .id
+                })
+            })
+            .collect();
+        let mut ids: Vec<u64> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, (1..=8).collect::<Vec<u64>>());
+        assert_eq!(store.task_list("p", None, None).unwrap().len(), 8);
+    }
+
+    #[test]
+    fn project_isolation() {
+        let (_dir, store) = setup();
+        store.project_create("a").unwrap();
+        store.project_create("b").unwrap();
+        create_task(&store, "a", "only-a");
+        let b = store.task_list("b", None, None).unwrap();
+        assert!(b.is_empty());
+        assert_eq!(store.task_list("a", None, None).unwrap().len(), 1);
+        assert_eq!(store.project_list().unwrap().len(), 2);
+    }
+}

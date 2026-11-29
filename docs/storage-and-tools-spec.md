@@ -1,0 +1,162 @@
+# taskcraft v0.1 — хранилище, MCP, CLI, API для UI
+
+Утверждено лидером pt-taskcraft 2026-11-29. Потребители: #3 (ядро), #6 (ui), #4/#7 (тестирование). Изменения схемы — только через лидера с обновлением этого файла.
+
+## 0. Журнал решений
+Д1 subject · Д2 JOURNAL.md · Д3 owner · Д4 blocked_by хранится, blocks вычисляется · Д5 статус deleted скрыт · Д6 абсолютный TASKCRAFT_DATA_DIR в README · Д7 lock-файл · Д8 источник правды tasks.json, журнал ведётся только через journal_append · Д9 snake_case (ФИНАЛЬНО, решение лидера 2026-11-29: код уже snake_case, спека целостная; ui-spec.md читается с маппингом) · Д10 data\ коммитится в репозиторий, тесты и probe пишут только во временный каталог · Д11 необязательный status при создании.
+
+## 1. Хранилище
+Корень данных: --data-dir / env TASKCRAFT_DATA_DIR, по умолчанию `data` относительно cwd; для Qwen в README закреплён абсолютный путь (Д6).
+<data-root>\<project>\project.json   { "name": "taskcraft", "created_at": "…" }   — служебный
+<data-root>\<project>\tasks.json     { "project": "taskcraft", "next_id": 4, "tasks": [Task] }
+<data-root>\<project>\JOURNAL.md     append-only Markdown
+Имя проекта: 1–100 символов, без \ / : * ? " < > |, не «.»/«..», без точки и пробела в конце.
+
+Task в файле:
+{ "id": 1, "project": "taskcraft", "subject": "Схема хранения", "description": "", "status": "in_progress", "owner": "analyst", "blocked_by": [2, 3], "created_at": "2026-11-29T12:00:00Z", "updated_at": "2026-11-29T12:00:00Z" }
+owner — null, если не назначен. В ответах MCP и API UI добавляется вычисляемое "blocks": [5, 6].
+
+Правила:
+- id — целое ≥ 1, из next_id, по порядку в проекте, уникален, не переиспользуется никогда (в том числе после удаления).
+- project в задаче справочный; истина — имя каталога, при чтении подменяется им.
+- Поля criteria нет — UI деградирует по своей спеке.
+- blocked_by хранится (истина): id задач того же проекта, сортируются по возрастанию, дубликаты убираются; нельзя ссылаться на себя и на удалённую задачу. blocks — производное (id задач, чьё blocked_by содержит данную), в файл не пишется, вычисляется при чтении. Циклы в v0.1 допускаются.
+- При переводе задачи в deleted её id удаляется из blocked_by всех задач проекта той же записью.
+- status — 7 значений; перевод любой → любой, без state-machine, только через CLI/MCP:
+  backlog — идея, не готова к проработке | колонка «Бэклог»
+  refinement — уточняется | «В проработке»
+  pending — готова к взятию | «Очередь»
+  in_progress — в работе | «В работе»
+  blocked — явно заблокирована | «Заблокированы»
+  completed — готово | «Готово»
+  deleted — удалена: в task_list нет, в UI не показывается, task_get возвращает
+- При создании status — любой из 6, кроме deleted; по умолчанию pending (Д11).
+- Время — RFC 3339 UTC с точностью до секунды: YYYY-MM-DDTHH:MM:SSZ. created_at — при создании; updated_at — при последнем фактическом изменении (no-op обновление не меняет).
+- Формат файлов: UTF-8 без BOM, LF, отступ 2 пробела, порядок ключей постоянный, задачи по возрастанию id, пустая строка в конце.
+
+Git (Д10): каталог data\ коммитится в репозиторий taskcraft локальными коммитами без push. .gitignore — /target и служебные файлы data/**/*.lock, data/**/*.tmp. .gitattributes — `*.json text eol=lf`, `*.md text eol=lf`. Юнит-тесты и probe пишут только во временный каталог и никогда — в data\ репозитория.
+
+JOURNAL.md — инструмент только дополняет файл, никогда не переписывает. Запись = строка `## <YYYY-MM-DDTHH:MM:SSZ>` с необязательным ` — <author>` (парсер принимает тире и дефис), пустая строка, тело (в том числе многострочное), пустая строка. Тело читается до следующей такой строки; строки до первой записи (шапка файла) игнорируются. Чтение — в порядке файла, limit = последние N. Изменения задач в журнал автоматически не пишутся (Д8).
+
+Целостность и параллельная запись (Д7):
+- Любая запись идёт под блокировкой каталога проекта: tasks.json.lock создаётся через create_new (внутри pid и время), повторы через 20 мс до 5 с; блокировка старше 10 с считается битой и удаляется (числа — умолчания). Таймаут → `storage busy: lock timeout in data\<project>\`. Блокировка снимается в конце записи, в том числе при ошибке.
+- Читатели блокировку не берут: tasks.json пишется во временный файл в том же каталоге (tasks.json.<pid>.tmp), flush, rename поверх целевого — читатель видит либо старое, либо новое состояние.
+- Ошибка разбора tasks.json → инструменты возвращают ошибку, файл не трогается.
+- Каталог проекта создаётся атомарно (create_dir без проверки exists) — при гонке второй вызов получает `project already exists`; project.json пишется последним, каталоги без него в project_list не попадают.
+
+## 2. MCP (stdio, newline-delimited JSON-RPC; stdout — только протокол, логи в stderr)
+initialize → protocolVersion, capabilities.tools, serverInfo.name = "taskcraft". tools/list → ровно 8 инструментов с inputSchema.
+Успех: isError false, structuredContent = значение, content[0].text = тот же JSON. Ошибка домена: isError true, text = сообщение по шаблонам ниже. Неизвестный инструмент или аргументы не по схеме → JSON-RPC error (invalid params, −32602).
+Типы: Project = {name, created_at}; Task — как в п.1 + blocks; JournalEntry = {ts, author, text}.
+
+1. project_list: {} → Project[]
+2. project_create: {name} → Project
+3. task_create: {project, subject, description?, status?, owner?, blocked_by?} → Task. Умолчания: description "", status "pending", owner null, blocked_by []
+4. task_update: {project, id, subject?, description?, status?, owner?, blocked_by?} → Task
+5. task_list: {project, status?, owner?} → Task[] по возрастанию id
+6. task_get: {project, id} → Task (в том числе deleted)
+7. journal_append: {project, text, author?} → JournalEntry (ровно одна запись дописана)
+8. journal_read: {project, limit?} → JournalEntry[] (пустой журнал → [])
+
+task_update: отсутствующее поле = без изменений; owner null = снять; description "" = очистить; blocked_by = замена списка целиком; нет изменений → задача возвращается без записи.
+task_list: по умолчанию без deleted; явный status "deleted" возвращает только удалённые.
+
+Ошибки (isError):
+- `project not found: '<name>'`
+- `project already exists: '<name>'`
+- `invalid project name: <причина>`
+- `task not found: #<id> in project '<name>'`
+- `task subject must not be empty`
+- `invalid status: '<v>' (allowed: backlog, refinement, pending, in_progress, blocked, completed, deleted)`
+- `invalid status for create: 'deleted'`
+- `invalid blocked_by: task #<id> not found in project '<name>'`
+- `invalid blocked_by: task #<id> is deleted`
+- `task #<id> cannot block itself`
+- `corrupt file: data\<project>\tasks.json — <ошибка разбора>`
+- `storage busy: lock timeout in data\<project>\`
+- `journal text must not be empty`; `invalid limit: <n>`
+
+## 3. CLI
+taskcraft-cli mcp
+taskcraft-cli project list
+taskcraft-cli project create <name>
+taskcraft-cli task create <project> <subject> [--status <st>] [--description <text>] [--owner <name>] [--blocked-by <id,id>]
+taskcraft-cli task update <project> <id> [--subject <text>] [--description <text>] [--status <st>] [--owner <name>] [--blocked-by <id,id>]
+taskcraft-cli task list <project> [--status <st>] [--owner <name>]
+taskcraft-cli task get <project> <id>
+taskcraft-cli journal append <project> <text> [--author <name>]
+taskcraft-cli journal read <project> [--limit <N>]
+Глобально --data-dir <path> (env TASKCRAFT_DATA_DIR). Вывод — в stdout (`#<id> [<status>] <subject>` + owner, если есть), ошибки — в stderr с кодом ≠ 0; в режиме mcp на stdout только протокол.
+
+## 4. API для ui (#6)
+- GET /api/projects → 200 [{"name","created_at","task_count"}], task_count без deleted.
+- GET /api/tasks?project=<name> → 200 {"project":"<name>","tasks":[Task]} без deleted; 404 {"error":"project not found: '<name>'"}; 500 {"error":"<текст ошибки чтения tasks.json>"} (уходит в баннер по docs\ui-spec.md). Поля skipped нет.
+- 6 колонок прямо по status; blocks добавляет сервер. Слушает только 127.0.0.1 и печатает URL; порт — фиксированный по умолчанию + --port; всё, кроме GET, → 405; внешних ресурсов нет (HTML/JS/CSS вшиты в бинарник).
+- docs\ui-spec.md читать с маппингом на эту схему: blockedBy → blocked_by, createdAt/updatedAt → created_at/updated_at; в подсказке пустого состояния команда `taskcraft-cli project create <name>`.
+
+## 5. README
+Блок mcpServers для Qwen:
+{
+  "mcpServers": {
+    "taskcraft": {
+      "command": "<absolute path to>/target/release/taskcraft-cli.exe",
+      "args": ["mcp"],
+      "env": { "TASKCRAFT_DATA_DIR": "<absolute path to>/data" }
+    }
+  }
+}
+Плюс: команда сборки (cargo build --release), точные команды запуска probe и проверки параллельной записи, примеры CLI. Сам конфиг Qwen не править — только пример. Probe сам подставляет временный TASKCRAFT_DATA_DIR и не зависит от переменной окружения.
+
+## 6. Критерии приёмки
+Критерии из ТЗ — «Done when»:
+1. Build: cargo build --release в корне репозитория → код 0, существует target\release\taskcraft-cli.exe (--version → taskcraft-cli 0.1.0).
+2. Test: cargo test → код 0, все test result ok, failed 0; есть юнит-тесты хранилища и MCP-обработчиков каждого из 8 инструментов.
+3. Probe: точная команда от разработчика (в README) → код 0 и PROBE OK: initialize → tools/list ровно 8 → task_create возвращает id → task_list содержит id с тем же subject.
+4. Персистентность: данные переживают перезапуск процесса (повторный запуск с тем же TASKCRAFT_DATA_DIR возвращает задачу первого запуска); tasks.json и JOURNAL.md читаются без инструмента — в Блокноте как UTF-8 текст без искажений.
+5. README: блок mcpServers — валидный JSON, command существует после сборки, args ["mcp"], env.TASKCRAFT_DATA_DIR абсолютный.
+6. UI: taskcraft-cli ui слушает 127.0.0.1, доска показывает реальные задачи из data\<project>\tasks.json, 6 колонок-статусов.
+
+Расширенные проверки (обязательные):
+Р.1 Параллельная запись: 2 процесса сервера, по 5 одновременных task_create → ровно 10 задач с уникальными id, ни одной ошибки; 10 повторов подряд. Команда — в README.
+Р.2 Кириллица в probe: задача с кириллическим subject и description — точное равенство строк в ответах task_create → task_get → task_list; кириллическая запись журнала дописана и прочитана без искажений.
+Р.3 UTF-8 bytes: probe принимает stdin/stdout сервера как bytes и декодирует UTF-8 явно (текст по умолчанию на машине декодится в cp1251); файлы данных декодируются строгим UTF-8, без BOM (первые 3 байта ≠ EF BB BF), кириллица побайтно равна введённой. Assert'ы — внутри probe.
+Р.4 Чистота stdout и завершение: каждая строка stdout сервера за сессию — JSON-RPC, логи только в stderr; после EOF на stdin процесс выходит с кодом 0 не дольше 5 с, висящих taskcraft-cli.exe нет.
+Р.5 Изоляция проектов: задача проекта A не видна в task list проекта B; project list возвращает оба.
+Р.6 Независимость от cwd: одинаковый project list при запуске сервера из двух разных каталогов с примером из README.
+Р.7 Битый tasks.json: инструменты возвращают ошибку, файл остаётся байт-в-байт прежним (тест с хэшем до/после).
+Р.8 Чистота репозитория: после тестов и probe git status --porcelain не показывает изменений в data\; ≥ 1 локальный коммит, git remote -v пуст, /target в .gitignore, *.lock и *.tmp не попадают в коммит.
+Р.9 UI-детали: в netstat только 127.0.0.1:<порт>; не-GET → 405; задача, созданная при открытом UI через CLI/MCP, видна на доске ≤ 6 с; внешних хостов в HTML/JS/CSS нет.
+
+## 7. Порядок работ
+store (схема из п.1) → mcp и cli (п.2–3, README, probe) → ui (п.4). Тестирование #4 — после mcp/cli, #7 — после ui.
+
+## 8. Импорт задач (ПОСЛЕ v0.1 — отдельная таска, в скоуп #3/#6 НЕ входит)
+Решения лидера 2026-11-29: (а) после v0.1; (б) отдельная таска разработчику после приёмки Кр.1–6; (в) умолчание backlog; (г) пропуск дубликатов по subject; (д) --markdown-экспорт — да.
+Команда: taskcraft-cli task import <project> <file> [--status <st>] [--owner <name>] [--dry-run] [--no-skip-duplicates]. Вместо файла `-` — stdin как UTF-8 байты (на Windows для кириллицы надёжен только файл: конвейер PowerShell калечит кодировку).
+Формат — Markdown-чеклист, UTF-8 (строго, ошибка с позицией байта; BOM в начале допускается; CRLF/LF):
+# Заголовки игнорируются
+- [ ] Короткая формулировка задачи
+    Описание: строки с отступом переносятся в description как есть.
+- Вторая задача
+Разбор:
+- Задача начинается строкой `- ` без отступа. Префикс чекбокса `- [ ]` / `- [x]` допускается и отбрасывается; статус задаёт только --status.
+- Description — блок строк с отступом сразу после строки задачи; общий отступ снимается, форматирование внутри сохраняется. Если блока нет — "".
+- Заголовки `#` и пустые строки игнорируются. Любая другая строка без отступа вне задачи — ошибка с номером строки (забытое описание не должно теряться молча).
+Правила:
+- Умолчания: status = backlog (импорт — посев backlog'а), owner = null, blocked_by = [].
+- Повтор: задача с тем же subject (точное совпадение), не удалённая, уже есть в проекте → пропускается со ссылкой на её id; --no-skip-duplicates отключает.
+- Всё или ничего: сначала разбор и проверки, при любой ошибке ничего не пишется. Затем одна блокировка каталога (Д7) и одна атомарная запись — все задачи получают подряд идущие id.
+- Импортированные задачи — обычные задачи: те же проверки, что в task_create; created_at / updated_at = время импорта. Зависимости задаются после импорта через task_update.
+- Вывод при успехе: `imported 25 tasks: #12–#36` и список пропущенных, код 0. При ошибке: stderr `import failed: line 17: <причина>`, код ≠ 0. --dry-run печатает то же без записи.
+- Экспорт в тот же формат: `taskcraft-cli task list <project> [--status <st>] --markdown` — цикл «выгрузил → правил в редакторе → импортировал новое».
+- MCP не меняется: остаётся 8 инструментов; агент без shell создаёт задачи последовательными task_create.
+Проверки приёмки: (1) импорт файла из 25 пунктов → 25 задач с подряд идущими id, одна запись в tasks.json; (2) повторный импорт того же файла → 0 создано, 25 пропущено; (3) файл с ошибкой в строке 17 → код ≠ 0, tasks.json байт-в-байт прежний; (4) кириллица в subject и description без искажений; (5) --dry-run не меняет файлы.
+
+### 8.1. Решения лидера по граничным вопросам (2026-11-29, приняты рекомендации аналитика целиком)
+1. Границы description: блок закрывается ТОЛЬКО непустой строкой без отступа; пустые строки внутри блока сохраняются, хвостовые отсекаются; строка с отступом вне блока → ошибка `line N`.
+2. Блокировка: разбор/синтаксис — до захвата; чтение tasks.json + проверка повторов + выделение id — под блокировкой каталога. Добавить проверку приёмки: параллельный task_create во время импорта не теряется.
+3. Вывод: `imported 0 tasks` — код 0; пропущенные — по строке `skipped: line N → #id`; пустой файл без ошибок — код 0.
+4. Дубли subject внутри одного файла: пропускать со ссылкой на строку первого вхождения.
+5. Несуществующий проект: ошибка (те же проверки, что в task_create), НЕ создавать.
+6. Журнал: одна запись в JOURNAL.md на импорт (создано/пропущено, author); --dry-run — не пишет.
+7. Модульные тесты парсера/импорта в cargo test — обязательны: CRLF, BOM, кириллица, вложенный отступ, номер строки ошибки.

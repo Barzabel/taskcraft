@@ -1,0 +1,4 @@
+/target
+data/**/*.lock
+data/**/*.tmp
+__pycache__/

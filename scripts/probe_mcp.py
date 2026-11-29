@@ -1,0 +1,370 @@
+#!/usr/bin/env python3
+"""MCP stdio probe for taskcraft-cli (docs/storage-and-tools-spec.md §5, Р.2–Р.7).
+
+Scenario: initialize -> tools/list (exactly 8) -> project_create -> task_create
+-> task_get -> task_list (same subject) -> journal roundtrip -> on-disk UTF-8
+checks -> project isolation -> cwd independence -> cross-process persistence
+(same data dir) -> domain error -> corrupt-file safety -> stdout purity +
+clean EOF exit.
+
+The probe sets a temporary TASKCRAFT_DATA_DIR for the server itself and never
+touches the repository data\\ directory. All pipe IO is bytes decoded as UTF-8
+explicitly (the machine default is cp1251).
+
+Usage:
+    python scripts/probe_mcp.py
+    python scripts/probe_mcp.py --exe <path> --keep-data
+
+Exit code 0 and 'PROBE OK' = success. Requires Python 3.10+, stdlib only.
+"""
+
+import argparse
+import hashlib
+import json
+import os
+import queue
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+from pathlib import Path
+
+DEFAULT_EXE = str(Path(__file__).resolve().parent.parent / "target" / "release" / "taskcraft-cli.exe")
+EXPECTED_TOOLS = {
+    "project_list",
+    "project_create",
+    "task_create",
+    "task_update",
+    "task_list",
+    "task_get",
+    "journal_append",
+    "journal_read",
+}
+CYR_SUBJECT = "Задача с кириллицей — ёжик"
+CYR_DESC = "Описание: проверка UTF-8 и точного равенства строк"
+CYR_JOURNAL = "решение: кириллическая запись журнала"
+
+
+class ProbeError(Exception):
+    pass
+
+
+class McpStdioClient:
+    """Newline-delimited JSON-RPC over stdio; thread-safe request demux."""
+
+    def __init__(self, exe: str, data_dir: str, cwd: str | None = None):
+        env = dict(os.environ)
+        env["TASKCRAFT_DATA_DIR"] = data_dir  # probe owns the data dir
+        self.proc = subprocess.Popen(
+            [exe, "mcp"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+            cwd=cwd,
+        )
+        self.raw_lines: list[bytes] = []
+        self.bad_lines: list[bytes] = []
+        self._pending: dict[int, queue.Queue] = {}
+        self._lock = threading.Lock()
+        self._next_id = 0
+        self.stderr_chunks: list[bytes] = []
+        threading.Thread(target=self._read_stdout, daemon=True).start()
+        threading.Thread(target=self._read_stderr, daemon=True).start()
+
+    def _read_stdout(self):
+        for raw in self.proc.stdout:
+            self.raw_lines.append(raw)
+            line = raw.decode("utf-8", errors="replace").strip()
+            if not line:
+                continue
+            try:
+                msg = json.loads(line)
+            except json.JSONDecodeError:
+                self.bad_lines.append(raw)
+                continue
+            rid = msg.get("id")
+            if rid is None:
+                continue  # server notification
+            with self._lock:
+                q = self._pending.get(rid)
+            if q is not None:
+                q.put(msg)
+
+    def _read_stderr(self):
+        for raw in self.proc.stderr:
+            self.stderr_chunks.append(raw)
+
+    def _send(self, obj: dict):
+        self.proc.stdin.write((json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8"))
+        self.proc.stdin.flush()
+
+    def notify(self, method: str, params: dict | None = None):
+        msg = {"jsonrpc": "2.0", "method": method}
+        if params is not None:
+            msg["params"] = params
+        self._send(msg)
+
+    def request(self, method: str, params: dict | None = None, timeout: float = 30.0) -> dict:
+        with self._lock:
+            self._next_id += 1
+            rid = self._next_id
+            q: queue.Queue = queue.Queue()
+            self._pending[rid] = q
+        msg = {"jsonrpc": "2.0", "id": rid, "method": method}
+        if params is not None:
+            msg["params"] = params
+        self._send(msg)
+        try:
+            resp = q.get(timeout=timeout)
+        except queue.Empty:
+            raise ProbeError(f"timeout waiting for response to {method}")
+        finally:
+            with self._lock:
+                self._pending.pop(rid, None)
+        if "error" in resp:
+            raise ProbeError(f"{method} returned JSON-RPC error: {resp['error']}")
+        return resp["result"]
+
+    def call_tool_raw(self, name: str, arguments: dict) -> dict:
+        return self.request("tools/call", {"name": name, "arguments": arguments})
+
+    def call_tool(self, name: str, arguments: dict):
+        """Success path: isError false; value in structuredContent and/or text.
+
+        Per MCP SEP-2106 rmcp drops non-object structuredContent (arrays) for
+        peers on protocol < 2026-07-28; the value then arrives via
+        content[0].text. When both are present they must be identical.
+        """
+        result = self.call_tool_raw(name, arguments)
+        if result.get("isError"):
+            raise ProbeError(f"tool {name} unexpectedly returned isError: {result}")
+        texts = [c.get("text", "") for c in result.get("content", []) if c.get("type") == "text"]
+        if not texts:
+            raise ProbeError(f"tool {name}: no text content: {result}")
+        value = json.loads(texts[0])
+        sc = result.get("structuredContent")
+        if sc is not None and sc != value:
+            raise ProbeError(f"tool {name}: content[0].text != structuredContent: {result}")
+        return value
+
+    def expect_tool_error(self, name: str, arguments: dict, expected_text: str):
+        result = self.call_tool_raw(name, arguments)
+        if not result.get("isError"):
+            raise ProbeError(f"tool {name}: expected isError, got {result}")
+        text = result["content"][0]["text"]
+        if text != expected_text:
+            raise ProbeError(f"tool {name}: error text {text!r} != expected {expected_text!r}")
+
+    def close_and_check_exit(self):
+        """Р.4: EOF on stdin -> exit code 0 within 5 s; stdout only JSON-RPC."""
+        self.proc.stdin.close()
+        try:
+            code = self.proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            raise ProbeError("server did not exit within 5 s after stdin EOF")
+        if code != 0:
+            raise ProbeError(f"server exited with code {code} after EOF (expected 0)")
+        if self.bad_lines:
+            raise ProbeError(f"non-JSON-RPC stdout lines: {self.bad_lines[:3]!r}")
+        for raw in self.raw_lines:
+            line = raw.decode("utf-8").strip()
+            if line:
+                msg = json.loads(line)
+                if msg.get("jsonrpc") != "2.0":
+                    raise ProbeError(f"stdout line is not JSON-RPC 2.0: {line!r}")
+
+    def stderr_text(self) -> str:
+        return b"".join(self.stderr_chunks).decode("utf-8", errors="replace")
+
+
+def check(label: str, condition: bool, detail: str = ""):
+    if not condition:
+        raise ProbeError(f"{label}: FAIL {detail}")
+    print(f"PASS  {label}")
+
+
+def read_data_file(data_dir: str, project: str, name: str) -> bytes:
+    path = os.path.join(data_dir, project, name)
+    with open(path, "rb") as f:
+        raw = f.read()
+    if raw[:3] == b"\xef\xbb\xbf":
+        raise ProbeError(f"{path}: BOM detected (Р.3)")
+    raw.decode("utf-8")  # strict decode; raises on invalid UTF-8
+    return raw
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="taskcraft MCP stdio probe")
+    parser.add_argument("--exe", default=DEFAULT_EXE)
+    parser.add_argument("--keep-data", action="store_true")
+    args = parser.parse_args()
+
+    if not os.path.isfile(args.exe):
+        print(f"FAIL  exe not found: {args.exe} (run cargo build --release first)")
+        return 1
+
+    data_dir = tempfile.mkdtemp(prefix="taskcraft-probe-")
+    client = McpStdioClient(args.exe, data_dir, cwd=os.path.dirname(args.exe))
+    client2 = None
+    try:
+        info = client.request(
+            "initialize",
+            {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "taskcraft-probe", "version": "0.1"},
+            },
+        )
+        check(
+            "initialize (serverInfo.name=taskcraft, capabilities.tools)",
+            info.get("serverInfo", {}).get("name") == "taskcraft"
+            and "tools" in info.get("capabilities", {})
+            and "protocolVersion" in info,
+            str(info),
+        )
+        client.notify("notifications/initialized")
+
+        tools = client.request("tools/list").get("tools", [])
+        names = {t["name"] for t in tools}
+        check(
+            "tools/list: exactly 8 tools with inputSchema",
+            names == EXPECTED_TOOLS and all("inputSchema" in t for t in tools),
+            str(sorted(names)),
+        )
+
+        p = client.call_tool("project_create", {"name": "probe"})
+        check("project_create", p.get("name") == "probe", str(p))
+
+        # Р.2: Cyrillic subject/description roundtrip create -> get -> list
+        t = client.call_tool(
+            "task_create",
+            {"project": "probe", "subject": CYR_SUBJECT, "description": CYR_DESC},
+        )
+        check("task_create returns id", t.get("id") == 1, str(t))
+        g = client.call_tool("task_get", {"project": "probe", "id": 1})
+        check(
+            "Р.2 task_get exact Cyrillic equality",
+            g.get("subject") == CYR_SUBJECT and g.get("description") == CYR_DESC,
+            str(g),
+        )
+        lst = client.call_tool("task_list", {"project": "probe"})
+        check(
+            "task_list contains id with same subject",
+            any(x.get("id") == 1 and x.get("subject") == CYR_SUBJECT for x in lst),
+            str(lst),
+        )
+
+        j = client.call_tool(
+            "journal_append",
+            {"project": "probe", "text": CYR_JOURNAL, "author": "аналитик"},
+        )
+        jr = client.call_tool("journal_read", {"project": "probe"})
+        check(
+            "Р.2 Cyrillic journal append+read exact",
+            len(jr) == 1 and jr[0]["text"] == CYR_JOURNAL and jr[0]["author"] == "аналитик",
+            str(jr),
+        )
+
+        # Р.3: files are strict UTF-8 without BOM, Cyrillic byte-equal to input
+        tasks_raw = read_data_file(data_dir, "probe", "tasks.json")
+        journal_raw = read_data_file(data_dir, "probe", "JOURNAL.md")
+        check(
+            "Р.3 UTF-8 bytes: no BOM, Cyrillic byte-equal on disk",
+            CYR_SUBJECT.encode("utf-8") in tasks_raw
+            and CYR_DESC.encode("utf-8") in tasks_raw
+            and CYR_JOURNAL.encode("utf-8") in journal_raw,
+        )
+
+        # Р.5: project isolation
+        client.call_tool("project_create", {"name": "probe-b"})
+        tb = client.call_tool("task_create", {"project": "probe-b", "subject": "Другая задача"})
+        lb = client.call_tool("task_list", {"project": "probe-b"})
+        la = client.call_tool("task_list", {"project": "probe"})
+        pl = client.call_tool("project_list", {})
+        check(
+            "Р.5 project isolation",
+            all(x["subject"] != CYR_SUBJECT for x in lb)
+            and len(la) == 1
+            and {x["name"] for x in pl} == {"probe", "probe-b"},
+            str((lb, la, pl)),
+        )
+
+        # Р.6: cwd independence (second server, different cwd, same data dir)
+        client2 = McpStdioClient(args.exe, data_dir, cwd=tempfile.gettempdir())
+        client2.request(
+            "initialize",
+            {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "taskcraft-probe-2", "version": "0.1"},
+            },
+        )
+        client2.notify("notifications/initialized")
+        pl2 = client2.call_tool("project_list", {})
+        check("Р.6 same project_list from different cwd", pl2 == pl, str(pl2))
+
+        # Criterion 4: a second server process with the same TASKCRAFT_DATA_DIR
+        # returns the task created by the first process (exact Cyrillic match).
+        lst2 = client2.call_tool("task_list", {"project": "probe"})
+        check(
+            "persistence across processes: same data dir returns first process's task",
+            any(x.get("id") == 1 and x.get("subject") == CYR_SUBJECT for x in lst2),
+            str(lst2),
+        )
+
+        # Domain error: isError true with exact template text
+        client.expect_tool_error(
+            "task_get",
+            {"project": "probe", "id": 999},
+            "task not found: #999 in project 'probe'",
+        )
+        print("PASS  domain error isError=true with exact message")
+
+        # Р.7: corrupt tasks.json -> error, file byte-identical
+        tasks_path = os.path.join(data_dir, "probe", "tasks.json")
+        broken = b"{ broken json"
+        with open(tasks_path, "wb") as f:
+            f.write(broken)
+        digest_before = hashlib.sha256(broken).hexdigest()
+        res = client.call_tool_raw("task_list", {"project": "probe"})
+        with open(tasks_path, "rb") as f:
+            after = f.read()
+        check(
+            "Р.7 corrupt file: isError, bytes unchanged",
+            res.get("isError") is True
+            and res["content"][0]["text"].startswith("corrupt file:")
+            and hashlib.sha256(after).hexdigest() == digest_before,
+            str(res),
+        )
+
+        # Р.4: stdout purity + clean exit on EOF (both servers)
+        client.close_and_check_exit()
+        client2.close_and_check_exit()
+        print("PASS  Р.4 stdout only JSON-RPC; exit code 0 within 5 s after EOF")
+
+        print("PROBE OK")
+        return 0
+    except (ProbeError, OSError, KeyError, ValueError) as e:
+        print(f"FAIL  {e}")
+        for c in (client, client2):
+            if c is not None:
+                err = c.stderr_text()
+                if err:
+                    print("--- server stderr ---")
+                    print(err)
+        return 1
+    finally:
+        for c in (client, client2):
+            if c is not None and c.proc.poll() is None:
+                c.proc.kill()
+        if args.keep_data:
+            print(f"data dir kept: {data_dir}")
+        else:
+            shutil.rmtree(data_dir, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

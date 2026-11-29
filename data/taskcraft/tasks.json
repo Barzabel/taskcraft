@@ -1,0 +1,72 @@
+{
+  "project": "taskcraft",
+  "next_id": 7,
+  "tasks": [
+    {
+      "id": 1,
+      "project": "taskcraft",
+      "subject": "Расследовать per-agent MCP chrome-devtools",
+      "description": "",
+      "status": "backlog",
+      "owner": null,
+      "blocked_by": [],
+      "created_at": "2026-11-29T09:25:04Z",
+      "updated_at": "2026-11-29T09:25:04Z"
+    },
+    {
+      "id": 2,
+      "project": "taskcraft",
+      "subject": "UI-редактирование тасок (v0.2)",
+      "description": "",
+      "status": "backlog",
+      "owner": null,
+      "blocked_by": [],
+      "created_at": "2026-11-29T09:25:04Z",
+      "updated_at": "2026-11-29T09:25:04Z"
+    },
+    {
+      "id": 3,
+      "project": "taskcraft",
+      "subject": "task import + --markdown экспорт (§8)",
+      "description": "",
+      "status": "backlog",
+      "owner": null,
+      "blocked_by": [],
+      "created_at": "2026-11-29T09:25:04Z",
+      "updated_at": "2026-11-29T09:25:04Z"
+    },
+    {
+      "id": 4,
+      "project": "taskcraft",
+      "subject": "Детект проекта по cwd (v0.2)",
+      "description": "",
+      "status": "backlog",
+      "owner": null,
+      "blocked_by": [],
+      "created_at": "2026-11-29T09:25:04Z",
+      "updated_at": "2026-11-29T09:25:04Z"
+    },
+    {
+      "id": 5,
+      "project": "taskcraft",
+      "subject": "Автоназначение: валидация owner по типу работы",
+      "description": "",
+      "status": "backlog",
+      "owner": null,
+      "blocked_by": [],
+      "created_at": "2026-11-29T09:25:04Z",
+      "updated_at": "2026-11-29T09:25:04Z"
+    },
+    {
+      "id": 6,
+      "project": "taskcraft",
+      "subject": "Косметика: шаблон corrupt file с абсолютным путём",
+      "description": "",
+      "status": "backlog",
+      "owner": null,
+      "blocked_by": [],
+      "created_at": "2026-11-29T09:25:04Z",
+      "updated_at": "2026-11-29T09:25:04Z"
+    }
+  ]
+}

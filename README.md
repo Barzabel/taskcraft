@@ -1,0 +1,111 @@
+# taskcraft
+
+Local-first task tracker for AI agent teams and humans. One Rust binary, three faces:
+
+- **CLI** for people — create, update, list tasks and journals.
+- **MCP stdio server** for agents — 8 tools over JSON-RPC, works with any MCP client (Qwen Code, Claude, etc.).
+- **Kanban board** (`ui`) — read-only web board on `127.0.0.1`, embedded in the binary, zero external requests.
+
+No databases, no services, no network. Everything lives in plain human-readable files you can open in Notepad, diff, and commit.
+
+## Quick start
+
+```sh
+cargo build --release
+
+# create a project and a task
+./target/release/taskcraft-cli project create myproject
+./target/release/taskcraft-cli task create myproject "First task" --status backlog
+
+# watch the board
+./target/release/taskcraft-cli ui
+# → http://127.0.0.1:7878/
+```
+
+Windows: use `target\release\taskcraft-cli.exe`.
+
+## Storage
+
+Data root: `--data-dir <path>` or env `TASKCRAFT_DATA_DIR` (default: `data` relative to cwd). Each project is a directory of plain files:
+
+```
+data/<project>/
+  project.json   { name, created_at }
+  tasks.json     { project, next_id, tasks: [Task] }
+  JOURNAL.md     append-only markdown log
+```
+
+**Task fields:** `id`, `project`, `subject`, `description`, `status`, `owner` (nullable), `blocked_by` (stored), `created_at`, `updated_at`. Responses add computed `blocks`.
+
+**Statuses:** `backlog → refinement → pending → in_progress → blocked → completed`, plus hidden `deleted` (visible via `task_get` or explicit filter). Ids are sequential per project and never reused.
+
+**Durability & concurrency:** writes go through a per-project lock file (retry 20 ms up to 5 s, stale locks > 10 s removed); `tasks.json` is replaced atomically (tmp + rename), readers never block. Files are UTF-8 without BOM, LF, 2-space indent. Safe for several agent processes writing at once.
+
+## CLI
+
+```sh
+taskcraft-cli project list
+taskcraft-cli project create <name>
+taskcraft-cli task create <project> <subject> [--status <st>] [--description <text>] [--owner <name>] [--blocked-by <id,id>]
+taskcraft-cli task update <project> <id> [--subject ...] [--description ...] [--status ...] [--owner ...] [--blocked-by ...]
+taskcraft-cli task list <project> [--status <st>] [--owner <name>]
+taskcraft-cli task get <project> <id>
+taskcraft-cli journal append <project> <text> [--author <name>]
+taskcraft-cli journal read <project> [--limit <N>]
+```
+
+`--owner ""` unassigns. Output: `#<id> [<status>] <subject>`; errors go to stderr with a non-zero exit code.
+
+## MCP server
+
+```sh
+taskcraft-cli mcp
+```
+
+Newline-delimited JSON-RPC over stdio; stdout carries protocol only, logs go to stderr; clean exit on stdin EOF. Built on [rmcp](https://crates.io/crates/rmcp).
+
+**Tools (8):** `project_list`, `project_create`, `task_create`, `task_update`, `task_list`, `task_get`, `journal_append`, `journal_read`.
+
+Success: `isError: false`, `structuredContent` + same JSON in `content[0].text`. Domain errors: `isError: true` with actionable messages. Invalid arguments: JSON-RPC `-32602`.
+
+> SDK note (SEP-2106): for clients on protocol < 2026-07-28, rmcp delivers array results (`task_list`, `project_list`, `journal_read`) via `content[0].text` only; `structuredContent` for arrays appears on 2026-07-28+.
+
+### Client configuration example
+
+```json
+{
+  "mcpServers": {
+    "taskcraft": {
+      "command": "/absolute/path/to/taskcraft/target/release/taskcraft-cli",
+      "args": ["mcp"],
+      "env": { "TASKCRAFT_DATA_DIR": "/absolute/path/to/taskcraft/data" }
+    }
+  }
+}
+```
+
+Use absolute paths — the data root must not depend on the client's working directory. On Windows, escape backslashes (`C:\\path\\taskcraft-cli.exe`).
+
+## Kanban board
+
+```sh
+taskcraft-cli ui [--port 7878] [--data-dir <path>]
+```
+
+- Six columns by stored status, task cards with a detail drawer, project selector (remembered in `localStorage`), 5-second polling with diff updates.
+- Binds **only** to `127.0.0.1`; HTML/JS/CSS embedded, no external resources; read-only (mutations via CLI/MCP).
+- API: `GET /api/projects`, `GET /api/tasks?project=<name>`; anything non-GET → `405`. Errors are `{ "error": "..." }`.
+- Stop with `Ctrl+C` (exit code 0, port released).
+
+## Development
+
+```sh
+cargo test                      # unit tests: storage + all 8 MCP handlers + ui
+python scripts/probe_mcp.py     # MCP stdio end-to-end probe → PROBE OK
+python scripts/probe_parallel.py# concurrent writers: 2 processes × 5 creates × 10 rounds → PARALLEL OK
+python scripts/probe_ui.py      # board HTTP contract probe → UI PROBE OK
+```
+
+Probes are Python 3.10+ stdlib-only, use temporary data dirs, and never touch your real data. All pipe IO is explicit UTF-8 bytes.
+
+Design docs: [storage & tools spec](docs/storage-and-tools-spec.md) · [UI spec](docs/ui-spec.md).
