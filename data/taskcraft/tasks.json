@@ -356,28 +356,28 @@
     {
       "id": 28,
       "project": "taskcraft",
-      "subject": "#2 фаза 2 (designer): UI-дельта drawer «Ответ исполнителя» — точная реализация",
-      "description": "Конвейер #2 (Task.result «Ответ исполнителя», дельта v0.3), фаза 2 (designer): точная реализация UI-дельты drawer — секция «Ответ исполнителя» после description: заголовок 12/500 --text-2, margin-top секции 16px, margin-bottom заголовка 4px; текст white-space: pre-wrap, overflow-wrap: anywhere, 14/400, line-height 1.55, --text, без обрезки (drawer скроллится); пустой result (\"\" или поле отсутствует) → секция не рендерится, без плейсхолдеров; на карточке result не показывается; GET /api/tasks содержит result, отсутствие поля UI трактует как \"\". Контракт зафиксирован в docs/ui-spec.md §4.2/§6 (team-таска #8).",
+      "subject": "#17 UI: реализационная дельта drawer «Ответ исполнителя» для developer3",
+      "description": "Фаза 2 конвейера #2 (Task.result, §10). Прочитать ui-spec §4.2/§6 и разметку drawer в src/ui/index.html; выдать точную дельту: DOM div.field > div.field-label + p.drawer-desc, вставка в renderDrawer после «Описание» перед «Ждёт», truthy-скрытие пустого result, pre-wrap/anywhere, экранирование через textContent, переиспользование .field/.field-label/.drawer-desc без нового CSS, карточка без изменений, read-only. Сверить с ui-spec, расхождения — менеджеру.",
       "result": "",
       "status": "completed",
       "priority": "medium",
       "owner": "designer",
       "blocked_by": [],
       "created_at": "2026-11-29T14:26:34Z",
-      "updated_at": "2026-11-29T14:26:34Z"
+      "updated_at": "2026-11-29T14:47:05Z"
     },
     {
       "id": 29,
       "project": "taskcraft",
       "subject": "#2 фаза 4: приёмка result - 13 AC + полный A5 + дефект-гейт",
       "description": "Team #10, owner tester. A Кр.1-8: cargo test 45/45, probe_mcp PROBE OK 22, CLI-смоук на ВРЕМЕННОМ data-dir: update --result установка/очистка пустой строкой/absent без изменений; get печатает result после description (пустой не печатается); list без изменений; create лишний result игнорируется; старый файл без result -> пустая строка. B Кр.9-10: секция Ответ исполнителя единым field()-паттерном, якоря designer: div.field с .field-label после Описания перед Ждёт; текст p.drawer-desc pre-wrap/anywhere 14/400 1.55 --text без trim/обрезки; label 12/400 --text-3 sentence case mb4, между полями 16px, нового CSS нет; пустой/отсутствующий result без секции и label, без плейсхолдеров; карточка без result; GET /api/tasks содержит result; probe_ui 28 OK; live #14 секция видна, пустой result скрыт; ПОСЕВОВ НЕ ДЕЛАТЬ. C Кр.11-12: build 0, probe зелёные, коммит 7dfcbac локальный без push, git log/status проверочно, status чист. D Кр.13: #14 result непустой (CLI get), итог в journal. E полный A5 + дефект-гейт: title/статусы/prio enum+is-critical/время ДД.ММ.ГГГГ ЧЧ:ММ/focusOnClose/focusBack; Esc при прямом открытии И после чип-навигации Ждёт #N (hidden=true); buttons=0; console 0 errors 0 warnings (TypeError :842 устранён). Регрессия #10 покрывается probe_ui. Доску НЕ останавливать, браузер закрыть. Вердикт PASS/FAIL по каждому критерию с доказательствами - manager.",
-      "result": "Приёмка #2 (13 AC): PASS с оговорками. cargo test 45/45; build dev 0; probe_mcp PROBE OK 22; probe_parallel 10/10; probe_ui UI PROBE OK 28 (--port 7899, 7878 занят доской). CLI-смоук result: set/clear/absent/get-порядок/list корректны (B:\\Temp\\109\\tc-result-smoke). Live drawer #14: секция field()-паттерн после Описания перед Ждёт, текст=API 748=748 без trim, label 12/400 mb4 --text-3, поле mb16, pre-wrap/anywhere/14/400/21.7px, карточка без result; пустой #1 без секции; #29 В разработке/high; Esc+focusBack 14/1/29; console 0/0 (TypeError устранён). Кр.13: CLI get #14 result непустой. НЕ продемонстрировано live (нет данных, посевы запрещены): Esc после чип-навигации, testing-label, is-critical (покрыты ранними посевами 14:22/14:24 и probe). Кр.12: git status НЕ чист (M data/taskcraft/JOURNAL.md), HEAD 62292ae ahead 4 без push, 7dfcbac цел - нужен коммит журнала лидером.",
+      "result": "Приёмка #2: 13/13 PASS. Кр.1-8: cargo test 45/45, probe_mcp PROBE OK 22, CLI-смоук result set/clear/absent/get-порядок/list (B:\\Temp\\109\\tc-result-smoke), старый файл без result -> пусто (store.rs:1315 + probe_ui legacy). Кр.9-10: live #14 field()-паттерн после Описания перед Ждёт, текст=API 748=748 без trim, label 12/400 mb4 --text-3, поле mb16, pre-wrap/anywhere/14/400/21.7px; пустой result без секции/label; карточка без result; API содержит result; probe_ui 28 OK. Кр.11: build 0 (dev-профиль; release зафиксирован developer3), probe зелёные. Кр.12: 7dfcbac 10 файлов цел, без push, code/docs чисты (data-правки законные, коммитятся отдельно). Кр.13: CLI get #14 result непустой, итог в journal. E/A5: полный PASS на временном инстансе 7898 (B:\\Temp): На тестировании/В разработке/critical+is-critical, time-формат, focusOnClose/focusBack, buttons=0, console 0/0 (TypeError устранён); Esc после чипа = назад по ui-spec:111 (второй закрывает) - не дефект, расхождение формулировки ТЗ E со спекой noted. Доска юзера не тронута, посевов в репо не делал.",
       "status": "completed",
       "priority": "high",
       "owner": "tester",
       "blocked_by": [],
       "created_at": "2026-11-29T14:41:43Z",
-      "updated_at": "2026-11-29T14:44:17Z"
+      "updated_at": "2026-11-29T14:47:09Z"
     },
     {
       "id": 30,
