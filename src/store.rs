@@ -130,6 +130,17 @@ pub struct Task {
     #[serde(default)]
     pub human_accepted: bool,
     pub owner: Option<String>,
+    /// Agent that actually CLAIMED the task (bus-spec §2.2, Д20). Not the same as `owner`
+    /// (assignment). Absent in pre-v0.5 files — serde(default) reads null.
+    #[serde(default)]
+    pub claimed_by: Option<String>,
+    /// RFC 3339 UTC moment of the claim (§12.1).
+    #[serde(default)]
+    pub claimed_at: Option<String>,
+    /// RFC 3339 UTC moment the claim stops being live (§12.1, Д16: default 600 s).
+    /// Expiry-driven re-claim and heartbeat are T6 (#50).
+    #[serde(default)]
+    pub lease_until: Option<String>,
     pub blocked_by: Vec<u64>,
     pub created_at: String,
     pub updated_at: String,
@@ -180,6 +191,19 @@ pub enum StoreError {
     StatusDeletedForbidden,
     StatusSame(u64, String),
     OwnerRequiredForInProgress,
+    /// bus-spec §3.1: agent id is 1..64 chars of A-Za-z0-9._-
+    InvalidAgent(String),
+    /// bus-spec §3.1: claim is allowed only from pending.
+    InvalidStatusForClaim(String),
+    /// Task id + the agent that currently holds the claim.
+    AlreadyClaimed(u64, String),
+    /// Task id + the agent that tried to release somebody else's claim.
+    NotClaimedBy(u64, String),
+    NotInProgress(u64),
+    /// Task id, assigned owner, requesting agent (require_owner=true).
+    AssignedToOther(u64, String, String),
+    /// bus-spec §3.5: lease_ttl must be 60..86400 seconds.
+    InvalidLeaseTtl(u64),
 }
 
 impl fmt::Display for StoreError {
@@ -214,6 +238,25 @@ impl fmt::Display for StoreError {
             StoreError::StatusDeletedForbidden => write!(f, "invalid status for manual change: 'deleted'"),
             StoreError::StatusSame(id, st) => write!(f, "task #{id} already has status '{st}'"),
             StoreError::OwnerRequiredForInProgress => write!(f, "owner is required for in_progress"),
+            StoreError::InvalidAgent(v) => {
+                write!(f, "invalid agent: '{v}' (allowed: 1..64 chars of A-Za-z0-9._-)")
+            }
+            StoreError::InvalidStatusForClaim(st) => {
+                write!(f, "invalid status for claim: '{st}' (allowed: pending)")
+            }
+            StoreError::AlreadyClaimed(id, holder) => {
+                write!(f, "task #{id} already claimed by '{holder}'")
+            }
+            StoreError::NotClaimedBy(id, agent) => {
+                write!(f, "task #{id} is not claimed by '{agent}'")
+            }
+            StoreError::NotInProgress(id) => write!(f, "task #{id} is not in progress"),
+            StoreError::AssignedToOther(id, owner, agent) => {
+                write!(f, "task #{id} is assigned to '{owner}', not '{agent}'")
+            }
+            StoreError::InvalidLeaseTtl(n) => {
+                write!(f, "invalid lease_ttl: {n} (allowed: 60..86400)")
+            }
         }
     }
 }
@@ -264,6 +307,75 @@ pub fn validate_project_name(name: &str) -> Result<()> {
     match reason {
         Some(r) => Err(StoreError::InvalidProjectName(r.to_string())),
         None => Ok(()),
+    }
+}
+
+/// Lease length for a claim (bus-spec Д16): 10 minutes by default, 60..86400 s allowed.
+pub const DEFAULT_LEASE_TTL_SECS: u64 = 600;
+pub const MIN_LEASE_TTL_SECS: u64 = 60;
+pub const MAX_LEASE_TTL_SECS: u64 = 86400;
+
+/// Agent id rules (bus-spec Д17): free string, 1..64 chars of `A-Za-z0-9._-`.
+/// Uniqueness is enforced by the claim operation, not by a registry.
+pub fn validate_agent(agent: &str) -> Result<()> {
+    let ok = !agent.is_empty()
+        && agent.len() <= 64
+        && agent
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+    if ok {
+        Ok(())
+    } else {
+        Err(StoreError::InvalidAgent(agent.to_string()))
+    }
+}
+
+/// Explicit lease_ttl must be inside 60..86400 seconds (bus-spec §3.5).
+pub fn validate_lease_ttl(secs: u64) -> Result<u64> {
+    if (MIN_LEASE_TTL_SECS..=MAX_LEASE_TTL_SECS).contains(&secs) {
+        Ok(secs)
+    } else {
+        Err(StoreError::InvalidLeaseTtl(secs))
+    }
+}
+
+/// `lease_until` = claim moment + ttl. Both are RFC 3339 UTC with second precision
+/// (`now()` format), so an unparsable/absent `lease_until` is treated as NOT expired —
+/// conservative until T6 (#50) implements expiry-driven re-claim.
+fn lease_until_from(claimed_at: &str, ttl_secs: u64) -> Option<String> {
+    chrono::DateTime::parse_from_rfc3339(claimed_at)
+        .ok()
+        .map(|dt| {
+            (dt + chrono::Duration::seconds(ttl_secs as i64))
+                .to_rfc3339_opts(SecondsFormat::Secs, true)
+        })
+}
+
+fn lease_expired(task: &Task, now_ts: &str) -> bool {
+    match &task.lease_until {
+        // Lexicographic comparison is chronological for this fixed RFC 3339 UTC format.
+        Some(until) => until.as_str() <= now_ts,
+        None => false,
+    }
+}
+
+/// `task_next` ordering (bus-spec §3.3): critical > high > medium > low, then id ascending.
+fn priority_rank(p: Priority) -> u8 {
+    match p {
+        Priority::Critical => 0,
+        Priority::High => 1,
+        Priority::Medium => 2,
+        Priority::Low => 3,
+    }
+}
+
+/// §12.2: a completed or deleted task is not claimed — clear all three fields in the same
+/// write, so a finished task never keeps a stale claim (and never shows a live lease).
+fn clear_claim_if_finished(task: &mut Task) {
+    if task.status == Status::Completed || task.status == Status::Deleted {
+        task.claimed_by = None;
+        task.claimed_at = None;
+        task.lease_until = None;
     }
 }
 
@@ -523,6 +635,10 @@ impl Store {
             priority,
             human_accepted: false,
             owner,
+            // §12.1: a fresh task is never claimed; the keys are written as null.
+            claimed_by: None,
+            claimed_at: None,
+            lease_until: None,
             blocked_by,
             created_at: ts.clone(),
             updated_at: ts,
@@ -610,6 +726,10 @@ impl Store {
                     priority,
                     human_accepted: false,
                     owner: owner.clone(),
+                    // §12.1: imported tasks are never claimed; keys are written as null.
+                    claimed_by: None,
+                    claimed_at: None,
+                    lease_until: None,
                     blocked_by: Vec::new(),
                     created_at: ts.clone(),
                     updated_at: ts.clone(),
@@ -706,6 +826,8 @@ impl Store {
         if original.status == Status::Completed && updated.status != Status::Completed {
             updated.human_accepted = false;
         }
+        // §12.2: task_update never SETS claimed_*, but a move to completed/deleted clears them.
+        clear_claim_if_finished(&mut updated);
         let task_changed = updated != original;
         // Deleting a task removes its id from every blocked_by in the same write.
         let mut cleanup_changed = false;
@@ -732,7 +854,8 @@ impl Store {
     /// path as task_update to preserve auto-reset of human_accepted on leaving
     /// completed. Payload: status (required, not 'deleted', not current),
     /// owner (optional, required when transitioning to in_progress).
-    /// claimed_* fields are NOT set (claim is v0.5 #46).
+    /// claimed_* fields are NOT set by this route (claim lives in `task_claim`, v0.5 #46);
+    /// a move to completed/deleted clears them (§12.2).
     pub fn task_set_status(
         &self,
         project: &str,
@@ -785,7 +908,9 @@ impl Store {
         if original.status == Status::Completed && updated.status != Status::Completed {
             updated.human_accepted = false;
         }
-        // claimed_* are NOT set (§13.2)
+        // claimed_* are never SET by this route (§13.2 — claim is task_claim, v0.5 #46),
+        // but a move to completed/deleted clears them (§12.2).
+        clear_claim_if_finished(&mut updated);
 
         let task_changed = updated != original;
         if !task_changed {
@@ -825,6 +950,159 @@ impl Store {
         data.tasks[idx] = updated.clone();
         write_json_atomic(&dir, "tasks.json", &data)?;
         Ok(Self::view(&data, &updated))
+    }
+
+    /// bus-spec §3.1: atomic claim of a task by an agent (Д13 — claim is free and atomic,
+    /// `owner` is a separate assignment).
+    ///
+    /// Only from `pending`. Re-claim by the SAME agent is a no-op: the task is returned
+    /// unchanged, nothing is written, `updated_at` is untouched. Another agent gets
+    /// `task #N already claimed by '<holder>'`. Expiry-driven re-claim is T6 (#50) — until
+    /// then an expired lease still counts as claimed. On success one atomic write sets
+    /// status=in_progress + claimed_by/claimed_at/lease_until (now + lease_ttl, default
+    /// 600 s) under the directory lock. §13's "owner is required for in_progress" does NOT
+    /// apply here: claim never requires an owner unless `require_owner` is set.
+    pub fn task_claim(
+        &self,
+        project: &str,
+        id: u64,
+        agent: &str,
+        require_owner: bool,
+        lease_ttl: Option<u64>,
+    ) -> Result<TaskView> {
+        validate_agent(agent)?;
+        let ttl = match lease_ttl {
+            Some(n) => validate_lease_ttl(n)?,
+            None => DEFAULT_LEASE_TTL_SECS,
+        };
+        let dir = self.project_dir(project)?;
+        let _lock = acquire_lock(&dir)?;
+        let mut data = self.load_tasks(&dir, project)?;
+        let idx = data
+            .tasks
+            .iter()
+            .position(|t| t.id == id)
+            .ok_or_else(|| StoreError::TaskNotFound(id, project.to_string()))?;
+        let original = data.tasks[idx].clone();
+
+        if let Some(holder) = original.claimed_by.as_deref() {
+            if holder == agent {
+                // §3.1 row 4: no-op — no write, updated_at untouched.
+                return Ok(Self::view(&data, &original));
+            }
+            // §3.1 row 5 (row 6, re-claim of an expired lease, is T6/#50).
+            return Err(StoreError::AlreadyClaimed(id, holder.to_string()));
+        }
+        if original.status != Status::Pending {
+            return Err(StoreError::InvalidStatusForClaim(
+                original.status.as_str().to_string(),
+            ));
+        }
+        // §3.1 row 2: require_owner refuses a task assigned to somebody else.
+        let owner_conflict = require_owner
+            .then_some(original.owner.as_deref())
+            .flatten()
+            .filter(|o| *o != agent);
+        if let Some(owner) = owner_conflict {
+            return Err(StoreError::AssignedToOther(
+                id,
+                owner.to_string(),
+                agent.to_string(),
+            ));
+        }
+
+        let ts = now();
+        let mut updated = original;
+        updated.status = Status::InProgress;
+        updated.claimed_by = Some(agent.to_string());
+        updated.claimed_at = Some(ts.clone());
+        updated.lease_until = lease_until_from(&ts, ttl);
+        updated.updated_at = ts;
+        data.tasks[idx] = updated.clone();
+        write_json_atomic(&dir, "tasks.json", &data)?;
+        Ok(Self::view(&data, &updated))
+    }
+
+    /// bus-spec §3.2: release a claim — back to `pending`, all three claim fields cleared.
+    /// `force` (CLI only; absent from the MCP schema) releases somebody else's claim once
+    /// its `lease_until` has passed. Full expiry/heartbeat logic is T6 (#50).
+    pub fn task_release(
+        &self,
+        project: &str,
+        id: u64,
+        agent: &str,
+        force: bool,
+    ) -> Result<TaskView> {
+        validate_agent(agent)?;
+        let dir = self.project_dir(project)?;
+        let _lock = acquire_lock(&dir)?;
+        let mut data = self.load_tasks(&dir, project)?;
+        let idx = data
+            .tasks
+            .iter()
+            .position(|t| t.id == id)
+            .ok_or_else(|| StoreError::TaskNotFound(id, project.to_string()))?;
+        let original = data.tasks[idx].clone();
+        if original.status != Status::InProgress {
+            return Err(StoreError::NotInProgress(id));
+        }
+        if original.claimed_by.as_deref() != Some(agent) {
+            let expired = lease_expired(&original, &now());
+            if !(force && expired) {
+                return Err(StoreError::NotClaimedBy(id, agent.to_string()));
+            }
+        }
+        let mut updated = original;
+        updated.status = Status::Pending;
+        updated.claimed_by = None;
+        updated.claimed_at = None;
+        updated.lease_until = None;
+        updated.updated_at = now();
+        data.tasks[idx] = updated.clone();
+        write_json_atomic(&dir, "tasks.json", &data)?;
+        Ok(Self::view(&data, &updated))
+    }
+
+    /// bus-spec §3.3: pick the next work item for an agent. `None` means "no work" and is
+    /// NOT an error. Read-only: readers never take the lock (§1.4).
+    /// Selection: status=pending, not claimed, every `blocked_by` task completed or deleted,
+    /// and (when `require_owner`) owner is null or equals the agent. `role` is a hint only —
+    /// no subject-prefix filtering in v0.5. Order: priority (critical>high>medium>low), id asc.
+    /// An expired lease as a source of free work is T6 (#50).
+    pub fn task_next(
+        &self,
+        project: &str,
+        agent: &str,
+        role: Option<&str>,
+        require_owner: bool,
+    ) -> Result<Option<TaskView>> {
+        validate_agent(agent)?;
+        let _ = role; // hint only in v0.5 (§3.3): logged by callers, never a filter
+        let dir = self.project_dir(project)?;
+        let data = self.load_tasks(&dir, project)?;
+        let blockers_done = |t: &Task| {
+            t.blocked_by.iter().all(|b| {
+                data.tasks.iter().any(|o| {
+                    o.id == *b && (o.status == Status::Completed || o.status == Status::Deleted)
+                })
+            })
+        };
+        let mut candidates: Vec<&Task> = data
+            .tasks
+            .iter()
+            .filter(|t| {
+                t.status == Status::Pending
+                    && t.claimed_by.is_none()
+                    && blockers_done(t)
+                    && (!require_owner || t.owner.is_none() || t.owner.as_deref() == Some(agent))
+            })
+            .collect();
+        candidates.sort_by(|a, b| {
+            priority_rank(a.priority)
+                .cmp(&priority_rank(b.priority))
+                .then(a.id.cmp(&b.id))
+        });
+        Ok(candidates.first().map(|t| Self::view(&data, t)))
     }
 
     pub fn task_list(
@@ -1930,5 +2208,375 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, StoreError::InvalidStatus(_)), "{err}");
         assert_eq!(store.task_list("p", None, None, None).unwrap().len(), 1);
+    }
+
+    // ---- v0.5 шина (#46): claim / release / next, миграция Д20 ----
+
+    fn bus_setup() -> (TempDir, Store) {
+        let (dir, store) = setup();
+        store.project_create("p").unwrap();
+        (dir, store)
+    }
+
+    fn task_with_lease(lease: Option<&str>) -> Task {
+        Task {
+            id: 1,
+            project: "p".to_string(),
+            subject: "s".to_string(),
+            description: String::new(),
+            result: String::new(),
+            status: Status::InProgress,
+            priority: Priority::default(),
+            human_accepted: false,
+            owner: None,
+            claimed_by: Some("dev-a".to_string()),
+            claimed_at: Some("2026-01-01T00:00:00Z".to_string()),
+            lease_until: lease.map(str::to_string),
+            blocked_by: Vec::new(),
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+            updated_at: "2026-01-01T00:00:00Z".to_string(),
+        }
+    }
+
+    #[test]
+    fn claim_sets_in_progress_and_all_three_fields_with_default_lease() {
+        let (_dir, store) = bus_setup();
+        create_task(&store, "p", "работа");
+        let before = store.task_get("p", 1).unwrap();
+        assert!(before.task.claimed_by.is_none());
+        let v = store.task_claim("p", 1, "dev-a", false, None).unwrap();
+        assert_eq!(v.task.status, Status::InProgress);
+        assert_eq!(v.task.claimed_by.as_deref(), Some("dev-a"));
+        let claimed_at = v.task.claimed_at.clone().expect("claimed_at");
+        let lease = v.task.lease_until.clone().expect("lease_until");
+        assert!(claimed_at >= before.task.created_at);
+        assert!(lease > claimed_at, "{lease} vs {claimed_at}");
+        let a = chrono::DateTime::parse_from_rfc3339(&claimed_at).unwrap();
+        let b = chrono::DateTime::parse_from_rfc3339(&lease).unwrap();
+        assert_eq!((b - a).num_seconds(), 600, "Д16: дефолт 10 минут");
+        assert!(v.task.updated_at >= before.task.updated_at);
+    }
+
+    #[test]
+    fn claim_lease_ttl_is_configurable_and_validated() {
+        let (_dir, store) = bus_setup();
+        create_task(&store, "p", "работа");
+        let v = store.task_claim("p", 1, "dev-a", false, Some(120)).unwrap();
+        let a = chrono::DateTime::parse_from_rfc3339(v.task.claimed_at.as_ref().unwrap()).unwrap();
+        let b = chrono::DateTime::parse_from_rfc3339(v.task.lease_until.as_ref().unwrap()).unwrap();
+        assert_eq!((b - a).num_seconds(), 120);
+        let err = store.task_claim("p", 1, "dev-a", false, Some(5)).unwrap_err();
+        assert_eq!(err.to_string(), "invalid lease_ttl: 5 (allowed: 60..86400)");
+        let err = store.task_claim("p", 1, "dev-a", false, Some(86_401)).unwrap_err();
+        assert!(matches!(err, StoreError::InvalidLeaseTtl(86_401)), "{err}");
+        assert_eq!(MIN_LEASE_TTL_SECS, 60);
+        assert_eq!(MAX_LEASE_TTL_SECS, 86_400);
+        assert_eq!(DEFAULT_LEASE_TTL_SECS, 600);
+    }
+
+    #[test]
+    fn claim_by_same_agent_is_noop_without_write() {
+        let (dir, store) = bus_setup();
+        create_task(&store, "p", "работа");
+        store.task_claim("p", 1, "dev-a", false, None).unwrap();
+        let bytes = tasks_bytes(&dir, "p");
+        let again = store.task_claim("p", 1, "dev-a", false, None).unwrap();
+        assert_eq!(again.task.claimed_by.as_deref(), Some("dev-a"));
+        assert_eq!(
+            tasks_bytes(&dir, "p"),
+            bytes,
+            "§3.1 no-op: файл не переписывается, updated_at не меняется"
+        );
+    }
+
+    #[test]
+    fn claim_by_another_agent_names_the_holder_and_writes_nothing() {
+        let (dir, store) = bus_setup();
+        create_task(&store, "p", "работа");
+        store.task_claim("p", 1, "dev-a", false, None).unwrap();
+        let bytes = tasks_bytes(&dir, "p");
+        let err = store.task_claim("p", 1, "dev-b", false, None).unwrap_err();
+        assert_eq!(err.to_string(), "task #1 already claimed by 'dev-a'");
+        assert_eq!(tasks_bytes(&dir, "p"), bytes);
+    }
+
+    #[test]
+    fn claim_rejects_non_pending_bad_agent_and_missing_task() {
+        let (_dir, store) = bus_setup();
+        store
+            .task_create("p", "из бэклога", "", Some("backlog"), None, None, None)
+            .unwrap();
+        let err = store.task_claim("p", 1, "dev-a", false, None).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "invalid status for claim: 'backlog' (allowed: pending)"
+        );
+        create_task(&store, "p", "работа");
+        let too_long = "x".repeat(65);
+        for bad in ["", "dev b", "dev@a", "юзер", too_long.as_str()] {
+            let err = store.task_claim("p", 2, bad, false, None).unwrap_err();
+            assert!(matches!(err, StoreError::InvalidAgent(_)), "{bad}: {err}");
+        }
+        for good in ["dev-a", "dev.a", "dev_a", "dev-1", "A1"] {
+            assert!(validate_agent(good).is_ok(), "{good}");
+        }
+        let err = store.task_claim("p", 99, "dev-a", false, None).unwrap_err();
+        assert_eq!(err.to_string(), "task not found: #99 in project 'p'");
+        let err = store.task_claim("ghost", 1, "dev-a", false, None).unwrap_err();
+        assert!(matches!(err, StoreError::ProjectNotFound(_)), "{err}");
+    }
+
+    #[test]
+    fn claim_require_owner_rules() {
+        let (_dir, store) = bus_setup();
+        store
+            .task_create("p", "назначена", "", None, None, Some("dev-b".to_string()), None)
+            .unwrap();
+        let err = store.task_claim("p", 1, "dev-a", true, None).unwrap_err();
+        assert_eq!(err.to_string(), "task #1 is assigned to 'dev-b', not 'dev-a'");
+        let v = store.task_claim("p", 1, "dev-b", true, None).unwrap();
+        assert_eq!(v.task.claimed_by.as_deref(), Some("dev-b"));
+        assert_eq!(v.task.owner.as_deref(), Some("dev-b"), "owner сохраняется");
+        // require_owner=false: owner остаётся, захват разрешён (§3.1 строка 3)
+        create_task(&store, "p", "вторая");
+        store
+            .task_update("p", 2, None, None, None, None, None, Some(Some("dev-c".into())), None)
+            .unwrap();
+        let v = store.task_claim("p", 2, "dev-a", false, None).unwrap();
+        assert_eq!(v.task.owner.as_deref(), Some("dev-c"));
+        assert_eq!(v.task.claimed_by.as_deref(), Some("dev-a"));
+    }
+
+    #[test]
+    fn claim_does_not_require_owner_for_in_progress() {
+        // §13 «owner is required for in_progress» к claim НЕ применяется (ответ лидера 4)
+        let (_dir, store) = bus_setup();
+        create_task(&store, "p", "работа");
+        let v = store.task_claim("p", 1, "dev-a", false, None).unwrap();
+        assert_eq!(v.task.status, Status::InProgress);
+        assert!(v.task.owner.is_none());
+        // а ручной UI-маршрут правило сохраняет
+        create_task(&store, "p", "вторая");
+        let err = store.task_set_status("p", 2, "in_progress", None).unwrap_err();
+        assert!(matches!(err, StoreError::OwnerRequiredForInProgress), "{err}");
+    }
+
+    #[test]
+    fn release_returns_pending_and_clears_all_three_fields() {
+        let (_dir, store) = bus_setup();
+        create_task(&store, "p", "работа");
+        store.task_claim("p", 1, "dev-a", false, None).unwrap();
+        let v = store.task_release("p", 1, "dev-a", false).unwrap();
+        assert_eq!(v.task.status, Status::Pending);
+        assert!(v.task.claimed_by.is_none());
+        assert!(v.task.claimed_at.is_none());
+        assert!(v.task.lease_until.is_none());
+        let err = store.task_release("p", 1, "dev-a", false).unwrap_err();
+        assert_eq!(err.to_string(), "task #1 is not in progress");
+    }
+
+    #[test]
+    fn release_by_another_agent_needs_force_plus_expired_lease() {
+        let (dir, store) = bus_setup();
+        create_task(&store, "p", "работа");
+        store.task_claim("p", 1, "dev-a", false, None).unwrap();
+        let err = store.task_release("p", 1, "dev-b", false).unwrap_err();
+        assert_eq!(err.to_string(), "task #1 is not claimed by 'dev-b'");
+        // lease живой: force не помогает (перезахват — T6/#50)
+        let err = store.task_release("p", 1, "dev-b", true).unwrap_err();
+        assert_eq!(err.to_string(), "task #1 is not claimed by 'dev-b'");
+        // состариваем lease в файле и проверяем ветку force (§3.2 строка 3)
+        let path = dir.path().join("p").join("tasks.json");
+        let mut v: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        v["tasks"][0]["lease_until"] = "2000-01-01T00:00:00Z".into();
+        fs::write(&path, serde_json::to_string_pretty(&v).unwrap() + "\n").unwrap();
+        let err = store.task_release("p", 1, "dev-b", false).unwrap_err();
+        assert_eq!(err.to_string(), "task #1 is not claimed by 'dev-b'");
+        let v2 = store.task_release("p", 1, "dev-b", true).unwrap();
+        assert_eq!(v2.task.status, Status::Pending);
+        assert!(v2.task.claimed_by.is_none() && v2.task.lease_until.is_none());
+    }
+
+    #[test]
+    fn lease_expiry_compare_is_lexicographic_and_conservative() {
+        let t = task_with_lease(Some("2026-01-01T00:10:00Z"));
+        assert!(lease_expired(&t, "2026-01-01T00:10:01Z"));
+        assert!(lease_expired(&t, "2026-01-01T00:10:00Z"), "граница включительно");
+        assert!(!lease_expired(&t, "2026-01-01T00:09:59Z"));
+        let none = task_with_lease(None);
+        assert!(
+            !lease_expired(&none, "2030-01-01T00:00:00Z"),
+            "нет lease_until → не истёк (консервативно до T6)"
+        );
+    }
+
+    #[test]
+    fn next_orders_by_priority_then_id_and_skips_claimed_blocked_foreign() {
+        let (_dir, store) = bus_setup();
+        store.task_create("p", "low", "", None, Some("low"), None, None).unwrap();
+        store.task_create("p", "high", "", None, Some("high"), None, None).unwrap();
+        store.task_create("p", "blocked", "", None, None, None, Some(vec![1])).unwrap();
+        store
+            .task_create("p", "чужая", "", None, None, Some("dev-b".to_string()), None)
+            .unwrap();
+        store
+            .task_create("p", "backlog", "", Some("backlog"), None, None, None)
+            .unwrap();
+        assert_eq!(
+            store.task_next("p", "dev-a", None, false).unwrap().unwrap().task.id,
+            2,
+            "сначала high"
+        );
+        store.task_claim("p", 2, "dev-a", false, None).unwrap();
+        assert_eq!(
+            store.task_next("p", "dev-a", None, false).unwrap().unwrap().task.id,
+            4,
+            "захваченная #2 и заблокированная #3 пропускаются; medium #4 раньше low #1"
+        );
+        assert_eq!(
+            store.task_next("p", "dev-b", None, true).unwrap().unwrap().task.id,
+            4,
+            "require_owner: своя #4"
+        );
+        assert_eq!(
+            store.task_next("p", "dev-a", None, true).unwrap().unwrap().task.id,
+            1,
+            "require_owner: задача без owner доступна"
+        );
+        // после completed у блокатора #3 становится доступной (medium, id 3 < 4)
+        store
+            .task_update("p", 1, None, None, None, Some("completed"), None, None, None)
+            .unwrap();
+        assert_eq!(store.task_next("p", "dev-a", None, false).unwrap().unwrap().task.id, 3);
+        // deleted у блокатора тоже разблокирует (§3.3)
+        store
+            .task_update("p", 3, None, None, None, Some("deleted"), None, None, None)
+            .unwrap();
+        assert!(
+            store.task_next("p", "dev-a", None, true).unwrap().is_none(),
+            "с require_owner чужая #4 не выдаётся — работы нет (None, не ошибка)"
+        );
+        assert_eq!(
+            store.task_next("p", "dev-a", None, false).unwrap().unwrap().task.id,
+            4,
+            "Д13: без require_owner claim свободный — чужая задача видна"
+        );
+    }
+
+    #[test]
+    fn next_returns_none_when_there_is_no_work() {
+        let (_dir, store) = bus_setup();
+        assert!(store.task_next("p", "dev-a", None, false).unwrap().is_none());
+        create_task(&store, "p", "работа");
+        store.task_claim("p", 1, "dev-a", false, None).unwrap();
+        assert!(store.task_next("p", "dev-b", None, false).unwrap().is_none());
+        // role — только подсказка: результат не меняется
+        assert!(store.task_next("p", "dev-b", Some("developer"), false).unwrap().is_none());
+        let err = store.task_next("p", "не валидный!", None, false).unwrap_err();
+        assert!(matches!(err, StoreError::InvalidAgent(_)), "{err}");
+    }
+
+    #[test]
+    fn update_and_manual_status_clear_claim_only_on_completed_or_deleted() {
+        let (_dir, store) = bus_setup();
+        create_task(&store, "p", "работа");
+        store.task_claim("p", 1, "dev-a", false, None).unwrap();
+        let v = store
+            .task_update("p", 1, Some("новая формулировка"), None, None, None, None, None, None)
+            .unwrap();
+        assert_eq!(v.task.claimed_by.as_deref(), Some("dev-a"), "§12.2: update не трогает claim");
+        assert!(v.task.lease_until.is_some());
+        let v = store
+            .task_update("p", 1, None, None, None, Some("completed"), None, None, None)
+            .unwrap();
+        assert!(v.task.claimed_by.is_none() && v.task.claimed_at.is_none() && v.task.lease_until.is_none());
+        // то же через UI-маршрут ручной смены статуса
+        create_task(&store, "p", "вторая");
+        store.task_claim("p", 2, "dev-a", false, None).unwrap();
+        let v = store.task_set_status("p", 2, "completed", None).unwrap();
+        assert!(v.task.claimed_by.is_none() && v.task.lease_until.is_none());
+    }
+
+    #[test]
+    fn migration_old_file_without_claim_fields_reads_and_regains_null_keys() {
+        let (dir, store) = bus_setup();
+        create_task(&store, "p", "старая задача");
+        let path = dir.path().join("p").join("tasks.json");
+        let mut v: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        for t in v["tasks"].as_array_mut().unwrap() {
+            for k in ["claimed_by", "claimed_at", "lease_until"] {
+                t.as_object_mut().unwrap().remove(k);
+            }
+        }
+        fs::write(&path, serde_json::to_string_pretty(&v).unwrap() + "\n").unwrap();
+        let got = store.task_get("p", 1).unwrap();
+        assert!(got.task.claimed_by.is_none() && got.task.lease_until.is_none(), "AC 5: старый файл читается");
+        store
+            .task_update("p", 1, Some("обновлено"), None, None, None, None, None, None)
+            .unwrap();
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("\"claimed_by\": null"), "ключи пишутся как null: {raw}");
+        // §2.3 key order: ищем каждый следующий ключ ПОСЛЕ предыдущего (в файле есть
+        // ещё и верхнеуровневые "project"/"next_id", поэтому сквозной поиск обязателен).
+        let mut pos = 0usize;
+        for key in [
+            "id", "project", "subject", "description", "result", "status", "priority",
+            "human_accepted", "owner", "claimed_by", "claimed_at", "lease_until", "blocked_by",
+            "created_at", "updated_at",
+        ] {
+            let needle = format!("\"{key}\":");
+            let found = raw[pos..].find(&needle);
+            let offset = found.unwrap_or_else(|| panic!("key {key} missing after position {pos}"));
+            pos += offset + needle.len();
+        }
+    }
+
+    #[test]
+    fn partial_migration_mixed_file_stays_valid() {
+        let (dir, store) = bus_setup();
+        create_task(&store, "p", "a");
+        create_task(&store, "p", "b");
+        let path = dir.path().join("p").join("tasks.json");
+        let mut v: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        for k in ["claimed_by", "claimed_at", "lease_until"] {
+            v["tasks"][0].as_object_mut().unwrap().remove(k);
+        }
+        fs::write(&path, serde_json::to_string_pretty(&v).unwrap() + "\n").unwrap();
+        assert_eq!(store.task_list("p", None, None, None).unwrap().len(), 2, "R5: смешанный файл читается");
+        store.task_claim("p", 1, "dev-a", false, None).unwrap();
+        let raw = fs::read_to_string(&path).unwrap();
+        assert_eq!(raw.matches("\"lease_until\":").count(), 2, "после записи ключи у всех задач");
+    }
+
+    #[test]
+    fn concurrent_claims_exactly_one_wins() {
+        let (dir, store) = bus_setup();
+        create_task(&store, "p", "гонка");
+        let (s1, s2) = (store.clone(), store.clone());
+        let h1 = std::thread::spawn(move || s1.task_claim("p", 1, "dev-a", false, None));
+        let h2 = std::thread::spawn(move || s2.task_claim("p", 1, "dev-b", false, None));
+        let results = [h1.join().unwrap(), h2.join().unwrap()];
+        let winners: Vec<String> = results
+            .iter()
+            .filter_map(|r| r.as_ref().ok())
+            .filter_map(|v| v.task.claimed_by.clone())
+            .collect();
+        let losers: Vec<String> = results
+            .iter()
+            .filter_map(|r| r.as_ref().err())
+            .map(|e| e.to_string())
+            .collect();
+        assert_eq!(winners.len(), 1, "ровно один успех: {winners:?} / {losers:?}");
+        assert_eq!(losers.len(), 1);
+        assert_eq!(losers[0], format!("task #1 already claimed by '{}'", winners[0]));
+        let listed = store.task_list("p", None, None, None).unwrap();
+        assert_eq!(listed.len(), 1, "tasks.json валиден и задача одна");
+        assert_eq!(listed[0].task.status, Status::InProgress);
+        assert_eq!(listed[0].task.claimed_by.as_deref(), Some(winners[0].as_str()));
+        let raw = fs::read_to_string(dir.path().join("p").join("tasks.json")).unwrap();
+        assert_eq!(raw.matches("\"claimed_by\":").count(), 1, "одна запись в файле");
     }
 }

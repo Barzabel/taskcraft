@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """MCP stdio probe for taskcraft-cli (docs/storage-and-tools-spec.md §5, Р.2–Р.7).
 
-Scenario: initialize -> tools/list (exactly 8) -> project_create -> task_create
+Scenario: initialize -> tools/list (exactly 11) -> project_create -> task_create
 -> task_get -> task_list (same subject) -> §11 human_accepted read-only checks
 -> journal roundtrip -> on-disk UTF-8 checks -> project isolation -> cwd
 independence -> cross-process persistence (same data dir) -> domain error ->
@@ -41,6 +41,10 @@ EXPECTED_TOOLS = {
     "task_get",
     "journal_append",
     "journal_read",
+    # v0.5 bus, фаза #46 (Д19: 8 → 11)
+    "task_claim",
+    "task_release",
+    "task_next",
 }
 CYR_SUBJECT = "Задача с кириллицей — ёжик"
 CYR_DESC = "Описание: проверка UTF-8 и точного равенства строк"
@@ -234,7 +238,7 @@ def main() -> int:
         tools = client.request("tools/list").get("tools", [])
         names = {t["name"] for t in tools}
         check(
-            "tools/list: exactly 8 tools with inputSchema",
+            "tools/list: exactly 11 tools with inputSchema",
             names == EXPECTED_TOOLS and all("inputSchema" in t for t in tools),
             str(sorted(names)),
         )
@@ -260,6 +264,140 @@ def main() -> int:
             any(x.get("id") == 1 and x.get("subject") == CYR_SUBJECT for x in lst),
             str(lst),
         )
+
+        # v0.5 #46 (bus-spec §3): task_claim / task_release / task_next.
+        # Own tasks only, deleted at the end — later checks must see the same state.
+        a = client.call_tool(
+            "task_create",
+            {"project": "probe", "subject": "claim A", "status": "pending", "owner": "dev-a"},
+        )
+        b = client.call_tool(
+            "task_create",
+            {"project": "probe", "subject": "claim B", "status": "pending", "owner": "dev-b"},
+        )
+        aid, bid = a["id"], b["id"]
+        check(
+            "claim: create leaves claimed_by/claimed_at/lease_until null",
+            a.get("claimed_by") is None
+            and a.get("claimed_at") is None
+            and a.get("lease_until") is None,
+            str(a),
+        )
+        cl = client.call_tool(
+            "task_claim", {"project": "probe", "id": aid, "agent": "dev-a"}
+        )
+        check(
+            "claim: pending -> in_progress + claimed_by/claimed_at/lease_until",
+            cl.get("status") == "in_progress"
+            and cl.get("claimed_by") == "dev-a"
+            and bool(cl.get("claimed_at"))
+            and bool(cl.get("lease_until"))
+            and cl.get("lease_until") > cl.get("claimed_at"),
+            str(cl),
+        )
+        noop = client.call_tool(
+            "task_claim", {"project": "probe", "id": aid, "agent": "dev-a"}
+        )
+        check(
+            "claim: same agent = no-op, updated_at unchanged",
+            noop.get("updated_at") == cl.get("updated_at")
+            and noop.get("claimed_by") == "dev-a",
+            f"{noop.get('updated_at')} vs {cl.get('updated_at')}",
+        )
+        client.expect_tool_error(
+            "task_claim",
+            {"project": "probe", "id": aid, "agent": "dev-b"},
+            f"task #{aid} already claimed by 'dev-a'",
+        )
+        client.expect_tool_error(
+            "task_claim",
+            {"project": "probe", "id": bid, "agent": "dev b!"},
+            "invalid agent: 'dev b!' (allowed: 1..64 chars of A-Za-z0-9._-)",
+        )
+        client.expect_tool_error(
+            "task_claim",
+            {"project": "probe", "id": bid, "agent": "dev-b", "lease_ttl": 5},
+            "invalid lease_ttl: 5 (allowed: 60..86400)",
+        )
+        client.expect_tool_error(
+            "task_claim",
+            {"project": "probe", "id": bid, "agent": "dev-a", "require_owner": True},
+            f"task #{bid} is assigned to 'dev-b', not 'dev-a'",
+        )
+        nxt_raw = client.call_tool_raw(
+            "task_next", {"project": "probe", "agent": "dev-a", "require_owner": True}
+        )
+        nxt_sc = nxt_raw.get("structuredContent") or {}
+        check(
+            "next: skips a claimed task and a task owned by another agent",
+            not nxt_raw.get("isError") and nxt_sc.get("id") not in (aid, bid),
+            str(nxt_sc)[:200],
+        )
+        rel = client.call_tool(
+            "task_release", {"project": "probe", "id": aid, "agent": "dev-a"}
+        )
+        check(
+            "release: in_progress -> pending, all three claim fields null",
+            rel.get("status") == "pending"
+            and rel.get("claimed_by") is None
+            and rel.get("claimed_at") is None
+            and rel.get("lease_until") is None,
+            str(rel),
+        )
+        client.expect_tool_error(
+            "task_release",
+            {"project": "probe", "id": aid, "agent": "dev-a"},
+            f"task #{aid} is not in progress",
+        )
+        bl = client.call_tool(
+            "task_create",
+            {"project": "probe", "subject": "claim backlog", "status": "backlog"},
+        )
+        client.expect_tool_error(
+            "task_claim",
+            {"project": "probe", "id": bl["id"], "agent": "dev-z"},
+            "invalid status for claim: 'backlog' (allowed: pending)",
+        )
+        client.call_tool(
+            "task_update", {"project": "probe", "id": bl["id"], "status": "deleted"}
+        )
+        # blocked_by gate: C is blocked by B (pending, not completed) -> not offered
+        c = client.call_tool(
+            "task_create",
+            {
+                "project": "probe",
+                "subject": "claim C blocked",
+                "status": "pending",
+                "owner": "dev-a",
+                "priority": "high",
+                "blocked_by": [bid],
+            },
+        )
+        cid = c["id"]
+        blocked_raw = client.call_tool_raw(
+            "task_next", {"project": "probe", "agent": "dev-a", "require_owner": True}
+        )
+        check(
+            "next: skips a task whose blocked_by is not completed",
+            not blocked_raw.get("isError")
+            and (blocked_raw.get("structuredContent") or {}).get("id") != cid,
+            str(blocked_raw.get("structuredContent"))[:200],
+        )
+        client.call_tool(
+            "task_update", {"project": "probe", "id": bid, "status": "completed"}
+        )
+        after = client.call_tool(
+            "task_next", {"project": "probe", "agent": "dev-a", "require_owner": True}
+        )
+        check(
+            "next: offered once the blocker is completed; priority before id",
+            isinstance(after, dict) and after.get("id") == cid,
+            str(after)[:200],
+        )
+        for tid in (aid, bid, cid):
+            client.call_tool(
+                "task_update", {"project": "probe", "id": tid, "status": "deleted"}
+            )
 
         # §10 result: create always "", extra key ignored, schema doc verbatim
         check('result: create defaults to ""', t.get("result") == "", str(t))
