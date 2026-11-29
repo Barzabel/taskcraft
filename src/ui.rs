@@ -2,12 +2,13 @@
 //!
 //! Binds 127.0.0.1 only, serves one embedded HTML page (no external assets),
 //! two JSON read endpoints per docs/storage-and-tools-spec.md §4 and — since
-//! v0.4 (§11) — exactly three human write routes:
+//! v0.4 (§11) + #35 slice A — exactly four human write routes:
 //!   GET  /api/projects                         -> [{"name","created_at","task_count"}]
 //!   GET  /api/tasks?project=<name>             -> {"project","tasks":[Task]} (deleted hidden)
 //!   POST /api/tasks                            -> create (payload {project,subject,description?,priority?})
 //!   POST /api/tasks/{id}/transfer?project=<n>  -> backlog -> in_progress + owner
 //!   POST /api/tasks/{id}/accept?project=<n>    -> set/unset human_accepted (completed only)
+//!   POST /api/tasks/{id}/status?project=<n>    -> manual status change (payload {status, owner?})
 //! Write security (checked BEFORE the payload is parsed): Content-Type must be
 //! application/json (else 415); Origin (if present) and Host must be
 //! 127.0.0.1:7878 / localhost:7878 (else 403). Rejected requests never mutate files.
@@ -268,10 +269,19 @@ struct AcceptPayload {
     accepted: bool,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StatusPayload {
+    status: String,
+    #[serde(default)]
+    owner: Option<String>,
+}
+
 enum WriteRoute<'a> {
     Create,
     Transfer(&'a str),
     Accept(&'a str),
+    Status(&'a str),
 }
 
 /// The exactly three v0.4 write routes (§11); anything else is not a write route.
@@ -285,6 +295,7 @@ fn write_route_for(path: &str) -> Option<WriteRoute<'_>> {
             return match action {
                 "transfer" => Some(WriteRoute::Transfer(id)),
                 "accept" => Some(WriteRoute::Accept(id)),
+                "status" => Some(WriteRoute::Status(id)),
                 _ => None,
             };
         }
@@ -415,6 +426,20 @@ fn handle_accept(req: &Request, store: &Store, id: u64) -> Vec<u8> {
     }
 }
 
+fn handle_status(req: &Request, store: &Store, id: u64) -> Vec<u8> {
+    let Some(project) = query_param(&req.query, "project") else {
+        return json_response(400, &error_body("missing query parameter: project"));
+    };
+    let payload: StatusPayload = match serde_json::from_slice(&req.body) {
+        Ok(p) => p,
+        Err(e) => return json_response(400, &error_body(&e.to_string())),
+    };
+    match store.task_set_status(&project, id, &payload.status, payload.owner) {
+        Ok(v) => task_json_response(&v),
+        Err(e) => json_response(error_status(&e), &error_body(&e.to_string())),
+    }
+}
+
 fn error_status(e: &StoreError) -> u16 {
     match e {
         StoreError::ProjectNotFound(_)
@@ -471,6 +496,12 @@ fn route(req: &Request, store: &Store) -> Vec<u8> {
                 },
                 WriteRoute::Accept(id) => match id.parse::<u64>() {
                     Ok(n) => handle_accept(req, store, n),
+                    Err(_) => {
+                        json_response(400, &error_body(&format!("invalid task id: '{id}'")))
+                    }
+                },
+                WriteRoute::Status(id) => match id.parse::<u64>() {
+                    Ok(n) => handle_status(req, store, n),
                     Err(_) => {
                         json_response(400, &error_body(&format!("invalid task id: '{id}'")))
                     }
@@ -1111,8 +1142,22 @@ mod tests {
             ".accept-label { display: flex; align-items: center; gap: 8px; cursor: pointer; }"
         ));
         assert!(INDEX_HTML.contains(
-            ".accept-label input[type=\"checkbox\"] { width: 16px; height: 16px; margin: 0; \
-             accent-color: var(--accent); }"
+            ".accept-box { display: inline-flex; width: 18px; height: 18px; \
+             flex-shrink: 0; align-items: center; justify-content: center; \
+             border-radius: var(--radius-chip); border: 1.5px solid var(--border); \
+             background: var(--surface); transition: border-color 120ms ease, \
+             background-color 120ms ease; }"
+        ));
+        assert!(INDEX_HTML.contains(
+            ".accept-flag:checked + .accept-box { border-color: var(--accent); \
+             background: var(--accent); }"
+        ));
+        assert!(INDEX_HTML.contains(
+            ".accept-flag:focus-visible + .accept-box { outline: 2px solid var(--accent); \
+             outline-offset: 2px; }"
+        ));
+        assert!(INDEX_HTML.contains(
+            ".accept-flag:disabled + .accept-box { opacity: .55; cursor: default; }"
         ));
         assert!(
             INDEX_HTML.contains("card-accepted"),
@@ -1123,7 +1168,10 @@ mod tests {
             "accepted badge text missing"
         );
         assert!(INDEX_HTML.contains(
-            ".card-accepted { display: inline-block; margin-top: 8px; margin-right: 4px; }"
+            ".card-accepted { display: inline-block; margin-top: 8px; margin-right: 4px; padding: 1px 6px 2px; border-radius: 4px; \
+             border: 1px solid var(--border); background: transparent; \
+             font-family: var(--mono); font-variant-numeric: tabular-nums; \
+             font-size: 12px; color: var(--text-2); }"
         ));
         assert!(
             INDEX_HTML.contains("t.human_accepted !== true"),

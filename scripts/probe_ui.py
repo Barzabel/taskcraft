@@ -496,6 +496,100 @@ def main():
               st == 400 and (t or {}).get("error", "").startswith("unknown field `x`")
               and hashlib.sha256(wfile.read_bytes()).hexdigest() == sha_before, (st, t))
 
+        # --- §13/#35: write-маршрут POST /api/tasks/{id}/status (slice A) ---
+        # A1: backlog -> pending
+        run_cli(exe, data_dir, "task", "create", "w", "для статуса", "--status", "backlog")
+        st, t, _ = post_json(port, "/api/tasks/2/status?project=w", {"status": "pending"})
+        check("A1: POST /status backlog->pending -> 200, status=pending, updated_at новее",
+              st == 200 and t.get("status") == "pending"
+              and t.get("updated_at") > "2026-11-29T12:00:00Z", (st, t))
+        # A2: deleted -> 400
+        sha_before = hashlib.sha256(wfile.read_bytes()).hexdigest()
+        st, t, _ = post_json(port, "/api/tasks/2/status?project=w", {"status": "deleted"})
+        check("A2: status=deleted -> 400 invalid status for manual change: 'deleted', sha неизменен",
+              st == 400 and t == {"error": "invalid status for manual change: 'deleted'"}
+              and hashlib.sha256(wfile.read_bytes()).hexdigest() == sha_before, (st, t))
+        # A3: same status -> 400
+        sha_before = hashlib.sha256(wfile.read_bytes()).hexdigest()
+        st, t, _ = post_json(port, "/api/tasks/2/status?project=w", {"status": "pending"})
+        check("A3: то же значение -> 400 task #2 already has status 'pending', sha неизменен",
+              st == 400 and t == {"error": "task #2 already has status 'pending'"}
+              and hashlib.sha256(wfile.read_bytes()).hexdigest() == sha_before, (st, t))
+        # A4: in_progress без owner -> 400
+        sha_before = hashlib.sha256(wfile.read_bytes()).hexdigest()
+        st, t, _ = post_json(port, "/api/tasks/2/status?project=w", {"status": "in_progress"})
+        check("A4: in_progress без owner -> 400 owner is required for in_progress, sha неизменен",
+              st == 400 and t == {"error": "owner is required for in_progress"}
+              and hashlib.sha256(wfile.read_bytes()).hexdigest() == sha_before, (st, t))
+        # A5: in_progress с owner -> 200, claimed_* = null
+        st, t, _ = post_json(port, "/api/tasks/2/status?project=w", {"status": "in_progress", "owner": "developer"})
+        check("A5: in_progress с owner -> 200, status=in_progress, owner=developer, claimed_* = null",
+              st == 200 and t.get("status") == "in_progress" and t.get("owner") == "developer"
+              and t.get("claimed_by") is None and t.get("claimed_at") is None and t.get("lease_until") is None,
+              (st, t))
+        # A6: completed -> in_progress сбрасывает human_accepted
+        run_cli(exe, data_dir, "task", "update", "w", "2", "--status", "completed")
+        st, t, _ = post_json(port, "/api/tasks/2/accept?project=w", {"accepted": True})
+        check("подготовка A6: accept -> human_accepted=true", st == 200 and t.get("human_accepted") is True, (st, t))
+        st, t, _ = post_json(port, "/api/tasks/2/status?project=w", {"status": "in_progress", "owner": "dev2"})
+        check("A6: completed+accepted -> in_progress: human_accepted=false (auto-reset)",
+              st == 200 and t.get("status") == "in_progress" and t.get("human_accepted") is False, (st, t))
+        # A7: completed -> human_accepted остаётся false (use fresh task #3)
+        run_cli(exe, data_dir, "task", "create", "w", "для A7", "--status", "completed")
+        st, t, _ = post_json(port, "/api/tasks/3/status?project=w", {"status": "completed"})
+        check("A7: ->completed: human_accepted остаётся false",
+              st == 200 and t.get("status") == "completed" and t.get("human_accepted") is False, (st, t))
+        # A8: blocked при пустом blocked_by -> 200
+        st, t, _ = post_json(port, "/api/tasks/3/status?project=w", {"status": "blocked"})
+        check("A8: ->blocked при пустом blocked_by -> 200",
+              st == 200 and t.get("status") == "blocked", (st, t))
+        # A9: security на новом маршруте (raw requests, post_json adds CT)
+        sha_before = hashlib.sha256(wfile.read_bytes()).hexdigest()
+        # A9a: no Content-Type
+        payload = json.dumps({"status": "pending"}).encode("utf-8")
+        head = (b"POST /api/tasks/3/status?project=w HTTP/1.1\r\nHost: " + ALLOWED_HOST.encode()
+                + b"\r\nContent-Length: " + str(len(payload)).encode() + b"\r\nConnection: close\r\n\r\n" + payload)
+        st, _, rb = parse_response(raw_request(port, head))
+        check("A9a: status без CT -> 415, sha неизменен",
+              st == 415 and json.loads(rb.decode("utf-8")) == {"error": ERR_MEDIA_TYPE}
+              and hashlib.sha256(wfile.read_bytes()).hexdigest() == sha_before, (st, rb[:80]))
+        # A9b: foreign Origin
+        head = (b"POST /api/tasks/3/status?project=w HTTP/1.1\r\nHost: " + ALLOWED_HOST.encode()
+                + b"\r\nContent-Type: application/json\r\nContent-Length: " + str(len(payload)).encode()
+                + b"\r\nOrigin: http://evil.example\r\nConnection: close\r\n\r\n" + payload)
+        st, _, rb = parse_response(raw_request(port, head))
+        check("A9b: status чужой Origin -> 403, sha неизменен",
+              st == 403 and json.loads(rb.decode("utf-8")) == {"error": ERR_ORIGIN}
+              and hashlib.sha256(wfile.read_bytes()).hexdigest() == sha_before, (st, rb[:80]))
+        # A9c: foreign Host
+        head = (b"POST /api/tasks/3/status?project=w HTTP/1.1\r\nHost: evil.example:7878\r\n"
+                b"Content-Type: application/json\r\nContent-Length: " + str(len(payload)).encode()
+                + b"\r\nConnection: close\r\n\r\n" + payload)
+        st, _, rb = parse_response(raw_request(port, head))
+        check("A9c: status чужой Host -> 403, sha неизменен",
+              st == 403 and json.loads(rb.decode("utf-8")) == {"error": ERR_HOST}
+              and hashlib.sha256(wfile.read_bytes()).hexdigest() == sha_before, (st, rb[:80]))
+        # A9d: unknown field
+        payload2 = json.dumps({"status": "pending", "extra": 1}).encode("utf-8")
+        head = (b"POST /api/tasks/3/status?project=w HTTP/1.1\r\nHost: " + ALLOWED_HOST.encode()
+                + b"\r\nContent-Type: application/json\r\nContent-Length: " + str(len(payload2)).encode()
+                + b"\r\nConnection: close\r\n\r\n" + payload2)
+        st, _, rb = parse_response(raw_request(port, head))
+        check("A9d: status лишний ключ -> 400, sha неизменен",
+              st == 400 and json.loads(rb.decode("utf-8")).get("error", "").startswith("unknown field `extra`")
+              and hashlib.sha256(wfile.read_bytes()).hexdigest() == sha_before, (st, rb[:80]))
+        # A10: ровно 4 write-маршрута
+        write_routes = ["/api/tasks", "/api/tasks/1/transfer", "/api/tasks/1/accept", "/api/tasks/1/status"]
+        for r in write_routes:
+            st, t, _ = post_json(port, r + "?project=w", {})
+            check(f"A10: {r} принимает POST", st in (200, 400, 409), (r, st))
+        for m in ("PUT", "DELETE", "PATCH"):
+            st, _, _ = http(m, "/api/tasks/1/status?project=w", port)
+            check(f"A10: {m} /status -> 405", st == 405, (m, st))
+        # POST /unknown -> 405 (как POST /nope: не-write-путь, только GET разрешён)
+        st, hd, _ = http("POST", "/api/tasks/1/unknown?project=w", port)
+        check("A10: POST /unknown -> 405 Allow: GET", st == 405 and hd.get("Allow") == "GET", (st, hd))
+
         # --- §11 D4: человеческий поток create -> transfer -> accept, данные бейджа (AC13/14) ---
         run_cli(exe, data_dir, "project", "create", "h")
         hfile = data_dir / "h" / "tasks.json"

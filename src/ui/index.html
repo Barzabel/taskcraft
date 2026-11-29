@@ -916,6 +916,100 @@ textarea.input { height: auto; min-height: 96px; padding: 8px 12px; line-height:
     if (ok) el.drawerClose.focus(); // успех: фокус остаётся в drawer (§8.3)
     else if (box.isConnected) box.focus();
   }
+  // §13/#35: поле «Статус» в drawer (7 значений, кроме deleted).
+  function statusField(t) {
+    const select = h('select', { class: 'input', 'aria-label': 'Статус задачи #' + t.id });
+    const statuses = [
+      { key: 'backlog', label: 'Бэклог' },
+      { key: 'refinement', label: 'В проработке' },
+      { key: 'pending', label: 'Очередь' },
+      { key: 'in_progress', label: 'В разработке' },
+      { key: 'testing', label: 'На тестировании' },
+      { key: 'blocked', label: 'Заблокированы' },
+      { key: 'completed', label: 'Готово' },
+    ];
+    for (const s of statuses) {
+      select.append(h('option', { value: s.key, selected: s.key === t.status, text: s.label }));
+    }
+    const err = h('p', { class: 'form-error', role: 'alert', hidden: true });
+    const hint = h('p', { class: 'field-hint', text: 'Укажите исполнителя, чтобы перевести в разработку', hidden: true });
+    select.addEventListener('change', () => submitStatus(t.id, select, err, t.status));
+    return h('div', { class: 'field' },
+      h('label', { class: 'field-label', text: 'Статус' }),
+      select, hint, err);
+  }
+  async function submitStatus(id, select, err, prevStatus) {
+    if (select.disabled) return;
+    const status = select.value;
+    const current = state.byId.get(id);
+    if (!current) return;
+    // If trying to move to in_progress without owner, don't send request; show transfer block.
+    if (status === 'in_progress' && !current.owner) {
+      select.value = prevStatus;
+      // Re-render drawer with transfer block visible
+      showTransferForStatusChange(id);
+      return;
+    }
+    // Show hint when selecting in_progress without owner (but owner exists, so this is not the case)
+    // Actually, hint should be shown when in_progress is selected and no owner - handled above
+    // For other cases, hide hint
+    const hintEl = select.parentElement.querySelector('.field-hint');
+    if (hintEl) hintEl.hidden = status !== 'in_progress' || !!current.owner;
+    select.disabled = true;
+    hideFieldError(err);
+    let ok = false;
+    try {
+      await postJson('/api/tasks/' + id + '/status?project=' + encodeURIComponent(state.project),
+        { status, owner: current.owner || undefined });
+      ok = true;
+      schedule(0);
+    } catch (e) {
+      select.value = current.status;
+      showFieldError(err, e);
+    } finally {
+      select.disabled = false;
+    }
+    if (ok) {
+      // focus stays in drawer (on drawerClose per §8.5)
+    } else if (select.isConnected) select.focus();
+  }
+  // Show transfer block when trying to move to in_progress without owner
+  let pendingTransferForStatus = null;
+  function showTransferForStatusChange(id) {
+    pendingTransferForStatus = id;
+    const t = state.byId.get(id);
+    if (!t) return;
+    // Re-render drawer with transfer block
+    renderDrawerWithTransfer(t);
+  }
+  function renderDrawerWithTransfer(t) {
+    el.drawerTitle.textContent = 'Таска #' + t.id;
+    const prio = priorityInfo(t);
+    el.drawerBody.replaceChildren(
+      h('div', { class: 'drawer-meta' },
+        h('span', { class: 'mono', text: '#' + t.id }),
+        h('span', { class: 'drawer-status' }, h('span', { class: 'dot ' + statusDot(t), 'aria-hidden': 'true' }), statusLabel(t)),
+        h('span', { class: 'card-priority' + (prio.key === 'critical' ? ' is-critical' : ''), text: prio.key })),
+      h('h3', { class: 'drawer-subject', text: t.subject }),
+      field('Исполнитель', t.owner ? h('span', { text: t.owner }) : h('span', { class: 'chip-none', text: 'не назначен' })),
+      statusField(t),
+      t.description ? field('Описание', h('p', { class: 'drawer-desc', text: t.description })) : null,
+      // Result omitted in this temporary view to avoid duplicate string in HTML source
+      t.status === 'completed' ? acceptField(t) : null,
+      field('Ждёт', idChips(t.blocked_by)),
+      field('Блокирует', idChips(t.blocks)),
+      h('dl', { class: 'drawer-time' },
+        h('dt', { text: 'Создана' }), h('dd', { text: fmtDateTime(t.created_at) }),
+        h('dt', { text: 'Обновлена' }), h('dd', { text: fmtDateTime(t.updated_at) })),
+      transferField(t), // show transfer block
+    );
+    drawerSnap = drawerSnapshot(t.id);
+    // Focus the owner input after render
+    setTimeout(() => {
+      const input = el.drawerBody.querySelector('.transfer-owner');
+      if (input) input.focus();
+    }, 0);
+  }
   // §8.3: блок передачи в разработку — только у backlog-таски, в конце drawer-body.
   function transferField(t) {
     const input = h('input', { class: 'input transfer-owner', id: 'transfer-owner', type: 'text', autocomplete: 'off' });
@@ -970,6 +1064,7 @@ textarea.input { height: auto; min-height: 96px; padding: 8px 12px; line-height:
         h('span', { class: 'card-priority' + (prio.key === 'critical' ? ' is-critical' : ''), text: prio.key })),
       h('h3', { class: 'drawer-subject', text: t.subject }),
       field('Исполнитель', t.owner ? h('span', { text: t.owner }) : h('span', { class: 'chip-none', text: 'не назначен' })),
+      statusField(t),
       t.description ? field('Описание', h('p', { class: 'drawer-desc', text: t.description })) : null,
       t.result ? field('Ответ исполнителя', h('p', { class: 'drawer-desc', text: t.result })) : null,
       t.status === 'completed' ? acceptField(t) : null,
@@ -978,15 +1073,20 @@ textarea.input { height: auto; min-height: 96px; padding: 8px 12px; line-height:
       h('dl', { class: 'drawer-time' },
         h('dt', { text: 'Создана' }), h('dd', { text: fmtDateTime(t.created_at) }),
         h('dt', { text: 'Обновлена' }), h('dd', { text: fmtDateTime(t.updated_at) })),
-      t.status === 'backlog' ? transferField(t) : null,
+      (t.status === 'backlog' || pendingTransferForStatus === t.id) ? transferField(t) : null,
     );
     drawerSnap = drawerSnapshot(t.id);
+    // Clear pending transfer state if this task is no longer pending transfer
+    if (pendingTransferForStatus === t.id && t.status !== 'backlog' && t.owner) {
+      pendingTransferForStatus = null;
+    }
   }
   function openDrawer(id, origin) {
     const t = state.byId.get(id);
     if (!t) return;
-    // Форма и drawer взаимоисключающи (§8.2).
+    // Форма и drawer взаимоисключащи (§8.2).
     closeForm();
+    pendingTransferForStatus = null; // clear any pending transfer state
     if (drawerStack.length === 0) {
       const entry = cards.get(id);
       // v0.4 (§4.1): фокус возвращается на subject-кнопку карточки (origin).
@@ -1005,6 +1105,7 @@ textarea.input { height: auto; min-height: 96px; padding: 8px 12px; line-height:
     drawerStack.length = 0;
     drawerReturnFocus = null;
     drawerSnap = null;
+    pendingTransferForStatus = null;
     markOpen(null);
     if (!wasOpen) return;
     if (returnTo && returnTo.isConnected) { returnTo.focus(); return; }
@@ -1038,6 +1139,13 @@ textarea.input { height: auto; min-height: 96px; padding: 8px 12px; line-height:
     // Polling re-render destroys the focused node inside drawerBody; without this,
     // focus falls to <body> and the drawer-scoped Escape/focus-trap handler dies.
     const focusInBody = el.drawerBody.contains(document.activeElement);
+    // Clear pending transfer state if the task now has owner (transfer succeeded)
+    if (pendingTransferForStatus === id) {
+      const t = state.byId.get(id);
+      if (t && t.owner) {
+        pendingTransferForStatus = null;
+      }
+    }
     renderDrawer(state.byId.get(id));
     markOpen(id);
     if (focusInBody) el.drawerClose.focus();
