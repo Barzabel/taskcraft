@@ -91,7 +91,7 @@
 `force` доступен только CLI (`task release <project> <id> --agent <a> --force`), в MCP-схеме отсутствует.
 
 3.3. `task_next { project, agent, role?, require_owner? }` → Task | null
-Критерии выбора: `status == pending`; все `blocked_by` в `completed` (или `deleted`); захват свободен либо lease истёк; при `require_owner=true` — owner null или == agent; если задан `role` — учитывается как подсказка (фильтр по совпадению с subject-префиксом не делаем, роль только для логов/сортировки). Порядок: priority (critical > high > medium > low), затем id по возрастанию. Пустой результат — `null`, isError=false (это не ошибка, а «нет работы»).
+Критерии выбора: `status == pending` **либо `status == in_progress` с истёкшим lease** (дельта T6/#50: иначе брошенную агентом задачу никто не подхватит); все `blocked_by` в `completed` (или `deleted`); захват свободен либо lease истёк; при `require_owner=true` — owner null или == agent; если задан `role` — учитывается как подсказка (фильтр по совпадению с subject-префиксом не делаем, роль только для логов/сортировки). Порядок: priority (critical > high > medium > low), затем id по возрастанию. Пустой результат — `null`, isError=false (это не ошибка, а «нет работы»).
 
 3.4. `task_heartbeat { project, id, agent }` (T6, #50)
 | До | После | Результат |
