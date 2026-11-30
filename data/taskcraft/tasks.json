@@ -692,8 +692,8 @@
       "project": "taskcraft",
       "subject": "[BUS] task_wait: long-poll ожидание новой задачи (MCP + CLI)",
       "description": "Реализовать доставку событий без push: MCP task_wait(project, agent, timeout_ms ≤ 300000) — возвращает первую доступную задачу для агента (логика task_next) либо пустой результат по таймауту; реализация — опрос mtime/содержимого tasks.json с интервалом 200–500 мс внутри одного вызова, без блокировки каталога (читатели лок не берут); CLI: task wait <project> --agent <a> --timeout <ms>. Ограничения: не держать лок, не писать ничего при таймауте, отмена по закрытию клиента. Тесты: таймаут, появление задачи из второго процесса (parallel), не мешает параллельной записи.\nAC: 1) build 0 + тесты; 2) task_wait с пустой очередью возвращает пусто ровно по истечении timeout (±1 c); 3) создание задачи вторым процессом во время wait → wait возвращает её не позже чем через 1 c; 4) во время wait сторонний task_create не падает по лок-таймауту (parallel probe зелёный); 5) timeout_ms > 300000 и < 1 → точные ошибки; 6) probe_mcp OK с новым числом инструментов.",
-      "result": "",
-      "status": "in_progress",
+      "result": "Реализован task_wait (T5/#49): long-poll MCP tool + CLI.",
+      "status": "testing",
       "priority": "medium",
       "human_accepted": false,
       "owner": "developer",
@@ -701,7 +701,7 @@
         46
       ],
       "created_at": "2026-11-29T21:12:35Z",
-      "updated_at": "2026-11-30T00:00:39Z"
+      "updated_at": "2026-11-30T00:01:33Z"
     },
     {
       "id": 50,
