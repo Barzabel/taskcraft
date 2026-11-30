@@ -1,0 +1,13 @@
+{
+  "task_id": 2,
+  "next_id": 2,
+  "comments": [
+    {
+      "id": 1,
+      "author": "kimi",
+      "role": "agent",
+      "text": "Интеграционный PASS с #4: cargo test 136/136, release build 0, fmt/diff 0, probe_mcp OK, probe_parallel OK, probe_ui 157, probe_bus_agent POC OK; clippy только 7 прежних warnings. Повторный review: Critical/Important нет. Live board обновлена, HTML содержит /edit и editSessionGeneration. Готово к человеческой приёмке.",
+      "created_at": "2026-11-30T18:29:06Z"
+    }
+  ]
+}

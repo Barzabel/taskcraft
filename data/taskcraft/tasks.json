@@ -1,6 +1,6 @@
 {
   "project": "taskcraft",
-  "next_id": 72,
+  "next_id": 73,
   "tasks": [
     {
       "id": 1,
@@ -12,9 +12,6 @@
       "priority": "medium",
       "human_accepted": false,
       "owner": null,
-      "claimed_by": null,
-      "claimed_at": null,
-      "lease_until": null,
       "blocked_by": [],
       "created_at": "2026-11-29T09:25:04Z",
       "updated_at": "2026-11-29T09:25:04Z"
@@ -24,17 +21,14 @@
       "project": "taskcraft",
       "subject": "UI-редактирование тасок (v0.2)",
       "description": "",
-      "result": "",
-      "status": "backlog",
+      "result": "Реализовано UI-редактирование задач: drawer форма subject/description/priority/owner/blocked_by + strict POST /api/tasks/{id}/edit. Все поля optional, {} no-op, owner null/empty снимается, blocked_by валидируются; Store::task_update сохраняет result/status/human_accepted/claim. Добавлены security/no-op/persistence/API и HTML тесты. После review исправлены no-op save (явный renderDrawer) и delayed POST isolation через editSessionGeneration с invalidation на close/reopen; повторный review: Critical/Important нет. Файлы src/ui.rs, src/ui/index.html, scripts/probe_ui.py, docs/ui-spec.md §12. Агентские проверки TEMP: cargo test 136/136, release build 0, UI probe 157, Playwright 29/29 включая edit всех полей, no-op, delayed Esc/reopen, comments/accept/status/drag/focus. Известное ограничение last-write-wins при внешнем одновременном редактировании задокументировано. Идёт интеграционный прогон с #4.",
+      "status": "testing",
       "priority": "medium",
       "human_accepted": false,
-      "owner": null,
-      "claimed_by": null,
-      "claimed_at": null,
-      "lease_until": null,
+      "owner": "agent-ui",
       "blocked_by": [],
       "created_at": "2026-11-29T09:25:04Z",
-      "updated_at": "2026-11-29T09:25:04Z"
+      "updated_at": "2026-11-30T18:21:58Z"
     },
     {
       "id": 3,
@@ -46,9 +40,6 @@
       "priority": "medium",
       "human_accepted": false,
       "owner": null,
-      "claimed_by": null,
-      "claimed_at": null,
-      "lease_until": null,
       "blocked_by": [],
       "created_at": "2026-11-29T09:25:04Z",
       "updated_at": "2026-11-30T17:06:00Z"
@@ -58,34 +49,30 @@
       "project": "taskcraft",
       "subject": "Детект проекта по cwd (v0.2)",
       "description": "",
-      "result": "",
-      "status": "backlog",
+      "result": "Готово и прошло независимый review без Critical/Important. Реализована детекция проекта по cwd для всех task/journal команд: explicit project приоритетен; nearest ancestor data/<basename>/project.json для root/nested; --data-dir/env принимает только basename cwd, без угадывания чужого проекта; missing/ambiguous ошибки понятны. Optional positional корректно нормализуется для operand. Файлы src/main.rs, README.md, docs/storage-and-tools-spec.md. Проверки TEMP: первоначально 134/134 + release/E2E; после review добавлена матрица 30 parse→normalize кейсов для всех команд и сохранённый дочерний E2E через TASKCRAFT_DATA_DIR. Финально cargo test 136/136, focused tests зелёные, rustfmt/diff check 0. Production-логика на fix-раунде не менялась. Остаётся интеграционный прогон с #2.",
+      "status": "testing",
       "priority": "medium",
       "human_accepted": false,
-      "owner": null,
-      "claimed_by": null,
-      "claimed_at": null,
-      "lease_until": null,
+      "owner": "agent-cwd",
       "blocked_by": [],
       "created_at": "2026-11-29T09:25:04Z",
-      "updated_at": "2026-11-29T09:25:04Z"
+      "updated_at": "2026-11-30T18:04:56Z"
     },
     {
       "id": 5,
       "project": "taskcraft",
       "subject": "Автоназначение: валидация owner по типу работы",
       "description": "",
-      "result": "",
-      "status": "backlog",
+      "result": "Проект правил подготовлен в docs/workflow-roles.md §11. Production-валидация owner по типу работы намеренно заблокирована до приёмки #71 и identity/role slice #70: нельзя выводить роль из имени owner или самозаявленной строки. После согласования нужны единые validate_owner/validate_claimant, fail-closed typed tasks, проверка итогового состояния под project lock и матричные тесты. Код не менялся.",
+      "status": "blocked",
       "priority": "medium",
       "human_accepted": false,
-      "owner": null,
-      "claimed_by": null,
-      "claimed_at": null,
-      "lease_until": null,
-      "blocked_by": [],
+      "owner": "agent-workflow",
+      "blocked_by": [
+        71
+      ],
       "created_at": "2026-11-29T09:25:04Z",
-      "updated_at": "2026-11-29T09:25:04Z"
+      "updated_at": "2026-11-30T17:35:32Z"
     },
     {
       "id": 6,
@@ -97,9 +84,6 @@
       "priority": "medium",
       "human_accepted": false,
       "owner": "kimi",
-      "claimed_by": null,
-      "claimed_at": null,
-      "lease_until": null,
       "blocked_by": [],
       "created_at": "2026-11-29T09:25:04Z",
       "updated_at": "2026-11-30T17:13:16Z"
@@ -114,9 +98,6 @@
       "priority": "medium",
       "human_accepted": true,
       "owner": "developer2",
-      "claimed_by": null,
-      "claimed_at": null,
-      "lease_until": null,
       "blocked_by": [],
       "created_at": "2026-11-29T11:25:12Z",
       "updated_at": "2026-11-29T20:31:14Z"
@@ -131,9 +112,6 @@
       "priority": "medium",
       "human_accepted": false,
       "owner": "product-team",
-      "claimed_by": null,
-      "claimed_at": null,
-      "lease_until": null,
       "blocked_by": [],
       "created_at": "2026-11-29T11:25:29Z",
       "updated_at": "2026-11-29T11:25:43Z"
@@ -148,9 +126,6 @@
       "priority": "medium",
       "human_accepted": true,
       "owner": "leader",
-      "claimed_by": null,
-      "claimed_at": null,
-      "lease_until": null,
       "blocked_by": [],
       "created_at": "2026-11-29T11:36:52Z",
       "updated_at": "2026-11-29T20:31:08Z"
@@ -165,9 +140,6 @@
       "priority": "medium",
       "human_accepted": true,
       "owner": "designer2",
-      "claimed_by": null,
-      "claimed_at": null,
-      "lease_until": null,
       "blocked_by": [],
       "created_at": "2026-11-29T11:36:52Z",
       "updated_at": "2026-11-29T20:30:58Z"
@@ -182,9 +154,6 @@
       "priority": "medium",
       "human_accepted": true,
       "owner": "developer2",
-      "claimed_by": null,
-      "claimed_at": null,
-      "lease_until": null,
       "blocked_by": [],
       "created_at": "2026-11-29T11:36:52Z",
       "updated_at": "2026-11-29T20:30:56Z"
@@ -199,9 +168,6 @@
       "priority": "medium",
       "human_accepted": true,
       "owner": "leader",
-      "claimed_by": null,
-      "claimed_at": null,
-      "lease_until": null,
       "blocked_by": [],
       "created_at": "2026-11-29T11:36:52Z",
       "updated_at": "2026-11-29T20:30:53Z"
@@ -216,9 +182,6 @@
       "priority": "medium",
       "human_accepted": true,
       "owner": "designer2",
-      "claimed_by": null,
-      "claimed_at": null,
-      "lease_until": null,
       "blocked_by": [],
       "created_at": "2026-11-29T11:36:52Z",
       "updated_at": "2026-11-29T20:30:49Z"
@@ -233,9 +196,6 @@
       "priority": "medium",
       "human_accepted": true,
       "owner": "developer3",
-      "claimed_by": null,
-      "claimed_at": null,
-      "lease_until": null,
       "blocked_by": [],
       "created_at": "2026-11-29T11:36:52Z",
       "updated_at": "2026-11-29T20:30:45Z"
@@ -250,9 +210,6 @@
       "priority": "high",
       "human_accepted": true,
       "owner": "developer3",
-      "claimed_by": null,
-      "claimed_at": null,
-      "lease_until": null,
       "blocked_by": [],
       "created_at": "2026-11-29T12:05:13Z",
       "updated_at": "2026-11-29T20:31:23Z"
@@ -267,9 +224,6 @@
       "priority": "high",
       "human_accepted": true,
       "owner": "tester",
-      "claimed_by": null,
-      "claimed_at": null,
-      "lease_until": null,
       "blocked_by": [],
       "created_at": "2026-11-29T12:07:11Z",
       "updated_at": "2026-11-30T12:03:17Z"
@@ -284,9 +238,6 @@
       "priority": "medium",
       "human_accepted": true,
       "owner": "developer3",
-      "claimed_by": null,
-      "claimed_at": null,
-      "lease_until": null,
       "blocked_by": [],
       "created_at": "2026-11-29T12:12:23Z",
       "updated_at": "2026-11-29T20:30:41Z"
@@ -301,9 +252,6 @@
       "priority": "medium",
       "human_accepted": false,
       "owner": null,
-      "claimed_by": null,
-      "claimed_at": null,
-      "lease_until": null,
       "blocked_by": [],
       "created_at": "2026-11-29T12:39:32Z",
       "updated_at": "2026-11-30T17:06:00Z"
@@ -318,9 +266,6 @@
       "priority": "medium",
       "human_accepted": false,
       "owner": "developer",
-      "claimed_by": null,
-      "claimed_at": null,
-      "lease_until": null,
       "blocked_by": [],
       "created_at": "2026-11-29T14:18:04Z",
       "updated_at": "2026-11-29T14:19:37Z"
@@ -335,9 +280,6 @@
       "priority": "medium",
       "human_accepted": false,
       "owner": "designer",
-      "claimed_by": null,
-      "claimed_at": null,
-      "lease_until": null,
       "blocked_by": [],
       "created_at": "2026-11-29T14:20:00Z",
       "updated_at": "2026-11-29T14:41:08Z"
@@ -352,9 +294,6 @@
       "priority": "medium",
       "human_accepted": false,
       "owner": "designer",
-      "claimed_by": null,
-      "claimed_at": null,
-      "lease_until": null,
       "blocked_by": [],
       "created_at": "2026-11-29T14:20:12Z",
       "updated_at": "2026-11-29T14:41:08Z"
@@ -369,9 +308,6 @@
       "priority": "medium",
       "human_accepted": false,
       "owner": "designer",
-      "claimed_by": null,
-      "claimed_at": null,
-      "lease_until": null,
       "blocked_by": [],
       "created_at": "2026-11-29T14:20:26Z",
       "updated_at": "2026-11-29T14:41:08Z"
@@ -386,9 +322,6 @@
       "priority": "medium",
       "human_accepted": false,
       "owner": "designer",
-      "claimed_by": null,
-      "claimed_at": null,
-      "lease_until": null,
       "blocked_by": [],
       "created_at": "2026-11-29T14:20:30Z",
       "updated_at": "2026-11-29T14:41:09Z"
@@ -403,9 +336,6 @@
       "priority": "medium",
       "human_accepted": false,
       "owner": "designer",
-      "claimed_by": null,
-      "claimed_at": null,
-      "lease_until": null,
       "blocked_by": [],
       "created_at": "2026-11-29T14:20:39Z",
       "updated_at": "2026-11-29T14:41:09Z"
@@ -420,9 +350,6 @@
       "priority": "medium",
       "human_accepted": false,
       "owner": "designer",
-      "claimed_by": null,
-      "claimed_at": null,
-      "lease_until": null,
       "blocked_by": [],
       "created_at": "2026-11-29T14:20:50Z",
       "updated_at": "2026-11-29T14:41:09Z"
@@ -437,9 +364,6 @@
       "priority": "medium",
       "human_accepted": false,
       "owner": "designer",
-      "claimed_by": null,
-      "claimed_at": null,
-      "lease_until": null,
       "blocked_by": [],
       "created_at": "2026-11-29T14:21:16Z",
       "updated_at": "2026-11-29T14:41:09Z"
@@ -454,9 +378,6 @@
       "priority": "medium",
       "human_accepted": true,
       "owner": "analyst",
-      "claimed_by": null,
-      "claimed_at": null,
-      "lease_until": null,
       "blocked_by": [],
       "created_at": "2026-11-29T14:26:34Z",
       "updated_at": "2026-11-29T20:30:34Z"
@@ -471,9 +392,6 @@
       "priority": "medium",
       "human_accepted": true,
       "owner": "designer",
-      "claimed_by": null,
-      "claimed_at": null,
-      "lease_until": null,
       "blocked_by": [],
       "created_at": "2026-11-29T14:26:34Z",
       "updated_at": "2026-11-29T20:30:32Z"
@@ -488,9 +406,6 @@
       "priority": "high",
       "human_accepted": true,
       "owner": "tester",
-      "claimed_by": null,
-      "claimed_at": null,
-      "lease_until": null,
       "blocked_by": [],
       "created_at": "2026-11-29T14:41:43Z",
       "updated_at": "2026-11-29T20:31:17Z"
@@ -505,9 +420,6 @@
       "priority": "medium",
       "human_accepted": true,
       "owner": "analyst",
-      "claimed_by": null,
-      "claimed_at": null,
-      "lease_until": null,
       "blocked_by": [],
       "created_at": "2026-11-29T14:42:40Z",
       "updated_at": "2026-11-29T20:30:29Z"
@@ -522,9 +434,6 @@
       "priority": "medium",
       "human_accepted": true,
       "owner": "analyst",
-      "claimed_by": null,
-      "claimed_at": null,
-      "lease_until": null,
       "blocked_by": [],
       "created_at": "2026-11-29T14:43:32Z",
       "updated_at": "2026-11-29T20:30:26Z"
@@ -539,9 +448,6 @@
       "priority": "medium",
       "human_accepted": true,
       "owner": "developer",
-      "claimed_by": null,
-      "claimed_at": null,
-      "lease_until": null,
       "blocked_by": [],
       "created_at": "2026-11-29T15:15:52Z",
       "updated_at": "2026-11-29T20:30:21Z"
@@ -556,9 +462,6 @@
       "priority": "medium",
       "human_accepted": true,
       "owner": "tester",
-      "claimed_by": null,
-      "claimed_at": null,
-      "lease_until": null,
       "blocked_by": [
         32
       ],
@@ -575,9 +478,6 @@
       "priority": "medium",
       "human_accepted": true,
       "owner": "leader",
-      "claimed_by": null,
-      "claimed_at": null,
-      "lease_until": null,
       "blocked_by": [],
       "created_at": "2026-11-29T20:16:50Z",
       "updated_at": "2026-11-30T12:03:31Z"
@@ -592,9 +492,6 @@
       "priority": "medium",
       "human_accepted": false,
       "owner": "developer",
-      "claimed_by": null,
-      "claimed_at": null,
-      "lease_until": null,
       "blocked_by": [],
       "created_at": "2026-11-29T20:33:58Z",
       "updated_at": "2026-11-30T16:13:12Z"
@@ -609,9 +506,6 @@
       "priority": "medium",
       "human_accepted": true,
       "owner": "developer-free",
-      "claimed_by": null,
-      "claimed_at": null,
-      "lease_until": null,
       "blocked_by": [],
       "created_at": "2026-11-29T20:33:58Z",
       "updated_at": "2026-11-30T12:03:37Z"
@@ -626,9 +520,6 @@
       "priority": "medium",
       "human_accepted": true,
       "owner": "analyst",
-      "claimed_by": null,
-      "claimed_at": null,
-      "lease_until": null,
       "blocked_by": [],
       "created_at": "2026-11-29T20:43:02Z",
       "updated_at": "2026-11-30T12:03:46Z"
@@ -643,9 +534,6 @@
       "priority": "medium",
       "human_accepted": true,
       "owner": "developer2",
-      "claimed_by": null,
-      "claimed_at": null,
-      "lease_until": null,
       "blocked_by": [
         37
       ],
@@ -662,9 +550,6 @@
       "priority": "medium",
       "human_accepted": false,
       "owner": "tester2",
-      "claimed_by": null,
-      "claimed_at": null,
-      "lease_until": null,
       "blocked_by": [
         38
       ],
@@ -681,9 +566,6 @@
       "priority": "medium",
       "human_accepted": false,
       "owner": "manager",
-      "claimed_by": null,
-      "claimed_at": null,
-      "lease_until": null,
       "blocked_by": [
         39
       ],
@@ -700,9 +582,6 @@
       "priority": "medium",
       "human_accepted": false,
       "owner": null,
-      "claimed_by": null,
-      "claimed_at": null,
-      "lease_until": null,
       "blocked_by": [],
       "created_at": "2026-11-29T21:07:14Z",
       "updated_at": "2026-11-30T17:06:00Z"
@@ -717,9 +596,6 @@
       "priority": "medium",
       "human_accepted": false,
       "owner": "leader",
-      "claimed_by": null,
-      "claimed_at": null,
-      "lease_until": null,
       "blocked_by": [],
       "created_at": "2026-11-29T21:09:52Z",
       "updated_at": "2026-11-30T17:06:00Z"
@@ -734,9 +610,6 @@
       "priority": "medium",
       "human_accepted": false,
       "owner": "analyst",
-      "claimed_by": null,
-      "claimed_at": null,
-      "lease_until": null,
       "blocked_by": [],
       "created_at": "2026-11-29T21:09:52Z",
       "updated_at": "2026-11-29T21:45:57Z"
@@ -751,9 +624,6 @@
       "priority": "high",
       "human_accepted": false,
       "owner": "leader",
-      "claimed_by": null,
-      "claimed_at": null,
-      "lease_until": null,
       "blocked_by": [],
       "created_at": "2026-11-29T21:10:59Z",
       "updated_at": "2026-11-29T21:45:57Z"
@@ -768,9 +638,6 @@
       "priority": "medium",
       "human_accepted": false,
       "owner": "analyst",
-      "claimed_by": null,
-      "claimed_at": null,
-      "lease_until": null,
       "blocked_by": [],
       "created_at": "2026-11-29T21:12:35Z",
       "updated_at": "2026-11-29T21:15:09Z"
@@ -785,9 +652,6 @@
       "priority": "medium",
       "human_accepted": false,
       "owner": "developer2",
-      "claimed_by": null,
-      "claimed_at": null,
-      "lease_until": null,
       "blocked_by": [],
       "created_at": "2026-11-29T21:12:35Z",
       "updated_at": "2026-11-29T23:25:53Z"
@@ -802,9 +666,6 @@
       "priority": "medium",
       "human_accepted": false,
       "owner": "developer2",
-      "claimed_by": null,
-      "claimed_at": null,
-      "lease_until": null,
       "blocked_by": [
         45,
         46
@@ -822,9 +683,6 @@
       "priority": "medium",
       "human_accepted": false,
       "owner": "tester2",
-      "claimed_by": null,
-      "claimed_at": null,
-      "lease_until": null,
       "blocked_by": [
         47
       ],
@@ -841,9 +699,6 @@
       "priority": "medium",
       "human_accepted": false,
       "owner": "developer",
-      "claimed_by": null,
-      "claimed_at": null,
-      "lease_until": null,
       "blocked_by": [
         46
       ],
@@ -860,9 +715,6 @@
       "priority": "medium",
       "human_accepted": false,
       "owner": "developer",
-      "claimed_by": null,
-      "claimed_at": null,
-      "lease_until": null,
       "blocked_by": [
         46
       ],
@@ -879,9 +731,6 @@
       "priority": "medium",
       "human_accepted": false,
       "owner": "developer-free",
-      "claimed_by": null,
-      "claimed_at": null,
-      "lease_until": null,
       "blocked_by": [
         66
       ],
@@ -898,9 +747,6 @@
       "priority": "medium",
       "human_accepted": false,
       "owner": "tester",
-      "claimed_by": null,
-      "claimed_at": null,
-      "lease_until": null,
       "blocked_by": [
         48,
         50,
@@ -919,9 +765,6 @@
       "priority": "medium",
       "human_accepted": true,
       "owner": "kimi",
-      "claimed_by": null,
-      "claimed_at": null,
-      "lease_until": null,
       "blocked_by": [
         35
       ],
@@ -938,9 +781,6 @@
       "priority": "high",
       "human_accepted": true,
       "owner": "leader",
-      "claimed_by": null,
-      "claimed_at": null,
-      "lease_until": null,
       "blocked_by": [],
       "created_at": "2026-11-29T21:23:36Z",
       "updated_at": "2026-11-30T17:17:47Z"
@@ -955,9 +795,6 @@
       "priority": "high",
       "human_accepted": false,
       "owner": "developer2",
-      "claimed_by": null,
-      "claimed_at": null,
-      "lease_until": null,
       "blocked_by": [],
       "created_at": "2026-11-29T21:33:10Z",
       "updated_at": "2026-11-29T22:32:44Z"
@@ -972,9 +809,6 @@
       "priority": "high",
       "human_accepted": false,
       "owner": "tester2",
-      "claimed_by": null,
-      "claimed_at": null,
-      "lease_until": null,
       "blocked_by": [
         55
       ],
@@ -991,9 +825,6 @@
       "priority": "medium",
       "human_accepted": false,
       "owner": "developer3",
-      "claimed_by": null,
-      "claimed_at": null,
-      "lease_until": null,
       "blocked_by": [
         55
       ],
@@ -1010,9 +841,6 @@
       "priority": "medium",
       "human_accepted": false,
       "owner": "developer-free",
-      "claimed_by": null,
-      "claimed_at": null,
-      "lease_until": null,
       "blocked_by": [],
       "created_at": "2026-11-29T21:57:08Z",
       "updated_at": "2026-11-29T22:02:42Z"
@@ -1027,9 +855,6 @@
       "priority": "high",
       "human_accepted": false,
       "owner": "developer2",
-      "claimed_by": null,
-      "claimed_at": null,
-      "lease_until": null,
       "blocked_by": [],
       "created_at": "2026-11-29T21:57:08Z",
       "updated_at": "2026-11-30T00:19:02Z"
@@ -1044,9 +869,6 @@
       "priority": "low",
       "human_accepted": false,
       "owner": "developer3",
-      "claimed_by": null,
-      "claimed_at": null,
-      "lease_until": null,
       "blocked_by": [],
       "created_at": "2026-11-29T22:00:06Z",
       "updated_at": "2026-11-30T16:13:11Z"
@@ -1061,9 +883,6 @@
       "priority": "low",
       "human_accepted": false,
       "owner": "developer3",
-      "claimed_by": null,
-      "claimed_at": null,
-      "lease_until": null,
       "blocked_by": [],
       "created_at": "2026-11-29T22:25:49Z",
       "updated_at": "2026-11-30T16:13:12Z"
@@ -1078,9 +897,6 @@
       "priority": "high",
       "human_accepted": false,
       "owner": "developer2",
-      "claimed_by": null,
-      "claimed_at": null,
-      "lease_until": null,
       "blocked_by": [],
       "created_at": "2026-11-29T22:32:44Z",
       "updated_at": "2026-11-30T00:19:02Z"
@@ -1095,9 +911,6 @@
       "priority": "medium",
       "human_accepted": false,
       "owner": "leader",
-      "claimed_by": null,
-      "claimed_at": null,
-      "lease_until": null,
       "blocked_by": [],
       "created_at": "2026-11-29T22:36:45Z",
       "updated_at": "2026-11-30T00:20:05Z"
@@ -1112,9 +925,6 @@
       "priority": "high",
       "human_accepted": false,
       "owner": "manager",
-      "claimed_by": null,
-      "claimed_at": null,
-      "lease_until": null,
       "blocked_by": [],
       "created_at": "2026-11-30T11:32:41Z",
       "updated_at": "2026-11-30T13:06:26Z"
@@ -1129,9 +939,6 @@
       "priority": "high",
       "human_accepted": false,
       "owner": "developer",
-      "claimed_by": null,
-      "claimed_at": null,
-      "lease_until": null,
       "blocked_by": [],
       "created_at": "2026-11-30T12:04:08Z",
       "updated_at": "2026-11-30T13:06:14Z"
@@ -1146,9 +953,6 @@
       "priority": "high",
       "human_accepted": false,
       "owner": "developer",
-      "claimed_by": null,
-      "claimed_at": null,
-      "lease_until": null,
       "blocked_by": [],
       "created_at": "2026-11-30T12:23:56Z",
       "updated_at": "2026-11-30T13:06:14Z"
@@ -1163,9 +967,6 @@
       "priority": "high",
       "human_accepted": false,
       "owner": "tester2",
-      "claimed_by": null,
-      "claimed_at": null,
-      "lease_until": null,
       "blocked_by": [
         66
       ],
@@ -1182,9 +983,6 @@
       "priority": "high",
       "human_accepted": false,
       "owner": "developer3",
-      "claimed_by": null,
-      "claimed_at": null,
-      "lease_until": null,
       "blocked_by": [],
       "created_at": "2026-11-30T13:16:48Z",
       "updated_at": "2026-11-30T16:13:12Z"
@@ -1199,9 +997,6 @@
       "priority": "high",
       "human_accepted": true,
       "owner": "tester6",
-      "claimed_by": null,
-      "claimed_at": null,
-      "lease_until": null,
       "blocked_by": [],
       "created_at": "2026-11-30T13:34:39Z",
       "updated_at": "2026-11-30T16:21:23Z"
@@ -1211,34 +1006,42 @@
       "project": "taskcraft",
       "subject": "[Future] Разные независимые агенты с разными ролями на общей шине",
       "description": "Видение пользователя: к taskcraft должны подключаться разные независимые агенты с разными ролями, получать подходящие задачи и координироваться через общую шину. Это БОЛЬШАЯ БУДУЩАЯ ФИЧА, в текущий разбор хвостов не входит. Уже есть фундамент: MCP stdio, owner отдельно от claimed_by, роли в комментариях, claim/lease/wait. Для реализации нужна отдельная спека и декомпозиция: модель ролей и возможностей, идентичность/регистрация агентов, назначение и маршрутизация задач по ролям, права, жизненный цикл и восстановление, транспорт для внешних процессов/машин. Не путать с уже закрытым BUS #42 и не начинать без отдельного GO.",
-      "result": "",
-      "status": "backlog",
+      "result": "Подготовлено архитектурное предложение docs/multi-agent-architecture.md. Рекомендовано развивать существующую файловую шину без центрального dispatcher: per-project agents.json, agent_id + session_id, registration lease, opt-in required_role/required_capabilities, единый eligibility matcher для next/wait и обязательная повторная проверка внутри atomic claim. Описаны stdio/localhost/network этапы, security, fencing, at-least-once recovery, совместимость и бинарные критерии этапов 0–6. Матрица #71 не считается утверждённой; OQ1–OQ12 явно перечислены. Документ проверен родителем; согласование с #71 перед схемой/кодом. Изменён только новый документ, тесты не требовались.",
+      "status": "testing",
       "priority": "low",
       "human_accepted": false,
-      "owner": null,
-      "claimed_by": null,
-      "claimed_at": null,
-      "lease_until": null,
+      "owner": "agent-architecture",
       "blocked_by": [],
       "created_at": "2026-11-30T17:11:08Z",
-      "updated_at": "2026-11-30T17:11:08Z"
+      "updated_at": "2026-11-30T17:30:55Z"
     },
     {
       "id": 71,
       "project": "taskcraft",
       "subject": "[Future] Продумать стадии workflow и какой агент из какой задачи может брать работу",
       "description": "Аналитическая задача для будущей мультиагентной модели (#70), связана с #5. Продумать стадии жизненного цикла задачи и правила подхвата: какой агент/роль может брать задачу из каждого статуса и типа работы; назначение owner свободному агенту; соотношение owner, claimed_by и role; готовность к работе, зависимости и blocked_by; передача между ролями, возврат/переоткрытие, lease/heartbeat, соревнование за одну задачу, человеческая приёмка. Ожидаемый результат: согласованная матрица «стадия/тип задачи × роль агента», разрешённые переходы, примеры end-to-end сценариев, инварианты и декомпозиция реализации. Это проектирование, не реализация; старт по отдельному GO.",
+      "result": "Подготовлен проект docs/workflow-roles.md: статусы, work_type, матрицы «статус × роль» и «тип × роль», owner vs claim, require_owner, handoff/reopen, human_accepted, contention/lease/recovery, 3 end-to-end примера и тестируемые критерии. Предложены general/analysis/design/development/testing/coordination/acceptance; специалисты работают только со своим типом, system не бывает owner, human acceptance только через UI. Документ проверен родителем и согласован по границам с #70: #70 поставляет identity/session/roles/capabilities, #71 определяет право на действие. O1–O10 остаются открытыми решениями; особенно testing→pending, UI transfer и связь work_type с required_role. Код не менялся.",
+      "status": "testing",
+      "priority": "medium",
+      "human_accepted": false,
+      "owner": "agent-workflow",
+      "blocked_by": [],
+      "created_at": "2026-11-30T17:15:15Z",
+      "updated_at": "2026-11-30T17:35:32Z"
+    },
+    {
+      "id": 72,
+      "project": "taskcraft",
+      "subject": "Страница проекта с редактируемой информацией для человека и агента-менеджера",
+      "description": "Добавить страницу проекта с информацией о нём и возможностью редактирования человеком через UI и агентом-менеджером через MCP. Назначение: единое место для описания проекта, целей, правил работы, ссылок, инструкций и текущих договорённостей; агенты должны получать этот контекст из taskcraft, а не из неявных локальных файлов. Предварительный скоуп: read API/UI страницы проекта; хранение в human-readable plain files внутри data/<project>/ (при проектировании выбрать project.json для структурированных полей и/или ABOUT.md для Markdown); редактирование человеком и manager через явные операции с автором и updated_at; остальные роли read-only; валидация, strict payloads, существующие localhost security и lock/atomic write; отображение автора/времени изменения; обратная совместимость существующих проектов. Не смешивать с JOURNAL.md: журнал append-only, страница проекта — актуальное редактируемое состояние. Связь с #2 (UI-редактирование) и #70/#71 (права менеджера и роли). Начинать после текущих параллельных срезов или отдельным GO; удаление проектов и произвольная файловая система вне скоупа.",
       "result": "",
       "status": "backlog",
       "priority": "medium",
       "human_accepted": false,
       "owner": null,
-      "claimed_by": null,
-      "claimed_at": null,
-      "lease_until": null,
       "blocked_by": [],
-      "created_at": "2026-11-30T17:15:15Z",
-      "updated_at": "2026-11-30T17:15:15Z"
+      "created_at": "2026-11-30T17:26:44Z",
+      "updated_at": "2026-11-30T17:26:44Z"
     }
   ]
 }

@@ -1,14 +1,15 @@
 //! `taskcraft-cli ui`: kanban board over the per-project file store.
 //!
 //! Binds 127.0.0.1 only, serves one embedded HTML page (no external assets),
-//! two JSON read endpoints per docs/storage-and-tools-spec.md §4 and — since
-//! v0.4 (§11) + #35 slice A — exactly four human write routes:
+//! two JSON read endpoints per docs/storage-and-tools-spec.md §4 and human write routes:
 //!   GET  /api/projects                         -> [{"name","created_at","task_count"}]
 //!   GET  /api/tasks?project=<name>             -> {"project","tasks":[Task]} (deleted hidden)
 //!   POST /api/tasks                            -> create (payload {project,subject,description?,priority?})
 //!   POST /api/tasks/{id}/transfer?project=<n>  -> backlog -> in_progress + owner
 //!   POST /api/tasks/{id}/accept?project=<n>    -> set/unset human_accepted (completed only)
 //!   POST /api/tasks/{id}/status?project=<n>    -> manual status change (payload {status, owner?})
+//!   POST /api/tasks/{id}/edit?project=<n>      -> edit subject/description/priority/owner/blocked_by
+//!   GET/POST /api/tasks/{id}/comments?project=<n> -> read/append comments
 //! Write security (checked BEFORE the payload is parsed): Content-Type must be
 //! application/json (else 415); Origin (if present) and Host must match the ACTUAL
 //! bind port — `127.0.0.1:<port>` / `localhost:<port>` (else 403). Since #59/DEF-10
@@ -296,6 +297,28 @@ struct StatusPayload {
     owner: Option<String>,
 }
 
+fn deserialize_edit_owner<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer).map(Some)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EditPayload {
+    #[serde(default)]
+    subject: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    priority: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_edit_owner")]
+    owner: Option<Option<String>>,
+    #[serde(default)]
+    blocked_by: Option<Vec<u64>>,
+}
+
 /// POST /api/tasks/{id}/comments (bus-spec §5.3): strictly {author, role, text}.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -310,11 +333,12 @@ enum WriteRoute<'a> {
     Transfer(&'a str),
     Accept(&'a str),
     Status(&'a str),
-    /// v0.5 #47: the only new write route — append-only comment.
+    Edit(&'a str),
+    /// v0.5 #47: append-only comment.
     Comment(&'a str),
 }
 
-/// The v0.4 write routes (§11) plus v0.5 comments (§5.3); anything else is not a write route.
+/// Human write routes (§11, §5.3, #2); anything else is not a write route.
 fn write_route_for(path: &str) -> Option<WriteRoute<'_>> {
     if path == "/api/tasks" {
         return Some(WriteRoute::Create);
@@ -326,6 +350,7 @@ fn write_route_for(path: &str) -> Option<WriteRoute<'_>> {
                 "transfer" => Some(WriteRoute::Transfer(id)),
                 "accept" => Some(WriteRoute::Accept(id)),
                 "status" => Some(WriteRoute::Status(id)),
+                "edit" => Some(WriteRoute::Edit(id)),
                 "comments" => Some(WriteRoute::Comment(id)),
                 _ => None,
             };
@@ -493,6 +518,36 @@ fn handle_status(req: &Request, store: &Store, id: u64) -> Vec<u8> {
     }
 }
 
+fn handle_edit(req: &Request, store: &Store, id: u64) -> Vec<u8> {
+    let Some(project) = query_param(&req.query, "project") else {
+        return json_response(400, &error_body("missing query parameter: project"));
+    };
+    let payload: EditPayload = match serde_json::from_slice(&req.body) {
+        Ok(p) => p,
+        Err(e) => return json_response(400, &error_body(&e.to_string())),
+    };
+    let owner = payload.owner.map(|owner| {
+        owner.and_then(|owner| {
+            let owner = owner.trim();
+            (!owner.is_empty()).then(|| owner.to_string())
+        })
+    });
+    match store.task_update(
+        &project,
+        id,
+        payload.subject.as_deref(),
+        payload.description.as_deref(),
+        None,
+        None,
+        payload.priority.as_deref(),
+        owner,
+        payload.blocked_by,
+    ) {
+        Ok(v) => task_json_response(&v),
+        Err(e) => json_response(error_status(&e), &error_body(&e.to_string())),
+    }
+}
+
 /// POST /api/tasks/{id}/comments?project=<p> → 201 with the created comment (§5.3).
 /// Security (§11 pattern) is checked by the caller BEFORE parsing; on refusal nothing mutates.
 fn handle_comment_post(req: &Request, store: &Store, id: u64) -> Vec<u8> {
@@ -578,6 +633,10 @@ fn route(req: &Request, store: &Store) -> Vec<u8> {
                 },
                 WriteRoute::Status(id) => match id.parse::<u64>() {
                     Ok(n) => handle_status(req, store, n),
+                    Err(_) => json_response(400, &error_body(&format!("invalid task id: '{id}'"))),
+                },
+                WriteRoute::Edit(id) => match id.parse::<u64>() {
+                    Ok(n) => handle_edit(req, store, n),
                     Err(_) => json_response(400, &error_body(&format!("invalid task id: '{id}'"))),
                 },
                 WriteRoute::Comment(id) => match id.parse::<u64>() {
@@ -1335,7 +1394,12 @@ mod tests {
         let (_dir, store) = write_store();
         // non-GET/POST on write paths -> 405, Allow: GET, POST
         for m in ["PUT", "DELETE", "PATCH"] {
-            for p in ["/api/tasks", "/api/tasks/1/transfer", "/api/tasks/1/accept"] {
+            for p in [
+                "/api/tasks",
+                "/api/tasks/1/transfer",
+                "/api/tasks/1/accept",
+                "/api/tasks/1/edit",
+            ] {
                 let s = String::from_utf8(route(&req(m, p, ""), &store)).unwrap();
                 assert!(s.starts_with("HTTP/1.1 405"), "{m} {p}: {s}");
                 assert!(s.contains("Allow: GET, POST"), "{m} {p}: {s}");
@@ -1376,7 +1440,7 @@ mod tests {
         assert!(INDEX_HTML.contains("запись: человек"), "mode label missing");
         assert!(
             INDEX_HTML.contains(
-                "Через доску пишет человек: создание таски, смена статуса выбором или \
+                "Через доску пишет человек: создание и редактирование таски, смена статуса выбором или \
                  перетаскиванием, передача в разработку, подтверждение приёмки. \
                  Агенты редактируют через CLI/MCP"
             ),
@@ -1442,6 +1506,290 @@ mod tests {
             INDEX_HTML.contains("Сервер taskcraft ui не отвечает"),
             "network fallback text missing"
         );
+    }
+
+    #[test]
+    fn write_edit_updates_allowed_fields_without_touching_acceptance_or_result() {
+        let (_dir, store) = write_store();
+        store
+            .task_create("p", "blocker", "", Some("pending"), None, None, None)
+            .unwrap();
+        store
+            .task_create(
+                "p",
+                "old",
+                "old description",
+                Some("completed"),
+                Some("low"),
+                Some("old-owner".into()),
+                None,
+            )
+            .unwrap();
+        store
+            .task_update(
+                "p",
+                2,
+                None,
+                None,
+                Some("agent result"),
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        store.task_set_human_accepted("p", 2, true).unwrap();
+
+        let r = post_json(
+            "/api/tasks/2/edit",
+            "project=p",
+            serde_json::json!({
+                "subject": "new subject",
+                "description": "line 1\nline 2",
+                "priority": "critical",
+                "owner": "  new-owner  ",
+                "blocked_by": [1, 1]
+            }),
+        );
+        let (status, _, v) = resp_parts(&route(&r, &store));
+        assert_eq!(status, 200, "{v}");
+        assert_eq!(v["subject"], "new subject");
+        assert_eq!(v["description"], "line 1\nline 2");
+        assert_eq!(v["priority"], "critical");
+        assert_eq!(v["owner"], "new-owner");
+        assert_eq!(v["blocked_by"], serde_json::json!([1]));
+        assert_eq!(v["status"], "completed");
+        assert_eq!(v["human_accepted"], true);
+        assert_eq!(v["result"], "agent result");
+        assert_eq!(store.task_get("p", 2).unwrap().task.subject, "new subject");
+    }
+
+    #[test]
+    fn write_edit_partial_clear_and_claim_preservation() {
+        let (dir, store) = write_store();
+        store
+            .task_create("p", "claimed", "keep", Some("pending"), None, None, None)
+            .unwrap();
+        let claimed = store.task_claim("p", 1, "dev-a", false, None).unwrap();
+
+        let r = post_json(
+            "/api/tasks/1/edit",
+            "project=p",
+            serde_json::json!({"owner": "human"}),
+        );
+        let (status, _, v) = resp_parts(&route(&r, &store));
+        assert_eq!(status, 200, "{v}");
+        assert_eq!(v["subject"], "claimed");
+        assert_eq!(v["description"], "keep");
+        assert_eq!(v["status"], "in_progress");
+        assert_eq!(v["claimed_by"], "dev-a");
+        assert_eq!(v["claimed_at"], serde_json::json!(claimed.task.claimed_at));
+        assert_eq!(
+            v["lease_until"],
+            serde_json::json!(claimed.task.lease_until)
+        );
+
+        let r = post_json(
+            "/api/tasks/1/edit",
+            "project=p",
+            serde_json::json!({"owner": null, "blocked_by": []}),
+        );
+        let (status, _, v) = resp_parts(&route(&r, &store));
+        assert_eq!(status, 200, "{v}");
+        assert_eq!(v["owner"], serde_json::Value::Null);
+        assert_eq!(v["claimed_by"], "dev-a");
+
+        let path = dir.path().join("p/tasks.json");
+        let before = std::fs::read(&path).unwrap();
+        let r = post_json("/api/tasks/1/edit", "project=p", serde_json::json!({}));
+        let (status, _, _) = resp_parts(&route(&r, &store));
+        assert_eq!(status, 200);
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            before,
+            "empty edit must be a no-op"
+        );
+    }
+
+    #[test]
+    fn write_edit_rejects_unknown_and_invalid_fields_without_mutation() {
+        let (dir, store) = write_store();
+        store
+            .task_create("p", "one", "", None, None, None, None)
+            .unwrap();
+        store
+            .task_create("p", "two", "", None, None, None, None)
+            .unwrap();
+        store
+            .task_create("p", "deleted", "", None, None, None, None)
+            .unwrap();
+        store
+            .task_update("p", 3, None, None, None, Some("deleted"), None, None, None)
+            .unwrap();
+        let path = dir.path().join("p/tasks.json");
+        let before = std::fs::read(&path).unwrap();
+
+        for key in [
+            "id",
+            "project",
+            "status",
+            "result",
+            "human_accepted",
+            "claimed_by",
+            "claimed_at",
+            "lease_until",
+            "blocks",
+        ] {
+            let mut body = serde_json::json!({"subject": "changed"});
+            body[key] = serde_json::json!("forbidden");
+            let r = post_json("/api/tasks/1/edit", "project=p", body);
+            let (status, _, v) = resp_parts(&route(&r, &store));
+            assert_eq!(status, 400, "key {key}: {v}");
+            assert!(
+                v["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains(&format!("unknown field `{key}`")),
+                "{v}"
+            );
+            assert_eq!(
+                std::fs::read(&path).unwrap(),
+                before,
+                "key {key} mutated file"
+            );
+        }
+
+        let cases = [
+            (
+                serde_json::json!({"subject": "  "}),
+                "task subject must not be empty",
+            ),
+            (
+                serde_json::json!({"priority": "urgent"}),
+                "invalid priority: 'urgent' (allowed: low, medium, high, critical)",
+            ),
+            (
+                serde_json::json!({"blocked_by": [1]}),
+                "task #1 cannot block itself",
+            ),
+            (
+                serde_json::json!({"blocked_by": [99]}),
+                "invalid blocked_by: task #99 not found in project 'p'",
+            ),
+            (
+                serde_json::json!({"blocked_by": [3]}),
+                "invalid blocked_by: task #3 is deleted",
+            ),
+        ];
+        for (body, expected) in cases {
+            let r = post_json("/api/tasks/1/edit", "project=p", body);
+            let (status, _, v) = resp_parts(&route(&r, &store));
+            assert_eq!((status, v["error"].as_str()), (400, Some(expected)), "{v}");
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+        }
+
+        let r = post_json(
+            "/api/tasks/1/edit",
+            "project=p",
+            serde_json::json!({"blocked_by": ["2"]}),
+        );
+        assert_eq!(resp_parts(&route(&r, &store)).0, 400);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn write_edit_uses_security_and_route_validation() {
+        let (dir, store) = write_store();
+        store
+            .task_create("p", "one", "", None, None, None, None)
+            .unwrap();
+        let path = dir.path().join("p/tasks.json");
+        let before = std::fs::read(&path).unwrap();
+        let body = serde_json::to_vec(&serde_json::json!({"subject": "changed"})).unwrap();
+        let cases = [
+            (
+                vec![("host", "127.0.0.1:7878")],
+                415,
+                ERR_MEDIA_TYPE.to_string(),
+            ),
+            (
+                vec![
+                    ("content-type", "application/json"),
+                    ("host", "127.0.0.1:7878"),
+                    ("origin", "http://evil.example"),
+                ],
+                403,
+                err_origin(TEST_PORT),
+            ),
+            (
+                vec![
+                    ("content-type", "application/json"),
+                    ("host", "evil.example:7878"),
+                ],
+                403,
+                err_host(TEST_PORT),
+            ),
+        ];
+        for (headers, expected_status, expected_error) in cases {
+            let r = write_req("/api/tasks/1/edit", "project=p", &headers, &body);
+            let (status, _, v) = resp_parts(&route(&r, &store));
+            assert_eq!(status, expected_status);
+            assert_eq!(v["error"], expected_error);
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+        }
+        let r = post_json("/api/tasks/1/edit", "", serde_json::json!({"subject": "x"}));
+        let (status, _, v) = resp_parts(&route(&r, &store));
+        assert_eq!(
+            (status, v["error"].as_str()),
+            (400, Some("missing query parameter: project"))
+        );
+        let r = post_json(
+            "/api/tasks/nope/edit",
+            "project=p",
+            serde_json::json!({"subject": "x"}),
+        );
+        let (status, _, v) = resp_parts(&route(&r, &store));
+        assert_eq!(
+            (status, v["error"].as_str()),
+            (400, Some("invalid task id: 'nope'"))
+        );
+        let r = post_json(
+            "/api/tasks/99/edit",
+            "project=p",
+            serde_json::json!({"subject": "x"}),
+        );
+        assert_eq!(resp_parts(&route(&r, &store)).0, 404);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn index_html_has_drawer_edit_contract() {
+        for id in [
+            "drawer-edit",
+            "edit-form",
+            "edit-subject",
+            "edit-description",
+            "edit-priority",
+            "edit-owner",
+            "edit-blocked-by",
+            "edit-submit",
+            "edit-cancel",
+            "edit-error",
+        ] {
+            assert!(INDEX_HTML.contains(id), "missing {id}");
+        }
+        assert!(INDEX_HTML.contains("'/edit?project='"));
+        assert!(INDEX_HTML.contains("owner: owner.value.trim() || null"));
+        assert!(
+            INDEX_HTML.contains("blocked_by_ids = parseBlockedByInput(blocked_by_input.value)")
+        );
+        assert!(INDEX_HTML.contains("blocked_by: blocked_by_ids"));
+        assert!(INDEX_HTML.contains("editingTaskId === id"));
+        assert!(INDEX_HTML.contains("function invalidateEditSession()"));
+        assert!(INDEX_HTML.contains("const activeEdit = editSessionGeneration === session"));
+        assert!(INDEX_HTML.contains("syncTasks(state.tasks.map((task) => task.id === t.id ? updated : task), true, !activeEdit)"));
+        assert!(INDEX_HTML.contains("renderDrawer(updated);"));
+        assert!(!INDEX_HTML.contains("method: 'DELETE'"));
     }
 
     #[test]

@@ -26,7 +26,7 @@ Windows: use `target\release\taskcraft-cli.exe`.
 
 ## Storage
 
-Data root: `--data-dir <path>` or env `TASKCRAFT_DATA_DIR` (default: `data` relative to cwd). A missing project is reported together with the data dir that was searched, plus the hint how to set it (`project 'x' not found in data dir '<abs path>' (set --data-dir <path> or TASKCRAFT_DATA_DIR; list projects: taskcraft-cli project list)`).
+Data root: `--data-dir <path>` or env `TASKCRAFT_DATA_DIR` (default: `data` relative to cwd, or the matching ancestor's `data` when the project is inferred). A missing project is reported together with the data dir that was searched, plus the hint how to set it (`project 'x' not found in data dir '<abs path>' (set --data-dir <path> or TASKCRAFT_DATA_DIR; list projects: taskcraft-cli project list)`).
 
 Each project is a directory of plain files:
 
@@ -48,20 +48,26 @@ data/<project>/
 ```sh
 taskcraft-cli project list
 taskcraft-cli project create <name>
-taskcraft-cli task create <project> <subject> [--status <st>] [--priority <p>] [--description <text>] [--owner <name>] [--blocked-by <id,id>]
-taskcraft-cli task update <project> <id> [--subject ...] [--description ...] [--status ...] [--priority ...] [--owner ...] [--blocked-by ...]
-taskcraft-cli task list <project> [--status <st>] [--priority <p>] [--owner <name>] [--markdown]
-taskcraft-cli task get <project> <id>
-taskcraft-cli task export <project> --markdown [--status <st> ...]
-taskcraft-cli task import <project> <file|-> [--status <st>] [--owner <name>] [--author <name>] [--dry-run] [--no-skip-duplicates]
-taskcraft-cli task claim <project> <id> --agent <a> [--require-owner] [--lease-ttl <sec>]
-taskcraft-cli task release <project> <id> --agent <a> [--force]
-taskcraft-cli task next <project> --agent <a> [--role <r>] [--require-owner]
-taskcraft-cli task comment add <project> <id> --author <a> --role <r> --text <text>
-taskcraft-cli task comment list <project> <id> [--limit <n>]
-taskcraft-cli journal append <project> <text> [--author <name>]
-taskcraft-cli journal read <project> [--limit <N>]
+taskcraft-cli task create [<project>] <subject> [--status <st>] [--priority <p>] [--description <text>] [--owner <name>] [--blocked-by <id,id>]
+taskcraft-cli task update [<project>] <id> [--subject ...] [--description ...] [--status ...] [--priority ...] [--owner ...] [--blocked-by ...]
+taskcraft-cli task list [<project>] [--status <st>] [--priority <p>] [--owner <name>] [--markdown]
+taskcraft-cli task get [<project>] <id>
+taskcraft-cli task export [<project>] --markdown [--status <st> ...]
+taskcraft-cli task import [<project>] <file|-> [--status <st>] [--owner <name>] [--author <name>] [--dry-run] [--no-skip-duplicates]
+taskcraft-cli task claim [<project>] <id> --agent <a> [--require-owner] [--lease-ttl <sec>]
+taskcraft-cli task release [<project>] <id> --agent <a> [--force]
+taskcraft-cli task heartbeat [<project>] <id> --agent <a>
+taskcraft-cli task next [<project>] --agent <a> [--role <r>] [--require-owner]
+taskcraft-cli task wait [<project>] --agent <a> [--timeout-ms <ms>] [--poll-ms <ms>]
+taskcraft-cli task comment add [<project>] <id> --author <a> --role <r> --text <text>
+taskcraft-cli task comment list [<project>] <id> [--limit <n>]
+taskcraft-cli journal append [<project>] <text> [--author <name>]
+taskcraft-cli journal read [<project>] [--limit <N>]
 ```
+
+An explicit `<project>` always wins. When it is omitted and neither `--data-dir` nor `TASKCRAFT_DATA_DIR` is set, the CLI walks from cwd through its ancestors and uses the nearest `<ancestor>/data/<ancestor-directory-name>/project.json`; both that project name and data root are used. Thus the same command works in the project root and any nested directory. With an explicit data dir, only `<data-dir>/<cwd-basename>/project.json` is accepted. A differently named sole project is never guessed, and multiple projects without a basename match produce an ambiguity error. Missing or ambiguous detection asks for an explicit project instead of selecting one silently.
+
+For a one-operand command the single positional value is always the operand, not the project: for example, `task create "Fix docs"` infers the project, while `task create myproject "Fix docs"` remains explicit. Likewise, `task get 12` means task 12 in the inferred project.
 
 `--owner ""` unassigns. Output: `#<id> [<status>] <subject>`; errors go to stderr with a non-zero exit code.
 

@@ -3,15 +3,15 @@
 
 Запускает `taskcraft-cli ui` с временным каталогом данных (через --data-dir),
 готовит данные обычным CLI и проверяет HTTP-API доски, привязку к 127.0.0.1
-и остановку сервера. С v0.4 (§11) также проверяет три write-маршрута (create/transfer/accept),
-security-отказы 415/403 с точными текстами и транспорт: тела >1 КБ (кириллица),
-Expect: 100-continue, второй запрос на том же соединении, "visyashchiy" klient ne
-blokiruet ostalnykh. S fazy D4 dopolnitelno: UI-kontrakt v0.4 v served HTML
-(deystvie "Peredat v razrabotku", chekboks "Podtverzhdeno chelovekom", beydzh
-"podtverzhdeno chelovekom", klaviaturnaya tsel .card-subject vmesto role=button)
-i chelovecheskiy potok create -> transfer -> accept s proverkoy dannykh beydzha.
-Brauzernuyu chast (otrisovku, drawer, polling) probe ne zamenyaet — ee smotryat
-glazami na toy zhe stranitse.
+и остановку сервера. Проверяет human write-маршруты create/transfer/accept/status/comments
+и strict edit пяти полей (#2), security-отказы 415/403 с точными текстами и транспорт:
+тела >1 КБ (кириллица), Expect: 100-continue, второй запрос на том же соединении,
+"visyashchiy" klient ne blokiruet ostalnykh. S fazy D4 dopolnitelno: UI-kontrakt
+v served HTML (deystvie "Peredat v razrabotku", chekboks "Podtverzhdeno chelovekom",
+beydzh "podtverzhdeno chelovekom", klaviaturnaya tsel .card-subject vmesto role=button),
+forma redaktirovaniya i chelovecheskiy potok create -> transfer -> accept.
+Brauzernuyu chast (otrisovku, drawer, polling) probe ne zamenyaet — ee proveryaet
+Playwright na vremennom data-dir.
 
     python scripts/probe_ui.py [--exe <taskcraft-cli.exe>] [--port 7879] [--keep-data]
 
@@ -200,7 +200,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--exe", default=str(DEFAULT_EXE))
     ap.add_argument("--port", type=int, default=7879,
-                    help="default 7879; live board occupies 7878 — probe aborts if the port is in use; write requests are accepted only when Host/Origin header matches 127.0.0.1:7878 (port-dependent allowlist pending #59)")
+                    help="default 7879; live board occupies 7878 — probe aborts if the port is in use; Host/Origin allowlist follows the selected port")
     ap.add_argument("--allow-live-port", action="store_true",
                     help="Allow running on port 7878 (live board port). DANGER: may mutate real user data. Use only if you know 7878 is free.")
     ap.add_argument("--keep-data", action="store_true")
@@ -328,6 +328,22 @@ def main():
               'aria-labelledby="form-title"' in html and 'id="form-subject"' in html
               and 'id="form-description"' in html and 'id="form-priority"' in html
               and 'class="form-error"' in html)
+        check("HTML #2: drawer редактирует ровно subject/description/priority/owner/blocked_by",
+              all(x in html for x in (
+                  'id="drawer-edit"', "id: 'edit-form'", "id: 'edit-subject'",
+                  "id: 'edit-description'", "id: 'edit-priority'", "id: 'edit-owner'",
+                  "id: 'edit-blocked-by'", "id: 'edit-submit'", "id: 'edit-cancel'",
+                  "id: 'edit-error'", "'/edit?project='",
+                  "owner: owner.value.trim() || null", "blocked_by: blocked_by_ids"))
+              and "method: 'DELETE'" not in html)
+        check("HTML #2: polling не стирает edit-форму, focus-trap исключает скрытую кнопку",
+              "if (editingTaskId === id) { markOpen(id); return; }" in html
+              and "button:not([disabled]):not([hidden])" in html)
+        check("HTML #2 fix: no-op явно renderDrawer; stale POST изолирован edit session token",
+              "function invalidateEditSession()" in html
+              and "const activeEdit = editSessionGeneration === session" in html
+              and "syncTasks(state.tasks.map((task) => task.id === t.id ? updated : task), true, !activeEdit)" in html
+              and "renderDrawer(updated);" in html)
 
         # --- §11 D4: UI-контракт v0.4 в served HTML (transfer / accept / бейдж / клавиатура) ---
         check("HTML: действие «Передать в разработку» на карточке + тихая кнопка (§8.3)",
@@ -537,6 +553,79 @@ def main():
         check("отклонённые create не мутировали tasks.json (sha256)",
               hashlib.sha256(wfile.read_bytes()).hexdigest() == sha_before)
 
+        # --- #2: strict edit пяти человеческих полей, без удаления и служебных полей ---
+        run_cli(exe, data_dir, "project", "create", "e")
+        run_cli(exe, data_dir, "task", "create", "e", "исходная", "--status", "completed",
+                "--owner", "analyst", "--description", "старое описание")
+        run_cli(exe, data_dir, "task", "create", "e", "блокер", "--status", "pending")
+        run_cli(exe, data_dir, "task", "update", "e", "1", "--result", "не трогать")
+        st, t, _ = post_json(port, "/api/tasks/1/accept?project=e", {"accepted": True})
+        check("edit fixture: completed + human_accepted=true", st == 200 and t.get("human_accepted") is True)
+        efile = data_dir / "e" / "tasks.json"
+        st, t, _ = post_json(port, "/api/tasks/1/edit?project=e", {
+            "subject": "отредактировано из UI",
+            "description": "строка 1\nстрока 2",
+            "priority": "high",
+            "owner": None,
+            "blocked_by": [2, 2],
+        })
+        check("POST /edit -> 200: пять полей сохранены, owner=null, blocked_by нормализован",
+              st == 200 and t.get("subject") == "отредактировано из UI"
+              and t.get("description") == "строка 1\nстрока 2" and t.get("priority") == "high"
+              and t.get("owner") is None and t.get("blocked_by") == [2], (st, t))
+        check("POST /edit не меняет status/human_accepted/result/claim",
+              t.get("status") == "completed" and t.get("human_accepted") is True
+              and t.get("result") == "не трогать"
+              and all(t.get(k) is None for k in ("claimed_by", "claimed_at", "lease_until")), t)
+        st, _, body = http("GET", "/api/tasks?project=e", port)
+        edited = {x["id"]: x for x in json_body(body).get("tasks", [])}.get(1, {})
+        check("GET после /edit: редактирование персистентно, служебные поля прежние",
+              st == 200 and edited.get("subject") == "отредактировано из UI"
+              and edited.get("human_accepted") is True and edited.get("result") == "не трогать"
+              and edited.get("blocked_by") == [2], edited)
+        st, t, _ = post_json(port, "/api/tasks/1/edit?project=e", {"priority": "critical"})
+        check("частичный /edit меняет только priority",
+              st == 200 and t.get("priority") == "critical"
+              and t.get("subject") == "отредактировано из UI" and t.get("blocked_by") == [2], (st, t))
+
+        edit_rejections = [
+            ({"subject": "x", "status": "deleted"}, "unknown field `status`"),
+            ({"subject": "x", "human_accepted": False}, "unknown field `human_accepted`"),
+            ({"subject": "   "}, "task subject must not be empty"),
+            ({"priority": "urgent"}, "invalid priority: 'urgent'"),
+            ({"blocked_by": [1]}, "task #1 cannot block itself"),
+            ({"blocked_by": [99]}, "invalid blocked_by: task #99 not found"),
+        ]
+        for payload, expected in edit_rejections:
+            sha_before = hashlib.sha256(efile.read_bytes()).hexdigest()
+            st, t, _ = post_json(port, "/api/tasks/1/edit?project=e", payload)
+            check(f"edit rejection {expected} -> 400 без записи",
+                  st == 400 and expected in (t or {}).get("error", "")
+                  and hashlib.sha256(efile.read_bytes()).hexdigest() == sha_before, (st, t))
+        sha_before = hashlib.sha256(efile.read_bytes()).hexdigest()
+        st, t, _ = post_json(port, "/api/tasks/1/edit?project=e", {"subject": "запрещено"},
+                             extra_headers=["Origin: http://evil.example"])
+        check("edit чужой Origin -> 403 точная ошибка, файл не изменён",
+              st == 403 and t == {"error": ERR_ORIGIN}
+              and hashlib.sha256(efile.read_bytes()).hexdigest() == sha_before, (st, t))
+        st, t, _ = post_json(port, "/api/tasks/1/edit?project=e", {"subject": "запрещено"},
+                             host="evil.example:7878")
+        check("edit чужой Host -> 403 точная ошибка, файл не изменён",
+              st == 403 and t == {"error": ERR_HOST}
+              and hashlib.sha256(efile.read_bytes()).hexdigest() == sha_before, (st, t))
+        payload = json.dumps({"subject": "запрещено"}, ensure_ascii=False).encode("utf-8")
+        text_ct = (b"POST /api/tasks/1/edit?project=e HTTP/1.1\r\nHost: " + ALLOWED_HOST.encode()
+                   + b"\r\nContent-Type: text/plain\r\nContent-Length: " + str(len(payload)).encode()
+                   + b"\r\nConnection: close\r\n\r\n" + payload)
+        st, _, rb = parse_response(raw_request(port, text_ct))
+        check("edit Content-Type: text/plain -> 415 точная ошибка, файл не изменён",
+              st == 415 and json.loads(rb.decode("utf-8")) == {"error": ERR_MEDIA_TYPE}
+              and hashlib.sha256(efile.read_bytes()).hexdigest() == sha_before, rb[:120])
+        st, hd, _ = http("DELETE", "/api/tasks/1/edit?project=e", port)
+        check("DELETE /edit -> 405; удаление не добавлено",
+              st == 405 and hd.get("Allow") == "GET, POST"
+              and "отредактировано из UI" in efile.read_text(encoding="utf-8"), (st, hd))
+
         # transfer: успех, только backlog, owner trim, точные ошибки, без мутаций
         st, t, _ = post_json(port, "/api/tasks/1/transfer?project=w", {"owner": "  dev  "})
         check("transfer backlog -> 200: in_progress + owner 'dev' (trim)",
@@ -649,7 +738,7 @@ def main():
         check("HTML §8.2/D3: форма создания сохраняет min-height 96px",
               "textarea.input { height: auto; min-height: 96px;" in html)
         check("HTML §5/D4: focus-trap drawer держит select/textarea (Tab не глотается)",
-              "el.drawerRoot.querySelectorAll('button:not([disabled]), input:not([disabled]), "
+              "el.drawerRoot.querySelectorAll('button:not([disabled]):not([hidden]), input:not([disabled]), "
               "select:not([disabled]), textarea:not([disabled])')" in html)
 
         # --- v0.5 #47: комментарии — GET/POST /api/tasks/{id}/comments (§5.3) ---
@@ -811,8 +900,9 @@ def main():
         check("A9d: status лишний ключ -> 400, sha неизменен",
               st == 400 and json.loads(rb.decode("utf-8")).get("error", "").startswith("unknown field `extra`")
               and hashlib.sha256(wfile.read_bytes()).hexdigest() == sha_before, (st, rb[:80]))
-        # A10: ровно 4 write-маршрута
-        write_routes = ["/api/tasks", "/api/tasks/1/transfer", "/api/tasks/1/accept", "/api/tasks/1/status"]
+        # A10 + #2: известные write-маршруты; /edit добавлен отдельно, удаления нет
+        write_routes = ["/api/tasks", "/api/tasks/1/transfer", "/api/tasks/1/accept",
+                        "/api/tasks/1/status", "/api/tasks/1/edit"]
         for r in write_routes:
             st, t, _ = post_json(port, r + "?project=w", {})
             check(f"A10: {r} принимает POST", st in (200, 400, 409), (r, st))

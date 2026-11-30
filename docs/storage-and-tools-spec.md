@@ -80,20 +80,20 @@ task_list: по умолчанию без deleted; явный status "deleted" �
 taskcraft-cli mcp
 taskcraft-cli project list
 taskcraft-cli project create <name>
-taskcraft-cli task create <project> <subject> [--status <st>] [--description <text>] [--owner <name>] [--blocked-by <id,id>]
-taskcraft-cli task update <project> <id> [--subject <text>] [--description <text>] [--status <st>] [--owner <name>] [--blocked-by <id,id>]
-taskcraft-cli task list <project> [--status <st>] [--owner <name>] [--markdown]
-taskcraft-cli task get <project> <id>
-taskcraft-cli task export <project> --markdown [--status <st> ...]
-taskcraft-cli task import <project> <file|-> [--status <st>] [--owner <name>] [--author <name>] [--dry-run] [--no-skip-duplicates]
-taskcraft-cli task claim <project> <id> --agent <a> [--require-owner] [--lease-ttl <sec>]
-taskcraft-cli task release <project> <id> --agent <a> [--force]
-taskcraft-cli task next <project> --agent <a> [--role <r>] [--require-owner]
-taskcraft-cli task comment add <project> <id> --author <a> --role <r> --text <text>
-taskcraft-cli task comment list <project> <id> [--limit <n>]
-taskcraft-cli journal append <project> <text> [--author <name>]
-taskcraft-cli journal read <project> [--limit <N>]
-Глобально --data-dir <path> (env TASKCRAFT_DATA_DIR). Вывод — в stdout (`#<id> [<status>] <subject>` + owner, если есть), ошибки — в stderr с кодом ≠ 0; в режиме mcp на stdout только протокол. Ненайденный проект (DEF-4, #60) — сообщение `project '<name>' not found in data dir '<abs path>' (set --data-dir <path> or TASKCRAFT_DATA_DIR; list projects: taskcraft-cli project list)` в stderr / в тексте ошибки MCP-инструмента и в теле 404 UI; поведение поиска не менялось.
+taskcraft-cli task create [<project>] <subject> [--status <st>] [--description <text>] [--owner <name>] [--blocked-by <id,id>]
+taskcraft-cli task update [<project>] <id> [--subject <text>] [--description <text>] [--status <st>] [--owner <name>] [--blocked-by <id,id>]
+taskcraft-cli task list [<project>] [--status <st>] [--owner <name>] [--markdown]
+taskcraft-cli task get [<project>] <id>
+taskcraft-cli task export [<project>] --markdown [--status <st> ...]
+taskcraft-cli task import [<project>] <file|-> [--status <st>] [--owner <name>] [--author <name>] [--dry-run] [--no-skip-duplicates]
+taskcraft-cli task claim [<project>] <id> --agent <a> [--require-owner] [--lease-ttl <sec>]
+taskcraft-cli task release [<project>] <id> --agent <a> [--force]
+taskcraft-cli task next [<project>] --agent <a> [--role <r>] [--require-owner]
+taskcraft-cli task comment add [<project>] <id> --author <a> --role <r> --text <text>
+taskcraft-cli task comment list [<project>] <id> [--limit <n>]
+taskcraft-cli journal append [<project>] <text> [--author <name>]
+taskcraft-cli journal read [<project>] [--limit <N>]
+Глобально --data-dir <path> (env TASKCRAFT_DATA_DIR). Явный positional `<project>` всегда приоритетен. Если он опущен без явного data-dir, CLI идёт от cwd вверх и выбирает ближайший `<ancestor>/data/<имя-каталога-ancestor>/project.json`; store получает и это имя, и `<ancestor>/data`. Если data-dir задан флагом или TASKCRAFT_DATA_DIR, допускается только точное совпадение `<data-dir>/<basename-cwd>/project.json`. Единственный проект с другим именем не выбирается; несколько проектов без совпадения → `ambiguous project detection ... pass <project> explicitly`; отсутствие совпадения → понятная ошибка с cwd и подсказкой задать project/data-dir. Для команд с одним обязательным operand единственный positional — это operand (`subject`, `id`, `file` или `text`), а не project; два positional сохраняют прежний порядок `project operand`. Вывод — в stdout (`#<id> [<status>] <subject>` + owner, если есть), ошибки — в stderr с кодом ≠ 0; в режиме mcp на stdout только протокол. Ненайденный проект (DEF-4, #60) — сообщение `project '<name>' not found in data dir '<abs path>' (set --data-dir <path> or TASKCRAFT_DATA_DIR; list projects: taskcraft-cli project list)` в stderr / в тексте ошибки MCP-инструмента и в теле 404 UI; поведение поиска не менялось.
 
 ## 4. API для ui (#6)
 - GET /api/projects → 200 [{"name","created_at","task_count"}], task_count без deleted.
