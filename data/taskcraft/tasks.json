@@ -1,6 +1,6 @@
 {
   "project": "taskcraft",
-  "next_id": 64,
+  "next_id": 65,
   "tasks": [
     {
       "id": 1,
@@ -680,12 +680,12 @@
       "status": "testing",
       "priority": "medium",
       "human_accepted": false,
-      "owner": "developer2",
+      "owner": "tester",
       "blocked_by": [
         47
       ],
       "created_at": "2026-11-29T21:12:35Z",
-      "updated_at": "2026-11-30T00:36:24Z"
+      "updated_at": "2026-11-30T11:33:30Z"
     },
     {
       "id": 49,
@@ -708,8 +708,8 @@
       "project": "taskcraft",
       "subject": "[BUS] Живучесть агентов: lease/heartbeat и возврат брошенных задач",
       "description": "Агент-процесс может умереть, держа claim. Добавить lease: claimed_at + lease_ttl (умолчание 10 мин, настраиваемо), task_heartbeat(project,id,agent) продлевает lease; task_next/task_claim считают задачу доступной, если lease истёк — при захвате задачи с истёкшим lease прежний claimed_by фиксируется комментарием role=system; принудительный release только при истёкшем lease или с флагом --force (лидер). CLI: task heartbeat. Тесты: истечение, перезахват, heartbeat продлевает, чужой heartbeat → ошибка.\nAC: 1) build 0 + тесты; 2) задача с истёкшим lease доступна task_next; 3) без истечения — недоступна; 4) heartbeat продлевает lease; 5) heartbeat чужой задачи → точная ошибка; 6) при перезахвате прежний владелец зафиксирован, данные не теряются; 7) parallel probe зелёный.",
-      "result": "",
-      "status": "pending",
+      "result": "T6 #50 реализован, локальный коммит 5fba7dd (без push).\nФайлы: src/store.rs:435 select_next() — общий фильтр task_next/task_wait (claim свободен = не захвачен ИЛИ lease истёк; status pending или брошенный in_progress; AC2/AC3); src/store.rs:1113-1152 task_claim() — перезахват истёкшего lease, прежний владелец фиксируется system-комментарием \"lease expired, re-claimed from '<old>'\", result/описание/старые комментарии сохраняются (AC6), своё истёкшее продление — без комментария; src/store.rs:1197 task_heartbeat() — lease_until=now+600 c, claimed_at/status/claimed_by не меняются; src/store.rs:1345 comment_add_locked() — запись комментария под уже взятым локом проекта (вложенный acquire_lock дал бы deadlock). src/mcp.rs:168/393 — tool task_heartbeat (TaskHeartbeatArgs), тест \"ровно 15 tools\", обновлены описания task_claim/task_next/instructions. src/main.rs:501 — CLI `task heartbeat <project> <id> --agent`. scripts/probe_mcp.py — EXPECTED_TOOLS=15 + 3 проверки heartbeat.\nПроверки (фактический вывод): cargo test --target-dir B:\\_tmp\\tc-t6-target → \"112 passed, 0 failed\"; прогон с фильтром heartbeat → \"2 passed, 110 filtered out\"; cargo build --release --target-dir B:\\_tmp\\tc-t6-release → \"Finished release profile in 3m 07s\", код 0; probe_mcp (--exe TEMP-бинарник) → \"PROBE OK\", \"PASS tools/list: exactly 15 tools with inputSchema\", \"PASS heartbeat: lease = now+600s, claimed_by/claimed_at/status untouched (#50)\", чужие heartbeat-ошибки PASS; probe_parallel → 10/10 round PASS + 3/3 ui+mcp round PASS → \"PARALLEL OK\" (AC7). CLI-смоук на TEMP-данных (B:\\_tmp\\t6data, живые data/ не трогал): claim --lease-ttl 60 → lease 11:45:30, heartbeat → 11:54:30 при неизменном claimed_at, чужой heartbeat → \"error: task #1 is not claimed by 'dev-b'\"; после состаривания lease: task next выдал #1, claim dev-b прошёл, comment list → \"[1] ... dev-b (system): lease expired, re-claimed from 'dev-a'\".\nЖивая доска не тронута: PID 27492 жив, http://127.0.0.1:7878/ → 200; все сборки только с --target-dir вне репо (C: оказался заполнен — target перенесён на B:\\_tmp), /IM-kill не использовался.\nЗамечание для аналитика/лидера: bus-spec §3.3 буквально требует \"status == pending\", но AC2 таски #50 — брошенная задача с истёкшим lease должна выдаваться task_next. Реализовано по AC2: pending или in_progress с истёкшим lease, иначе брошенную задачу никто не подхватит. Нужна дельта §3.3.\nНезависимая приёмка — #52 (tester). data/taskcraft/tasks.json не коммитил (live-данные трекера).",
+      "status": "testing",
       "priority": "medium",
       "human_accepted": false,
       "owner": "developer",
@@ -717,25 +717,25 @@
         46
       ],
       "created_at": "2026-11-29T21:12:35Z",
-      "updated_at": "2026-11-29T21:12:35Z"
+      "updated_at": "2026-11-30T11:47:18Z"
     },
     {
       "id": 51,
       "project": "taskcraft",
       "subject": "[BUS] Агент-раннер: минимальный MCP-клиент, подхватывающий задачи из шины (POC)",
       "description": "Proof-of-concept независимого агента: отдельный процесс по stdio-MCP подключается к taskcraft, вызывает task_next/task_wait, берёт задачу, выполняет условную работу (POC: пишет комментарий role=agent + result, закрывает в completed), не требует in-process тиммейта Qwen. Реализация (решение Q2): python-скрипт tasks/bus_agent.py на MCP-stdio без зависимостей от Qwen; headless Qwen/внешние CLI — позже. Обязательно: не трогать живые данные вне temp data-dir, логи в stderr, корректное закрытие сервера.\nAC: 1) два независимых процесса-агента одновременно подключаются к одному data-dir и не конфликтуют (handshake, tools/list = ожидаемое число); 2) агент берёт задачу из pending, переводит в in_progress с claimed_by, пишет комментарий и result, ставит completed; 3) вторая задача достаётся второму агенту (нет двойного захвата); 4) все прогоны в temp data-dir, живой data/ не изменён (sha до/после); 5) инструкция запуска в README.",
-      "result": "",
-      "status": "pending",
+      "result": "Implemented bus_agent.py (POC MCP client agent) at tasks/bus_agent.py. Probe scripts/probe_bus_agent.py validates: two independent agents connect to same temp data-dir, pick up tasks via task_wait, claim, add comments with role=agent, set result, complete. All checks pass: no double-claim, claim fields cleared on completion per spec, comments persisted, live data untouched. Run: python scripts/probe_bus_agent.py --exe <path-to-taskcraft-cli>",
+      "status": "testing",
       "priority": "medium",
       "human_accepted": false,
-      "owner": "developer",
+      "owner": "developer-free",
       "blocked_by": [
         46,
         47,
         49
       ],
       "created_at": "2026-11-29T21:12:35Z",
-      "updated_at": "2026-11-29T21:12:35Z"
+      "updated_at": "2026-11-30T11:46:00Z"
     },
     {
       "id": 52,
@@ -743,7 +743,7 @@
       "subject": "[BUS] Приёмка шины: сквозной сценарий «менеджер ставит — агенты подхватывают»",
       "description": "Независимая приёмка всей шины на temp data-dir: сценарий 1 — человек создаёт задачу через UI (POST /api/tasks), агент-раннер подхватывает (claim), пишет комментарий, закрывает; сценарий 2 — два агента и 5 задач: каждая захвачена ровно один раз, все completed, ни одной потерянной; сценарий 3 — агент «умирает» (kill) с claim, через lease задача возвращается и её берёт второй; сценарий 4 — комментарии видны в UI-ленте с ролью автора. Регрессия: все probe зелёные, живая доска 7878 не тронута (свой сервер на другом порту, напр. 7881).\nAC: 1) сценарий 1 проходит, задачи/комментарии в трекере; 2) сценарий 2: 5/5 задач закрыты, дублей захвата нет; 3) сценарий 3: брошенная задача перезахвачена, прежний владелец зафиксирован; 4) сценарий 4: лента показывает роль автора; 5) probe_mcp/probe_parallel/probe_ui OK; 6) живой data/ не изменён (sha до/после); 7) вердикт PASS/FAIL по каждому пункту с логами.",
       "result": "",
-      "status": "pending",
+      "status": "in_progress",
       "priority": "medium",
       "human_accepted": false,
       "owner": "tester",
@@ -753,7 +753,7 @@
         51
       ],
       "created_at": "2026-11-29T21:12:35Z",
-      "updated_at": "2026-11-29T21:12:35Z"
+      "updated_at": "2026-11-30T11:47:27Z"
     },
     {
       "id": 53,
@@ -914,6 +914,20 @@
       "blocked_by": [],
       "created_at": "2026-11-29T22:36:45Z",
       "updated_at": "2026-11-30T00:20:05Z"
+    },
+    {
+      "id": 64,
+      "project": "taskcraft",
+      "subject": "[BUS] Прогон 2026-11-30 (2): spot-check #48 → T6 lease → T7 раннер → T8 приёмка",
+      "description": "КОНТЕКСТ\nПродолжение BUS-программы taskcraft (спека bus-spec.md, umbrella #42). Прошлый прогон закрыл #46 (claim/next/release), #47 (комментарии back-end), #49 (task_wait), #59, #62. Qwen-квоты у пользователя кончились — этот прогон на DeepSeek/GLM/free.\n\nРЕПО И ОКРУЖЕНИЕ\n- Репо: B:\\code\\taskcraft, ветка master, HEAD 5dc8ce6 (ahead, БЕЗ push).\n- Данные: B:\\code\\taskcraft\\data (проект taskcraft).\n- Живая доска: taskcraft-live.exe, PID 27492, http://127.0.0.1:7878 (HTTP 200). НЕ ТРОГАТЬ: не убивать процессы по имени, сборки только с --target-dir в TEMP.\n- Модели ролей: manager/developer — DeepSeek V4.1 Flash (OpenRouter paid), tester — glm-5.4 (подписка Z.ai), analyst/designer — OpenRouter :free, developer-free — nemotron :free. Qwen-модели не использовать.\n\nОЧЕРЕДЬ РАБОТЫ (порядок может уточнить manager, но #48 spot-check первым)\n1) #48 [testing, developer2] — UI-лента комментариев в drawer + форма ввода для человека (index.html, probe_ui.py, DEF-26 eol-нормализация). Исполнитель прошлой сессии недоступен: нужен независимый spot-check tester'ом (evidence + выборочная браузерная/API-проверка на TEMP-экземпляре и своём порту). Вердикт — tester; закрывает #48 лидер.\n2) #50 (T6) — lease/heartbeat и возврат брошенных задач (store + MCP + CLI): developer.\n3) #51 (T7) — агент-раннер POC: минимальный MCP-клиент, подхватывающий задачи из шины: developer-free (если free-модель недоступна/лимит — developer).\n4) #52 (T8) — сквозная приёмка шины «менеджер ставит — агенты подхватывают»: tester.\nМелкие долги — только если останется время и очередь пуста: #60 (DEF-4 подсказка --data-dir), #63 (DEF-23), #53 (drag&drop).\n\nОБЯЗАТЕЛЬНЫЕ ПРАВИЛА (SKILL.md продукт-группы)\n- Таски конвейера — ТОЛЬКО в taskcraft; нативный таск-лист Qwen не создавать и не мутировать.\n- owner ставит manager ЯВНО + будит исполнителя сообщением (project + id); полное ТЗ живёт в description таски.\n- Коммиты: только `git add <конкретные свои файлы>`; `git diff --cached --stat` перед коммитом; чужой незакоммиченный WIP не коммитить и не откатывать; mtime-сверка общих файлов.\n- Сборки/прогоны — только с --target-dir в TEMP; живую доску (PID 27492) не перезапускать; /IM-kill запрещён.\n- Итог каждой таски — в `result`, статус по факту; закрытие приёмочных тасок — лидер после вердикта tester'а.\n\nКРИТЕРИИ ПРИЁМКИ ПРОГОНА\n- #48 закрыт с вердиктом (PASS/FAIL по пунктам).\n- #50 и #51 реализованы, evidence: cargo test/build/clippy 0 errors, профильные probe_*, CLI/MCP-пробы; всё на TEMP, живая доска цела.\n- #52 — сквозной сценарий PASS (или FAIL с конкретным дефектом и таской на него).\n- В taskcraft нет незакрытых тасок прогона без result; данные закоммичены ЛОКАЛЬНО (без push и merge).",
+      "result": "",
+      "status": "in_progress",
+      "priority": "high",
+      "human_accepted": false,
+      "owner": "manager",
+      "blocked_by": [],
+      "created_at": "2026-11-30T11:32:41Z",
+      "updated_at": "2026-11-30T11:33:30Z"
     }
   ]
 }
