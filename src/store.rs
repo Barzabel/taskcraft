@@ -1,8 +1,8 @@
 //! Per-project file storage per docs/storage-and-tools-spec.md (утверждена лидером).
 //!
-//! Layout: `<data-root>\<project>\{project.json, tasks.json, JOURNAL.md}`.
+//! Layout: `<data-root>\<project>\{project.json, ABOUT.md, tasks.json, agents.json, JOURNAL.md}`.
 //! UTF-8 without BOM, LF, 2-space indent, trailing newline. Writes go under a
-//! `tasks.json.lock` directory lock; `tasks.json` is replaced atomically
+//! `tasks.json.lock` directory lock; JSON state is replaced atomically
 //! (tmp + rename), readers never lock. JOURNAL.md is append-only Markdown.
 
 use std::fmt;
@@ -110,6 +110,66 @@ impl fmt::Display for Priority {
 pub struct ProjectMeta {
     pub name: String,
     pub created_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ProjectPage {
+    pub name: String,
+    pub created_at: String,
+    pub description: String,
+    pub links: Vec<String>,
+    pub about: String,
+    pub updated_at: Option<String>,
+    pub author: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct ProjectFile {
+    name: String,
+    created_at: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    links: Vec<String>,
+    #[serde(default)]
+    updated_at: Option<String>,
+    #[serde(default)]
+    author: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentState {
+    Active,
+    Draining,
+}
+
+impl AgentState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AgentState::Active => "active",
+            AgentState::Draining => "draining",
+        }
+    }
+}
+
+/// One live or expired process registration in agents.json (key order is stable).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentRegistration {
+    pub agent_id: String,
+    pub session_id: String,
+    pub roles: Vec<String>,
+    pub capabilities: Vec<String>,
+    pub state: AgentState,
+    pub registered_at: String,
+    pub last_seen_at: String,
+    pub registration_expires_at: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct AgentsFile {
+    project: String,
+    agents: Vec<AgentRegistration>,
 }
 
 /// Task as stored in tasks.json (key order is part of the file format).
@@ -221,6 +281,8 @@ pub enum StoreError {
     /// Project dir display path; message ends with a backslash per spec.
     Busy(String),
     EmptyJournalText,
+    EmptyProjectAuthor,
+    InvalidProjectLink(String),
     Io(std::io::Error),
     /// §13/#35: status change errors with exact messages (no ALLOWED_STATUSES suffix).
     StatusDeletedForbidden,
@@ -228,6 +290,15 @@ pub enum StoreError {
     OwnerRequiredForInProgress,
     /// bus-spec §3.1: agent id is 1..64 chars of A-Za-z0-9._-
     InvalidAgent(String),
+    EmptyAgentRoles,
+    InvalidAgentRole(String),
+    InvalidCapability(String),
+    InvalidSessionId(String),
+    InvalidRegistrationTtl(u64),
+    AgentSessionConflict(String),
+    AgentNotRegistered(String),
+    AgentSessionMismatch(String),
+    AgentSessionExpired(String),
     /// bus-spec §3.1: claim is allowed only from pending.
     InvalidStatusForClaim(String),
     /// Task id + the agent that currently holds the claim.
@@ -281,6 +352,11 @@ impl fmt::Display for StoreError {
             StoreError::Corrupt(msg) => write!(f, "{msg}"),
             StoreError::Busy(dir) => write!(f, "storage busy: lock timeout in {dir}\\"),
             StoreError::EmptyJournalText => write!(f, "journal text must not be empty"),
+            StoreError::EmptyProjectAuthor => write!(f, "project author must not be empty"),
+            StoreError::InvalidProjectLink(link) => write!(
+                f,
+                "invalid project link: '{link}' (allowed: absolute http:// or https:// URL)"
+            ),
             StoreError::Io(e) => write!(f, "io error: {e}"),
             StoreError::StatusDeletedForbidden => {
                 write!(f, "invalid status for manual change: 'deleted'")
@@ -294,6 +370,37 @@ impl fmt::Display for StoreError {
                     f,
                     "invalid agent: '{v}' (allowed: 1..64 chars of A-Za-z0-9._-)"
                 )
+            }
+            StoreError::EmptyAgentRoles => write!(f, "agent roles must not be empty"),
+            StoreError::InvalidAgentRole(role) => {
+                write!(
+                    f,
+                    "invalid agent role: '{role}' (allowed: {ALLOWED_AGENT_ROLES})"
+                )
+            }
+            StoreError::InvalidCapability(capability) => write!(
+                f,
+                "invalid capability: '{capability}' (allowed: 1..128 chars of A-Za-z0-9._:-)"
+            ),
+            StoreError::InvalidSessionId(session) => write!(
+                f,
+                "invalid session_id: '{session}' (allowed: 1..128 chars of A-Za-z0-9._-)"
+            ),
+            StoreError::InvalidRegistrationTtl(ttl) => write!(
+                f,
+                "invalid registration lease_ttl: {ttl} (allowed: 1..86400)"
+            ),
+            StoreError::AgentSessionConflict(agent) => {
+                write!(f, "agent '{agent}' already has a live session")
+            }
+            StoreError::AgentNotRegistered(agent) => {
+                write!(f, "agent not registered: '{agent}'")
+            }
+            StoreError::AgentSessionMismatch(agent) => {
+                write!(f, "stale session for agent '{agent}'")
+            }
+            StoreError::AgentSessionExpired(agent) => {
+                write!(f, "agent session expired: '{agent}'")
             }
             StoreError::InvalidStatusForClaim(st) => {
                 write!(f, "invalid status for claim: '{st}' (allowed: pending)")
@@ -378,7 +485,7 @@ pub const MIN_LEASE_TTL_SECS: u64 = 60;
 pub const MAX_LEASE_TTL_SECS: u64 = 86400;
 
 /// Agent id rules (bus-spec Д17): free string, 1..64 chars of `A-Za-z0-9._-`.
-/// Uniqueness is enforced by the claim operation, not by a registry.
+/// Legacy claims stay independent; the additive identity registry also uses this format.
 pub fn validate_agent(agent: &str) -> Result<()> {
     let ok = !agent.is_empty()
         && agent.len() <= 64
@@ -390,6 +497,80 @@ pub fn validate_agent(agent: &str) -> Result<()> {
     } else {
         Err(StoreError::InvalidAgent(agent.to_string()))
     }
+}
+
+pub const DEFAULT_REGISTRATION_TTL_SECS: u64 = 120;
+pub const MAX_REGISTRATION_TTL_SECS: u64 = 86400;
+pub const ALLOWED_AGENT_ROLES: &str =
+    "leader, manager, analyst, designer, developer, tester, agent";
+
+fn validate_session_id(session_id: &str) -> Result<()> {
+    let ok = !session_id.is_empty()
+        && session_id.len() <= 128
+        && session_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+    if ok {
+        Ok(())
+    } else {
+        Err(StoreError::InvalidSessionId(session_id.to_string()))
+    }
+}
+
+fn normalize_agent_roles(mut roles: Vec<String>) -> Result<Vec<String>> {
+    if roles.is_empty() {
+        return Err(StoreError::EmptyAgentRoles);
+    }
+    for role in &roles {
+        if !matches!(
+            role.as_str(),
+            "leader" | "manager" | "analyst" | "designer" | "developer" | "tester" | "agent"
+        ) {
+            return Err(StoreError::InvalidAgentRole(role.clone()));
+        }
+    }
+    roles.sort();
+    roles.dedup();
+    Ok(roles)
+}
+
+fn normalize_capabilities(mut capabilities: Vec<String>) -> Result<Vec<String>> {
+    for capability in &capabilities {
+        let ok = !capability.is_empty()
+            && capability.len() <= 128
+            && capability
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '-'));
+        if !ok {
+            return Err(StoreError::InvalidCapability(capability.clone()));
+        }
+    }
+    capabilities.sort();
+    capabilities.dedup();
+    Ok(capabilities)
+}
+
+fn validate_registration_ttl(ttl: Option<u64>) -> Result<u64> {
+    let ttl = ttl.unwrap_or(DEFAULT_REGISTRATION_TTL_SECS);
+    if (1..=MAX_REGISTRATION_TTL_SECS).contains(&ttl) {
+        Ok(ttl)
+    } else {
+        Err(StoreError::InvalidRegistrationTtl(ttl))
+    }
+}
+
+fn registration_expired(agent: &AgentRegistration, now_ts: &str) -> bool {
+    agent.registration_expires_at.as_str() <= now_ts
+}
+
+fn current_registration_ttl(agent: &AgentRegistration) -> u64 {
+    let last_seen = chrono::DateTime::parse_from_rfc3339(&agent.last_seen_at).ok();
+    let expires = chrono::DateTime::parse_from_rfc3339(&agent.registration_expires_at).ok();
+    last_seen
+        .zip(expires)
+        .and_then(|(seen, expires)| (expires - seen).num_seconds().try_into().ok())
+        .filter(|ttl| (1..=MAX_REGISTRATION_TTL_SECS).contains(ttl))
+        .unwrap_or(DEFAULT_REGISTRATION_TTL_SECS)
 }
 
 /// Comment author role must come from the fixed set (bus-spec §2.4).
@@ -561,6 +742,38 @@ fn write_json_atomic<T: Serialize>(dir: &Path, name: &str, value: &T) -> Result<
     Ok(())
 }
 
+fn write_text_atomic(dir: &Path, name: &str, text: &str) -> Result<()> {
+    let tmp = dir.join(format!("{name}.{}.tmp", std::process::id()));
+    let target = dir.join(name);
+    fs::write(&tmp, text).map_err(|e| io_op("write tmp", &tmp, e))?;
+    fs::rename(&tmp, &target).map_err(|e| io_op("rename", &target, e))?;
+    Ok(())
+}
+
+fn normalize_about(text: &str) -> String {
+    let mut normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    if !normalized.is_empty() && !normalized.ends_with('\n') {
+        normalized.push('\n');
+    }
+    normalized
+}
+
+fn validate_project_link(link: &str) -> Result<()> {
+    let rest = link
+        .strip_prefix("http://")
+        .or_else(|| link.strip_prefix("https://"));
+    let valid_host = rest.is_some_and(|rest| {
+        rest.split(['/', '?', '#'])
+            .next()
+            .is_some_and(|host| !host.is_empty())
+    });
+    if valid_host && !link.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        Ok(())
+    } else {
+        Err(StoreError::InvalidProjectLink(link.to_string()))
+    }
+}
+
 fn normalize_blocked_by(mut ids: Vec<u64>) -> Vec<u64> {
     ids.sort_unstable();
     ids.dedup();
@@ -677,6 +890,252 @@ impl Store {
         // project.json is written last: dirs without it are not projects.
         write_json_atomic(&dir, "project.json", &meta)?;
         Ok(meta)
+    }
+
+    pub fn project_get(&self, project: &str) -> Result<ProjectPage> {
+        let dir = self.project_dir(project)?;
+        let meta_path = dir.join("project.json");
+        let text = fs::read_to_string(&meta_path).map_err(|e| io_op("read", &meta_path, e))?;
+        let meta: ProjectFile = serde_json::from_str(&text).map_err(|e| corrupt(&meta_path, e))?;
+        let about_path = dir.join("ABOUT.md");
+        let about = match fs::read_to_string(&about_path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(io_op("read", &about_path, e)),
+        };
+        Ok(ProjectPage {
+            name: meta.name,
+            created_at: meta.created_at,
+            description: meta.description,
+            links: meta.links,
+            about,
+            updated_at: meta.updated_at,
+            author: meta.author,
+        })
+    }
+
+    pub fn project_update(
+        &self,
+        project: &str,
+        author: &str,
+        description: Option<&str>,
+        links: Option<Vec<String>>,
+        about: Option<&str>,
+    ) -> Result<ProjectPage> {
+        let author = author.trim();
+        if author.is_empty() {
+            return Err(StoreError::EmptyProjectAuthor);
+        }
+        if let Some(links) = &links {
+            for link in links {
+                validate_project_link(link)?;
+            }
+        }
+        let dir = self.project_dir(project)?;
+        let _lock = acquire_lock(&dir)?;
+        let current = self.project_get(project)?;
+        let description = description.unwrap_or(&current.description).to_string();
+        let links = links.unwrap_or_else(|| current.links.clone());
+        let about = about
+            .map(normalize_about)
+            .unwrap_or_else(|| current.about.clone());
+        if description == current.description && links == current.links && about == current.about {
+            return Ok(current);
+        }
+        let meta = ProjectFile {
+            name: current.name.clone(),
+            created_at: current.created_at.clone(),
+            description,
+            links,
+            updated_at: Some(now()),
+            author: Some(author.to_string()),
+        };
+        write_json_atomic(&dir, "project.json", &meta)?;
+        if about != current.about {
+            write_text_atomic(&dir, "ABOUT.md", &about)?;
+        }
+        self.project_get(project)
+    }
+
+    fn load_agents(&self, dir: &Path, project: &str) -> Result<AgentsFile> {
+        let path = dir.join("agents.json");
+        if !path.exists() {
+            return Ok(AgentsFile {
+                project: project.to_string(),
+                agents: Vec::new(),
+            });
+        }
+        let text = fs::read_to_string(&path).map_err(|e| io_op("read", &path, e))?;
+        let mut data: AgentsFile = serde_json::from_str(&text).map_err(|e| corrupt(&path, e))?;
+        data.project = project.to_string();
+        data.agents.sort_by(|a, b| a.agent_id.cmp(&b.agent_id));
+        Ok(data)
+    }
+
+    fn agent_session_index(data: &AgentsFile, agent_id: &str, session_id: &str) -> Result<usize> {
+        let idx = data
+            .agents
+            .iter()
+            .position(|a| a.agent_id == agent_id)
+            .ok_or_else(|| StoreError::AgentNotRegistered(agent_id.to_string()))?;
+        if data.agents[idx].session_id != session_id {
+            return Err(StoreError::AgentSessionMismatch(agent_id.to_string()));
+        }
+        Ok(idx)
+    }
+
+    /// #70 stage 1: create or idempotently refresh one per-project registration.
+    /// A different live session conflicts; an expired record is replaced by a new UUID session.
+    pub fn agent_register(
+        &self,
+        project: &str,
+        agent_id: &str,
+        session_id: Option<&str>,
+        roles: Vec<String>,
+        capabilities: Vec<String>,
+        lease_ttl: Option<u64>,
+    ) -> Result<AgentRegistration> {
+        validate_agent(agent_id)?;
+        if let Some(session_id) = session_id {
+            validate_session_id(session_id)?;
+        }
+        let roles = normalize_agent_roles(roles)?;
+        let capabilities = normalize_capabilities(capabilities)?;
+        let ttl = validate_registration_ttl(lease_ttl)?;
+        let dir = self.project_dir(project)?;
+        let _lock = acquire_lock(&dir)?;
+        let mut data = self.load_agents(&dir, project)?;
+        let ts = now();
+        let existing = data.agents.iter().position(|a| a.agent_id == agent_id);
+        if let Some(idx) = existing {
+            let current = &data.agents[idx];
+            if !registration_expired(current, &ts) {
+                if Some(current.session_id.as_str()) != session_id {
+                    return Err(StoreError::AgentSessionConflict(agent_id.to_string()));
+                }
+                let mut updated = current.clone();
+                updated.roles = roles;
+                updated.capabilities = capabilities;
+                updated.last_seen_at = ts.clone();
+                updated.registration_expires_at =
+                    lease_until_from(&ts, ttl).expect("current UTC timestamp must serialize");
+                data.agents[idx] = updated.clone();
+                write_json_atomic(&dir, "agents.json", &data)?;
+                return Ok(updated);
+            }
+        }
+        let registration = AgentRegistration {
+            agent_id: agent_id.to_string(),
+            session_id: session_id
+                .filter(|_| existing.is_none())
+                .map(str::to_string)
+                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
+            roles,
+            capabilities,
+            state: AgentState::Active,
+            registered_at: ts.clone(),
+            last_seen_at: ts.clone(),
+            registration_expires_at: lease_until_from(&ts, ttl)
+                .expect("current UTC timestamp must serialize"),
+        };
+        match existing {
+            Some(idx) => data.agents[idx] = registration.clone(),
+            None => data.agents.push(registration.clone()),
+        }
+        data.agents.sort_by(|a, b| a.agent_id.cmp(&b.agent_id));
+        write_json_atomic(&dir, "agents.json", &data)?;
+        Ok(registration)
+    }
+
+    /// Renew only the matching live session. Draining remains draining; capabilities may change.
+    pub fn agent_heartbeat(
+        &self,
+        project: &str,
+        agent_id: &str,
+        session_id: &str,
+        capabilities: Option<Vec<String>>,
+        lease_ttl: Option<u64>,
+    ) -> Result<AgentRegistration> {
+        validate_agent(agent_id)?;
+        validate_session_id(session_id)?;
+        let capabilities = capabilities.map(normalize_capabilities).transpose()?;
+        if let Some(ttl) = lease_ttl {
+            validate_registration_ttl(Some(ttl))?;
+        }
+        let dir = self.project_dir(project)?;
+        let _lock = acquire_lock(&dir)?;
+        let mut data = self.load_agents(&dir, project)?;
+        let idx = Self::agent_session_index(&data, agent_id, session_id)?;
+        let original = data.agents[idx].clone();
+        let ts = now();
+        if registration_expired(&original, &ts) {
+            return Err(StoreError::AgentSessionExpired(agent_id.to_string()));
+        }
+        let ttl = match lease_ttl {
+            Some(ttl) => ttl,
+            None => current_registration_ttl(&original),
+        };
+        let mut updated = original;
+        if let Some(capabilities) = capabilities {
+            updated.capabilities = capabilities;
+        }
+        updated.last_seen_at = ts.clone();
+        updated.registration_expires_at =
+            lease_until_from(&ts, ttl).expect("current UTC timestamp must serialize");
+        data.agents[idx] = updated.clone();
+        write_json_atomic(&dir, "agents.json", &data)?;
+        Ok(updated)
+    }
+
+    /// Mark the matching live session draining. Repeating drain is a byte-for-byte no-op.
+    pub fn agent_drain(
+        &self,
+        project: &str,
+        agent_id: &str,
+        session_id: &str,
+    ) -> Result<AgentRegistration> {
+        validate_agent(agent_id)?;
+        validate_session_id(session_id)?;
+        let dir = self.project_dir(project)?;
+        let _lock = acquire_lock(&dir)?;
+        let mut data = self.load_agents(&dir, project)?;
+        let idx = Self::agent_session_index(&data, agent_id, session_id)?;
+        let original = data.agents[idx].clone();
+        if registration_expired(&original, &now()) {
+            return Err(StoreError::AgentSessionExpired(agent_id.to_string()));
+        }
+        if original.state == AgentState::Draining {
+            return Ok(original);
+        }
+        let mut updated = original;
+        updated.state = AgentState::Draining;
+        data.agents[idx] = updated.clone();
+        write_json_atomic(&dir, "agents.json", &data)?;
+        Ok(updated)
+    }
+
+    /// Remove only the matching session. Task claims and tasks.json are deliberately untouched.
+    pub fn agent_deregister(
+        &self,
+        project: &str,
+        agent_id: &str,
+        session_id: &str,
+    ) -> Result<AgentRegistration> {
+        validate_agent(agent_id)?;
+        validate_session_id(session_id)?;
+        let dir = self.project_dir(project)?;
+        let _lock = acquire_lock(&dir)?;
+        let mut data = self.load_agents(&dir, project)?;
+        let idx = Self::agent_session_index(&data, agent_id, session_id)?;
+        let removed = data.agents.remove(idx);
+        write_json_atomic(&dir, "agents.json", &data)?;
+        Ok(removed)
+    }
+
+    /// Expired records remain visible for diagnostics; expiry is derived, never a registry write.
+    pub fn agent_list(&self, project: &str) -> Result<Vec<AgentRegistration>> {
+        let dir = self.project_dir(project)?;
+        Ok(self.load_agents(&dir, project)?.agents)
     }
 
     fn load_tasks(&self, dir: &Path, project: &str) -> Result<TasksFile> {
@@ -1681,6 +2140,108 @@ mod tests {
             store.project_create("alpha"),
             Err(StoreError::ProjectExists(_))
         ));
+    }
+
+    #[test]
+    fn project_page_legacy_read_and_update_roundtrip() {
+        let (dir, store) = setup();
+        store.project_create("p").unwrap();
+        create_task(&store, "p", "не трогать");
+        let meta_path = dir.path().join("p/project.json");
+        let tasks_path = dir.path().join("p/tasks.json");
+        let meta_before = fs::read(&meta_path).unwrap();
+        let tasks_before = fs::read(&tasks_path).unwrap();
+
+        let legacy = store.project_get("p").unwrap();
+        assert_eq!(legacy.name, "p");
+        assert_eq!(legacy.description, "");
+        assert_eq!(legacy.links, Vec::<String>::new());
+        assert_eq!(legacy.about, "");
+        assert_eq!(legacy.updated_at, None);
+        assert_eq!(legacy.author, None);
+        assert_eq!(fs::read(&meta_path).unwrap(), meta_before);
+        assert!(!dir.path().join("p/ABOUT.md").exists());
+
+        let page = store
+            .project_update(
+                "p",
+                "  manager-a  ",
+                Some("Короткое описание"),
+                Some(vec!["https://example.com/docs".into()]),
+                Some("# Цели\r\n\r\n- первая\r\n- вторая"),
+            )
+            .unwrap();
+        assert_eq!(page.description, "Короткое описание");
+        assert_eq!(page.links, ["https://example.com/docs"]);
+        assert_eq!(page.about, "# Цели\n\n- первая\n- вторая\n");
+        assert_eq!(page.author.as_deref(), Some("manager-a"));
+        assert!(page.updated_at.is_some());
+        assert_eq!(store.project_get("p").unwrap().about, page.about);
+        assert_eq!(fs::read(&tasks_path).unwrap(), tasks_before);
+        let about = fs::read(dir.path().join("p/ABOUT.md")).unwrap();
+        assert!(!about.starts_with(b"\xef\xbb\xbf"));
+        assert!(!about.contains(&b'\r'));
+        let listed = serde_json::to_value(store.project_list().unwrap()).unwrap();
+        assert_eq!(
+            listed[0].as_object().unwrap().keys().collect::<Vec<_>>(),
+            ["created_at", "name"]
+        );
+    }
+
+    #[test]
+    fn project_page_noop_and_validation_do_not_mutate_files() {
+        let (dir, store) = setup();
+        store.project_create("p").unwrap();
+        store
+            .project_update(
+                "p",
+                "manager-a",
+                Some("d"),
+                Some(vec!["https://example.com".into()]),
+                Some("# About"),
+            )
+            .unwrap();
+        let before = store.project_get("p").unwrap();
+        let meta_path = dir.path().join("p/project.json");
+        let about_path = dir.path().join("p/ABOUT.md");
+        let meta_before = fs::read(&meta_path).unwrap();
+        let about_before = fs::read(&about_path).unwrap();
+        let same = store
+            .project_update(
+                "p",
+                "another-author",
+                Some("d"),
+                Some(vec!["https://example.com".into()]),
+                Some("# About\n"),
+            )
+            .unwrap();
+        assert_eq!(same.updated_at, before.updated_at);
+        assert_eq!(same.author, before.author);
+        assert_eq!(fs::read(&meta_path).unwrap(), meta_before);
+        assert_eq!(fs::read(&about_path).unwrap(), about_before);
+
+        assert_eq!(
+            store
+                .project_update("p", " ", Some("changed"), None, None)
+                .unwrap_err()
+                .to_string(),
+            "project author must not be empty"
+        );
+        assert_eq!(
+            store
+                .project_update(
+                    "p",
+                    "m",
+                    None,
+                    Some(vec!["file:///etc/passwd".into()]),
+                    None
+                )
+                .unwrap_err()
+                .to_string(),
+            "invalid project link: 'file:///etc/passwd' (allowed: absolute http:// or https:// URL)"
+        );
+        assert_eq!(fs::read(&meta_path).unwrap(), meta_before);
+        assert_eq!(fs::read(&about_path).unwrap(), about_before);
     }
 
     #[test]
@@ -3737,5 +4298,381 @@ mod tests {
             .unwrap();
         assert_eq!(c.id, 3);
         assert_eq!(store.comments_read("p", 1, None).unwrap().comments.len(), 3);
+    }
+
+    // ---- #70, этап 1 (#73): per-project identity registry ----
+
+    fn register(
+        store: &Store,
+        project: &str,
+        agent: &str,
+        session: Option<&str>,
+    ) -> Result<AgentRegistration> {
+        store.agent_register(
+            project,
+            agent,
+            session,
+            vec!["developer".into()],
+            vec!["rust.test".into()],
+            Some(60),
+        )
+    }
+
+    fn registration_ttl(agent: &AgentRegistration) -> u64 {
+        let last_seen = chrono::DateTime::parse_from_rfc3339(&agent.last_seen_at).unwrap();
+        let expires = chrono::DateTime::parse_from_rfc3339(&agent.registration_expires_at).unwrap();
+        (expires - last_seen).num_seconds().try_into().unwrap()
+    }
+
+    #[test]
+    fn agent_registration_ttl_default_and_allowed_boundaries() {
+        let (_dir, store) = setup();
+        store.project_create("p").unwrap();
+        let default = store
+            .agent_register(
+                "p",
+                "dev-default",
+                Some("default-session"),
+                vec!["developer".into()],
+                vec![],
+                None,
+            )
+            .unwrap();
+        assert_eq!(registration_ttl(&default), 120);
+
+        for (agent_id, session_id, ttl) in [
+            ("dev-min", "min-session", 1),
+            ("dev-max", "max-session", 86_400),
+        ] {
+            let registered = store
+                .agent_register(
+                    "p",
+                    agent_id,
+                    Some(session_id),
+                    vec!["developer".into()],
+                    vec![],
+                    Some(ttl),
+                )
+                .unwrap();
+            assert_eq!(registration_ttl(&registered), ttl);
+        }
+    }
+
+    #[test]
+    fn agent_heartbeat_without_lease_ttl_preserves_custom_ttl() {
+        let (_dir, store) = setup();
+        store.project_create("p").unwrap();
+        let registered = store
+            .agent_register(
+                "p",
+                "dev-a",
+                Some("custom-ttl-session"),
+                vec!["developer".into()],
+                vec![],
+                Some(37),
+            )
+            .unwrap();
+        assert_eq!(registration_ttl(&registered), 37);
+
+        let heartbeat = store
+            .agent_heartbeat("p", "dev-a", "custom-ttl-session", None, None)
+            .unwrap();
+        assert_eq!(registration_ttl(&heartbeat), 37);
+        assert_eq!(heartbeat.registered_at, registered.registered_at);
+    }
+
+    #[test]
+    fn agent_register_list_and_idempotent_reregister() {
+        let (dir, store) = setup();
+        store.project_create("p").unwrap();
+        assert!(store.agent_list("p").unwrap().is_empty());
+        assert!(!dir.path().join("p/agents.json").exists());
+
+        let first = store
+            .agent_register(
+                "p",
+                "dev-a",
+                None,
+                vec!["developer".into(), "developer".into()],
+                vec!["ui".into(), "rust.test".into(), "ui".into()],
+                Some(60),
+            )
+            .unwrap();
+        assert_eq!(first.agent_id, "dev-a");
+        assert_eq!(first.session_id.len(), 36);
+        assert_eq!(first.roles, ["developer"]);
+        assert_eq!(first.capabilities, ["rust.test", "ui"]);
+        assert_eq!(first.state, AgentState::Active);
+        assert_eq!(first.registered_at, first.last_seen_at);
+        assert!(first.registration_expires_at > first.registered_at);
+
+        let repeated = store
+            .agent_register(
+                "p",
+                "dev-a",
+                Some(&first.session_id),
+                vec!["tester".into()],
+                vec!["cli".into()],
+                None,
+            )
+            .unwrap();
+        assert_eq!(repeated.session_id, first.session_id);
+        assert_eq!(repeated.registered_at, first.registered_at);
+        assert_eq!(repeated.roles, ["tester"]);
+        assert_eq!(repeated.capabilities, ["cli"]);
+
+        let before = fs::read(dir.path().join("p/agents.json")).unwrap();
+        let err = register(&store, "p", "dev-a", Some("another-session")).unwrap_err();
+        assert!(matches!(err, StoreError::AgentSessionConflict(_)), "{err}");
+        assert_eq!(fs::read(dir.path().join("p/agents.json")).unwrap(), before);
+
+        store.project_create("p2").unwrap();
+        register(&store, "p2", "dev-a", Some("other-project-session")).unwrap();
+        assert_eq!(store.agent_list("p").unwrap().len(), 1);
+        assert_eq!(store.agent_list("p2").unwrap().len(), 1);
+
+        let raw = fs::read(dir.path().join("p/agents.json")).unwrap();
+        assert!(!raw.starts_with(&[0xEF, 0xBB, 0xBF]));
+        let text = String::from_utf8(raw).unwrap();
+        assert!(!text.contains('\r'));
+        assert!(text.ends_with('\n'));
+        assert!(text.contains("\n  \"agents\": ["));
+        assert!(text.contains("\n      \"agent_id\": \"dev-a\""));
+    }
+
+    #[test]
+    fn agent_heartbeat_drain_deregister_and_stale_session() {
+        let (dir, store) = setup();
+        store.project_create("p").unwrap();
+        register(&store, "p", "dev-a", Some("session-a")).unwrap();
+        let path = dir.path().join("p/agents.json");
+
+        let before = fs::read(&path).unwrap();
+        let err = store
+            .agent_heartbeat("p", "dev-a", "old-session", None, None)
+            .unwrap_err();
+        assert!(matches!(err, StoreError::AgentSessionMismatch(_)), "{err}");
+        assert_eq!(fs::read(&path).unwrap(), before);
+
+        let hb = store
+            .agent_heartbeat(
+                "p",
+                "dev-a",
+                "session-a",
+                Some(vec!["cli".into(), "cli".into()]),
+                Some(120),
+            )
+            .unwrap();
+        assert_eq!(hb.capabilities, ["cli"]);
+        assert_eq!(hb.state, AgentState::Active);
+        assert!(hb.last_seen_at >= hb.registered_at);
+
+        let drained = store.agent_drain("p", "dev-a", "session-a").unwrap();
+        assert_eq!(drained.state, AgentState::Draining);
+        let before = fs::read(&path).unwrap();
+        let repeated = store.agent_drain("p", "dev-a", "session-a").unwrap();
+        assert_eq!(repeated, drained);
+        assert_eq!(fs::read(&path).unwrap(), before);
+        let reregistered = store
+            .agent_register(
+                "p",
+                "dev-a",
+                Some("session-a"),
+                vec!["developer".into(), "tester".into()],
+                vec!["cli".into()],
+                None,
+            )
+            .unwrap();
+        assert_eq!(reregistered.state, AgentState::Draining);
+        let hb = store
+            .agent_heartbeat("p", "dev-a", "session-a", None, None)
+            .unwrap();
+        assert_eq!(hb.state, AgentState::Draining);
+
+        let before = fs::read(&path).unwrap();
+        let err = store
+            .agent_deregister("p", "dev-a", "old-session")
+            .unwrap_err();
+        assert!(matches!(err, StoreError::AgentSessionMismatch(_)), "{err}");
+        assert_eq!(fs::read(&path).unwrap(), before);
+        store.agent_deregister("p", "dev-a", "session-a").unwrap();
+        assert!(store.agent_list("p").unwrap().is_empty());
+        let err = store
+            .agent_heartbeat("p", "dev-a", "session-a", None, None)
+            .unwrap_err();
+        assert!(matches!(err, StoreError::AgentNotRegistered(_)), "{err}");
+    }
+
+    #[test]
+    fn concurrent_agent_register_has_one_winner_and_project_lock() {
+        let (dir, store) = setup();
+        store.project_create("p").unwrap();
+        let root = dir.path().to_path_buf();
+        let handles: Vec<_> = (0..8)
+            .map(|i| {
+                let root = root.clone();
+                std::thread::spawn(move || {
+                    register(
+                        &Store::new(root),
+                        "p",
+                        "dev-race",
+                        Some(&format!("session-{i}")),
+                    )
+                })
+            })
+            .collect();
+        let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
+        assert_eq!(
+            results
+                .iter()
+                .filter(|r| matches!(r, Err(StoreError::AgentSessionConflict(_))))
+                .count(),
+            7
+        );
+        assert_eq!(store.agent_list("p").unwrap().len(), 1);
+
+        let handles: Vec<_> = (0..4)
+            .map(|i| {
+                let root = root.clone();
+                std::thread::spawn(move || {
+                    register(
+                        &Store::new(root),
+                        "p",
+                        &format!("dev-{i}"),
+                        Some(&format!("independent-{i}")),
+                    )
+                    .unwrap()
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        assert_eq!(store.agent_list("p").unwrap().len(), 5);
+    }
+
+    #[test]
+    fn registration_expiry_replaces_session_without_touching_task_claims() {
+        let (dir, store) = setup();
+        store.project_create("p").unwrap();
+        create_task(&store, "p", "legacy work");
+        store.task_claim("p", 1, "dev-a", false, Some(600)).unwrap();
+        register(&store, "p", "dev-a", Some("old-session")).unwrap();
+        let tasks_before = tasks_bytes(&dir, "p");
+        let path = dir.path().join("p/agents.json");
+        let mut registry: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        registry["agents"][0]["registration_expires_at"] =
+            serde_json::json!("2000-01-01T00:00:00Z");
+        fs::write(
+            &path,
+            serde_json::to_string_pretty(&registry).unwrap() + "\n",
+        )
+        .unwrap();
+        let expired_bytes = fs::read(&path).unwrap();
+
+        let listed = store.agent_list("p").unwrap();
+        assert_eq!(listed[0].session_id, "old-session");
+        assert_eq!(fs::read(&path).unwrap(), expired_bytes, "list is read-only");
+        assert_eq!(tasks_bytes(&dir, "p"), tasks_before);
+        let err = store
+            .agent_heartbeat("p", "dev-a", "old-session", None, None)
+            .unwrap_err();
+        assert!(matches!(err, StoreError::AgentSessionExpired(_)), "{err}");
+        assert_eq!(fs::read(&path).unwrap(), expired_bytes);
+        assert_eq!(tasks_bytes(&dir, "p"), tasks_before);
+
+        let replacement = register(&store, "p", "dev-a", Some("old-session")).unwrap();
+        assert_ne!(replacement.session_id, "old-session");
+        assert_eq!(store.agent_list("p").unwrap().len(), 1);
+        let err = store.agent_drain("p", "dev-a", "old-session").unwrap_err();
+        assert!(matches!(err, StoreError::AgentSessionMismatch(_)), "{err}");
+        store
+            .agent_deregister("p", "dev-a", &replacement.session_id)
+            .unwrap();
+        assert_eq!(tasks_bytes(&dir, "p"), tasks_before);
+        assert_eq!(
+            store.task_get("p", 1).unwrap().task.claimed_by.as_deref(),
+            Some("dev-a")
+        );
+    }
+
+    #[test]
+    fn corrupt_agents_registry_is_not_overwritten_and_legacy_tasks_work() {
+        let (dir, store) = setup();
+        store.project_create("p").unwrap();
+        create_task(&store, "p", "legacy");
+        let path = dir.path().join("p/agents.json");
+        let broken = b"{ not json".to_vec();
+        fs::write(&path, &broken).unwrap();
+        assert!(matches!(store.agent_list("p"), Err(StoreError::Corrupt(_))));
+        assert!(matches!(
+            register(&store, "p", "dev-a", Some("session-a")),
+            Err(StoreError::Corrupt(_))
+        ));
+        assert_eq!(fs::read(&path).unwrap(), broken);
+        assert_eq!(
+            store
+                .task_next("p", "dev-a", None, false)
+                .unwrap()
+                .unwrap()
+                .task
+                .id,
+            1
+        );
+        create_task(&store, "p", "still writable");
+        assert_eq!(store.task_list("p", None, None, None).unwrap().len(), 2);
+        assert_eq!(fs::read(&path).unwrap(), broken);
+    }
+
+    #[test]
+    fn agent_registration_validates_roles_capabilities_session_and_ttl() {
+        let (dir, store) = setup();
+        store.project_create("p").unwrap();
+        for roles in [
+            vec![],
+            vec!["system".into()],
+            vec!["человек".into()],
+            vec!["Dev".into()],
+        ] {
+            let err = store
+                .agent_register("p", "dev-a", None, roles, vec![], Some(60))
+                .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    StoreError::EmptyAgentRoles | StoreError::InvalidAgentRole(_)
+                ),
+                "{err}"
+            );
+        }
+        for capability in ["", "has space", "bad/slash"] {
+            let err = store
+                .agent_register(
+                    "p",
+                    "dev-a",
+                    None,
+                    vec!["developer".into()],
+                    vec![capability.into()],
+                    Some(60),
+                )
+                .unwrap_err();
+            assert!(matches!(err, StoreError::InvalidCapability(_)), "{err}");
+        }
+        assert!(matches!(
+            register(&store, "p", "dev-a", Some("bad session")),
+            Err(StoreError::InvalidSessionId(_))
+        ));
+        for ttl in [Some(0), Some(86_401)] {
+            let err = store
+                .agent_register("p", "dev-a", None, vec!["developer".into()], vec![], ttl)
+                .unwrap_err();
+            assert!(
+                matches!(err, StoreError::InvalidRegistrationTtl(_)),
+                "{err}"
+            );
+        }
+        assert!(!dir.path().join("p/agents.json").exists());
     }
 }

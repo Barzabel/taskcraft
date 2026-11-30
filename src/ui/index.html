@@ -129,6 +129,22 @@ code { font-size: 12px; color: var(--text); }
 .btn-primary:hover { background: var(--accent-hover); border-color: var(--accent-hover); }
 .btn .icon { display: inline-flex; }
 
+/* ---------- project page (#72) ---------- */
+.project-page { flex: 1; min-height: 0; overflow-y: auto; background: var(--surface); }
+.project-page-inner { width: min(860px, 100%); margin: 0 auto; padding: 32px 24px 48px; }
+.project-page-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 24px; margin-bottom: 24px; }
+.project-title { margin: 0; font: 500 24px/1.3 var(--font); overflow-wrap: anywhere; }
+.project-description { margin: 12px 0 0; max-width: 640px; font-size: 15px; line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; }
+.project-empty { color: var(--text-3); }
+.project-actions { display: flex; flex: none; gap: 8px; }
+.project-section { margin-top: 24px; }
+.project-section-title { margin: 0 0 8px; font: 500 14px/1.4 var(--font); color: var(--text); }
+.project-about { margin: 0; padding: 16px; background: var(--bg); border: 1px solid var(--border); border-radius: var(--radius-card); font: 13px/1.6 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
+.project-links { margin: 0; padding-left: 20px; }
+.project-links li { margin: 4px 0; overflow-wrap: anywhere; }
+.project-links a { color: var(--accent); }
+.project-about-editor { min-height: 320px; font-family: var(--mono); }
+
 /* ---------- drawer ---------- */
 .drawer-root { position: fixed; inset: var(--header-h) 0 0 0; z-index: 20; }
 .drawer-backdrop { position: absolute; inset: 0; }
@@ -227,6 +243,7 @@ textarea.input.comment-input { min-height: 72px; }
       <svg class="icon" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 3.5v9M3.5 8h9"/></svg>
       Новая таска
     </button>
+    <button type="button" class="btn btn-quiet" id="project-page-btn" disabled title="Сначала создайте проект через CLI/MCP">О проекте</button>
     <span class="src-path mono" id="src-path"></span>
     <button type="button" class="sync" id="sync" data-state="idle" title="Обновить сейчас">
       <span class="dot sync-dot" aria-hidden="true"></span>
@@ -240,6 +257,61 @@ textarea.input.comment-input { min-height: 72px; }
       <div class="board" id="board"></div>
     </div>
     <div class="state" id="state" hidden></div>
+    <section class="project-page" id="project-page" aria-labelledby="project-title" hidden>
+      <div class="project-page-inner">
+        <header class="project-page-head">
+          <div>
+            <div class="field-label">Проект</div>
+            <h1 class="project-title" id="project-title"></h1>
+          </div>
+          <div class="project-actions">
+            <button type="button" class="btn btn-quiet" id="project-back">К доске</button>
+            <button type="button" class="btn btn-primary" id="project-edit">Редактировать</button>
+          </div>
+        </header>
+        <p class="form-error" id="project-error" role="alert" hidden></p>
+        <div id="project-view">
+          <p class="project-description" id="project-description"></p>
+          <dl class="drawer-time">
+            <dt>Создан</dt><dd id="project-created">—</dd>
+            <dt>Обновлён</dt><dd id="project-updated">—</dd>
+            <dt>Автор</dt><dd id="project-author-view">—</dd>
+          </dl>
+          <section class="project-section">
+            <h2 class="project-section-title">Ссылки</h2>
+            <ul class="project-links" id="project-links"></ul>
+            <p class="state-text project-empty" id="project-links-empty">Ссылок пока нет</p>
+          </section>
+          <section class="project-section">
+            <h2 class="project-section-title">ABOUT.md</h2>
+            <pre class="project-about" id="project-about"></pre>
+          </section>
+        </div>
+        <form id="project-form" hidden>
+          <div class="field">
+            <label class="field-label" for="project-author">Автор</label>
+            <input class="input" id="project-author" type="text" autocomplete="off">
+          </div>
+          <div class="field">
+            <label class="field-label" for="project-description-input">Краткое описание</label>
+            <textarea class="input" id="project-description-input"></textarea>
+          </div>
+          <div class="field">
+            <label class="field-label" for="project-links-input">Ссылки (по одному URL на строку)</label>
+            <textarea class="input" id="project-links-input"></textarea>
+          </div>
+          <div class="field">
+            <label class="field-label" for="project-about-input">ABOUT.md</label>
+            <textarea class="input project-about-editor" id="project-about-input"></textarea>
+          </div>
+          <div class="form-footer">
+            <button type="submit" class="btn btn-primary" id="project-save">Сохранить</button>
+            <button type="button" class="btn btn-quiet" id="project-cancel">Отмена</button>
+          </div>
+          <p class="form-error" id="project-form-error" role="alert" hidden></p>
+        </form>
+      </div>
+    </section>
   </main>
 </div>
 <div class="drawer-root" id="drawer-root" hidden>
@@ -331,7 +403,16 @@ textarea.input.comment-input { min-height: 72px; }
     boardWrap: $('board-wrap'), board: $('board'), state: $('state'),
     drawerRoot: $('drawer-root'), drawerBackdrop: $('drawer-backdrop'), drawerTitle: $('drawer-title'),
     drawerClose: $('drawer-close'), drawerEdit: $('drawer-edit'), drawerBody: $('drawer-body'),
-    newTaskBtn: $('new-task-btn'),
+    newTaskBtn: $('new-task-btn'), projectPageBtn: $('project-page-btn'),
+    projectPage: $('project-page'), projectBack: $('project-back'), projectEdit: $('project-edit'),
+    projectTitle: $('project-title'), projectError: $('project-error'), projectView: $('project-view'),
+    projectDescription: $('project-description'), projectCreated: $('project-created'),
+    projectUpdated: $('project-updated'), projectAuthorView: $('project-author-view'),
+    projectLinks: $('project-links'), projectLinksEmpty: $('project-links-empty'), projectAbout: $('project-about'),
+    projectForm: $('project-form'), projectAuthor: $('project-author'),
+    projectDescriptionInput: $('project-description-input'), projectLinksInput: $('project-links-input'),
+    projectAboutInput: $('project-about-input'), projectSave: $('project-save'),
+    projectCancel: $('project-cancel'), projectFormError: $('project-form-error'),
     formRoot: $('form-root'), formBackdrop: $('form-backdrop'), formClose: $('form-close'),
     formProject: $('form-project'), formSubject: $('form-subject'), formDescription: $('form-description'),
     formPriority: $('form-priority'), formSubmit: $('form-submit'), formCancel: $('form-cancel'), formError: $('form-error'),
@@ -347,6 +428,8 @@ textarea.input.comment-input { min-height: 72px; }
     loading: false,
     netError: false,  // request did not reach the server
     readError: null,  // 4xx/5xx text from /api/tasks
+    view: 'board',   // board | project
+    projectPage: null,
   };
 
   const cards = new Map();   // task id -> { el, snapshot, waiting }
@@ -363,6 +446,8 @@ textarea.input.comment-input { min-height: 72px; }
   let editingTaskId = null;
   let editSessionGeneration = 0;
   let selectorActive = 0;
+  let projectEditGeneration = 0;
+  const PROJECT_AUTHOR_KEY = 'taskcraft.ui.author';
 
   // ---------- helpers ----------
   function h(tag, attrs, ...children) {
@@ -390,7 +475,9 @@ textarea.input.comment-input { min-height: 72px; }
     return pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds());
   }
   function sourcePath() {
-    return state.project ? 'data\\' + state.project + '\\tasks.json' : '';
+    if (!state.project) return '';
+    const name = state.view === 'project' ? 'ABOUT.md' : 'tasks.json';
+    return 'data\\' + state.project + '\\' + name;
   }
   function statusLabel(t) {
     const s = STATUS_BY_KEY[t.status];
@@ -713,6 +800,11 @@ textarea.input.comment-input { min-height: 72px; }
 
   function resetBoard() {
     boardGeneration += 1;
+    projectEditGeneration += 1;
+    state.view = 'board';
+    state.projectPage = null;
+    el.projectForm.hidden = true;
+    el.projectView.hidden = false;
     closeDrawer();
     closeForm();
     resetDrag();
@@ -734,8 +826,14 @@ textarea.input.comment-input { min-height: 72px; }
     const has = state.projects.length > 0;
     el.selectorBtn.hidden = !has;
     el.newTaskBtn.disabled = !has;
-    if (has) el.newTaskBtn.removeAttribute('title');
-    else el.newTaskBtn.title = 'Сначала создайте проект через CLI/MCP';
+    el.projectPageBtn.disabled = !has;
+    if (has) {
+      el.newTaskBtn.removeAttribute('title');
+      el.projectPageBtn.removeAttribute('title');
+    } else {
+      el.newTaskBtn.title = 'Сначала создайте проект через CLI/MCP';
+      el.projectPageBtn.title = 'Сначала создайте проект через CLI/MCP';
+    }
     el.selectorName.textContent = state.project ? state.project : 'Проект';
     el.srcPath.textContent = has ? sourcePath() : '';
     el.srcPath.title = sourcePath();
@@ -826,6 +924,14 @@ textarea.input.comment-input { min-height: 72px; }
   }
 
   function renderState() {
+    if (state.view === 'project') {
+      el.state.hidden = true;
+      el.state.replaceChildren();
+      el.boardWrap.hidden = true;
+      el.projectPage.hidden = false;
+      return;
+    }
+    el.projectPage.hidden = true;
     const down = !state.started && state.netError;
     const noProjects = state.started && state.projects.length === 0;
     const noTasks = !!state.project && state.loaded && !state.loading && state.tasks.length === 0 && !state.readError && !state.netError;
@@ -1548,6 +1654,163 @@ textarea.input.comment-input { min-height: 72px; }
     if (focusInBody) el.drawerClose.focus();
   }
 
+  // ---------- project page (#72) ----------
+  function storedProjectAuthor() {
+    try { return localStorage.getItem(PROJECT_AUTHOR_KEY); } catch (e) { return null; }
+  }
+
+  function safeProjectLink(value) {
+    if (typeof value !== 'string' || !value || /[\s\p{Cc}]/u.test(value)) return null;
+    try {
+      const url = new URL(value);
+      if ((url.protocol === 'http:' || url.protocol === 'https:') && url.hostname) return value;
+    } catch (e) { /* invalid absolute URL */ }
+    return null;
+  }
+
+  function renderProjectPage(page) {
+    state.projectPage = page;
+    el.projectTitle.textContent = page ? page.name : (state.project || 'Проект');
+    el.projectDescription.textContent = page && page.description
+      ? page.description
+      : 'Описание пока не заполнено';
+    el.projectDescription.classList.toggle('project-empty', !page || !page.description);
+    el.projectCreated.textContent = page ? fmtDateTime(page.created_at) : '—';
+    el.projectUpdated.textContent = page && page.updated_at ? fmtDateTime(page.updated_at) : '—';
+    el.projectAuthorView.textContent = page && page.author ? page.author : '—';
+    const links = page && Array.isArray(page.links)
+      ? page.links.map(safeProjectLink).filter(Boolean)
+      : [];
+    el.projectLinks.replaceChildren(...links.map((url) => {
+      const anchor = h('a', { href: url, target: '_blank', rel: 'noreferrer noopener', text: url });
+      return h('li', null, anchor);
+    }));
+    el.projectLinks.hidden = links.length === 0;
+    el.projectLinksEmpty.hidden = links.length !== 0;
+    el.projectAbout.textContent = page && page.about ? page.about : 'ABOUT.md пока пуст';
+    el.projectAbout.classList.toggle('project-empty', !page || !page.about);
+    el.projectEdit.disabled = !page;
+  }
+
+  async function loadProjectPage() {
+    const project = state.project;
+    if (!project) return;
+    const generation = projectEditGeneration;
+    el.projectError.hidden = true;
+    el.projectError.textContent = '';
+    el.projectEdit.disabled = true;
+    try {
+      const page = await getJson('/api/project?project=' + encodeURIComponent(project));
+      if (generation !== projectEditGeneration || state.view !== 'project' || state.project !== project) return;
+      renderProjectPage(page);
+    } catch (e) {
+      if (generation !== projectEditGeneration || state.view !== 'project' || state.project !== project) return;
+      showFieldError(el.projectError, e);
+      el.projectEdit.disabled = !state.projectPage;
+    }
+  }
+
+  function openProjectPage() {
+    if (!state.project) return;
+    projectEditGeneration += 1;
+    closeDrawer();
+    closeForm();
+    state.view = 'project';
+    state.projectPage = null;
+    el.projectForm.hidden = true;
+    el.projectView.hidden = false;
+    el.projectEdit.hidden = false;
+    renderProjectPage(null);
+    renderHeader();
+    renderState();
+    loadProjectPage();
+    el.projectBack.focus();
+  }
+
+  function closeProjectPage() {
+    projectEditGeneration += 1;
+    state.view = 'board';
+    state.projectPage = null;
+    el.projectForm.hidden = true;
+    el.projectView.hidden = false;
+    el.projectEdit.hidden = false;
+    renderHeader();
+    renderState();
+    schedule(0);
+    el.projectPageBtn.focus();
+  }
+
+  function syncProjectSave() {
+    const busy = el.projectSave.getAttribute('aria-busy') === 'true';
+    el.projectSave.disabled = busy || el.projectAuthor.value.trim() === '';
+    el.projectSave.title = el.projectAuthor.value.trim() === '' ? 'Укажите автора' : '';
+  }
+
+  function startProjectEdit() {
+    const page = state.projectPage;
+    if (!page) return;
+    projectEditGeneration += 1;
+    el.projectAuthor.value = storedProjectAuthor() || page.author || 'человек';
+    el.projectDescriptionInput.value = page.description || '';
+    el.projectLinksInput.value = Array.isArray(page.links) ? page.links.join('\n') : '';
+    el.projectAboutInput.value = page.about || '';
+    for (const control of el.projectForm.querySelectorAll('input, textarea, button')) control.disabled = false;
+    el.projectSave.removeAttribute('aria-busy');
+    hideFieldError(el.projectFormError);
+    el.projectView.hidden = true;
+    el.projectForm.hidden = false;
+    el.projectEdit.hidden = true;
+    syncProjectSave();
+    el.projectAuthor.focus();
+  }
+
+  function cancelProjectEdit() {
+    projectEditGeneration += 1;
+    el.projectForm.hidden = true;
+    el.projectView.hidden = false;
+    el.projectEdit.hidden = false;
+    renderProjectPage(state.projectPage);
+    el.projectEdit.focus();
+  }
+
+  async function submitProjectEdit(event) {
+    event.preventDefault();
+    const author = el.projectAuthor.value.trim();
+    if (!author || el.projectSave.disabled) return;
+    const project = state.project;
+    const session = projectEditGeneration;
+    const payload = {
+      author,
+      description: el.projectDescriptionInput.value,
+      links: el.projectLinksInput.value.split('\n').map((line) => line.trim()).filter(Boolean),
+      about: el.projectAboutInput.value,
+    };
+    hideFieldError(el.projectFormError);
+    el.projectSave.setAttribute('aria-busy', 'true');
+    for (const control of el.projectForm.querySelectorAll('input, textarea, button')) control.disabled = true;
+    try {
+      const updated = await postJson('/api/project/edit?project=' + encodeURIComponent(project), payload);
+      if (session !== projectEditGeneration || state.project !== project || state.view !== 'project') return;
+      try { localStorage.setItem(PROJECT_AUTHOR_KEY, author); } catch (e) { /* storage unavailable */ }
+      projectEditGeneration += 1;
+      el.projectForm.hidden = true;
+      el.projectView.hidden = false;
+      el.projectEdit.hidden = false;
+      renderProjectPage(updated);
+      el.projectEdit.focus();
+    } catch (e) {
+      if (session !== projectEditGeneration || state.project !== project || state.view !== 'project') return;
+      showFieldError(el.projectFormError, e);
+    } finally {
+      if (session === projectEditGeneration && !el.projectForm.hidden) {
+        el.projectSave.removeAttribute('aria-busy');
+        for (const control of el.projectForm.querySelectorAll('input, textarea, button')) control.disabled = false;
+        syncProjectSave();
+        el.projectSave.focus();
+      }
+    }
+  }
+
   // ---------- create form (§8.2) ----------
   function syncSubmitState() {
     const empty = el.formSubject.value.trim() === '';
@@ -1641,6 +1904,18 @@ textarea.input.comment-input { min-height: 72px; }
     const last = focusables[focusables.length - 1];
     if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
     else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+  });
+
+  el.projectPageBtn.addEventListener('click', openProjectPage);
+  el.projectBack.addEventListener('click', closeProjectPage);
+  el.projectEdit.addEventListener('click', startProjectEdit);
+  el.projectCancel.addEventListener('click', cancelProjectEdit);
+  el.projectAuthor.addEventListener('input', syncProjectSave);
+  el.projectForm.addEventListener('submit', submitProjectEdit);
+  el.projectPage.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape') return;
+    e.preventDefault();
+    if (!el.projectForm.hidden) cancelProjectEdit(); else closeProjectPage();
   });
 
   el.newTaskBtn.addEventListener('click', openForm);

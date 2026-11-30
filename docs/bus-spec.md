@@ -12,9 +12,10 @@
 - Д16. Lease брошенной задачи: **10 минут** по умолчанию, настраивается (`lease_ttl`, 60..86400 с).
 - Д17. Идентичность: `agent_id` — свободная строка (1..64, `A-Za-z0-9._-`), уникальность обеспечивается операцией claim, а не реестром. `role` — фиксированный набор (§2.4), живёт в комментариях и CLI-флагах.
 - Д18. Границы: одна машина, localhost, один data-dir. Сеть между машинами, авторизация агентов, квоты — вне скоупа v0.5.
-- Д19. Тул-сюрфейс растёт поэтапно: **8 → 11 → 13 → 14 → 15**. Каждая фаза обновляет probe_mcp.py (точный список, не «≥») и README в той же таске.
+- Д19. Тул-сюрфейс растёт поэтапно: **8 → 11 → 13 → 14 → 15 → 17 (#72) → 22 (#73)**. Каждая фаза обновляет probe_mcp.py (точный список, не «≥») и README в той же таске.
 - Д20. Все три claim-поля (`claimed_by`, `claimed_at`, `lease_until`) вводятся одной миграцией в T2 (#46); в T6 (#50) добавляется только логика истечения и heartbeat. Формат файла меняется один раз.
 - Д21. Брошенную задачу подхватывают `task_next`/`task_wait`: критерий = статус ∈ {pending, in_progress} И захват свободен (`claimed_by` null либо `lease_until` < now, RFC3339 UTC); claim-контракт §3.1 не расширяется — `in_progress` с живым lease по-прежнему не claim-статус.
+- Д22. #72 добавляет `project_get`/`project_update` (17 tools); #73 добавляет per-project `agents.json` и пять identity tools (интегрированный итог 22), но не меняет Task, claim/next/wait/release/task_heartbeat или их обязательные аргументы. Registration lease независим от task lease; registration expiry/drain/deregister не трогают claims. Routing и workflow-матрица остаются следующим этапом. Д17 дополняется реестром только для нового identity-контура, legacy agent_id остаётся совместимым.
 
 ## 1. Транспорт
 
@@ -120,7 +121,7 @@ As-built T6 (#50): `lease_ttl` — параметр claim/heartbeat (`--lease-tt
 
 ## 5. Tool-сюрфейс, CLI, UI/API по фазам
 
-5.1. MCP-инструменты (итог v0.5 = **15**):
+5.1. MCP-инструменты (после #72/#73 = **22**):
 | № | Инструмент | Фаза | Таска |
 |---|---|---|---|
 | 1 | project_list | v0.1 | — |
@@ -138,7 +139,14 @@ As-built T6 (#50): `lease_ttl` — параметр claim/heartbeat (`--lease-tt
 | 13 | task_comments_read | v0.5 | #47 |
 | 14 | task_wait | v0.5 | #49 |
 | 15 | task_heartbeat | v0.5 | #50 |
-Промежуточные числа для probe по фазам: после #46 — 11, после #47 — 13, после #49 — 14, после #50 — 15. probe_mcp.py сверяет ТОЧНЫЙ список имён и число; «≥8» не допускается.
+| 16 | project_get | project page | #72 |
+| 17 | project_update | project page | #72 |
+| 18 | agent_register | identity | #73 |
+| 19 | agent_heartbeat | identity | #73 |
+| 20 | agent_drain | identity | #73 |
+| 21 | agent_deregister | identity | #73 |
+| 22 | agent_list | identity | #73 |
+Промежуточные числа для probe по фазам: после #46 — 11, после #47 — 13, после #49 — 14, после #50 — 15, после #72 — 17, после #73 — 22. probe_mcp.py сверяет ТОЧНЫЙ список имён и число; «≥8» не допускается.
 
 5.2. CLI:
 - `taskcraft-cli task claim <project> <id> --agent <a> [--require-owner]`
@@ -148,6 +156,10 @@ As-built T6 (#50): `lease_ttl` — параметр claim/heartbeat (`--lease-tt
 - `taskcraft-cli task wait <project> --agent <a> [--timeout <ms>] [--poll <ms>]`
 - `taskcraft-cli task comment add <project> <id> --author <a> --role <r> --text <text>`
 - `taskcraft-cli task comment list <project> <id> [--limit <n>]`
+- `taskcraft-cli agent register <project> --agent-id <id> [--session-id <id>] --role <r> [--capability <c> ...] [--lease-ttl <sec>]`
+- `taskcraft-cli agent heartbeat <project> --agent-id <id> --session-id <id> [--capability <c> ...] [--lease-ttl <sec>]`
+- `taskcraft-cli agent drain|deregister <project> --agent-id <id> --session-id <id>`
+- `taskcraft-cli agent list <project>`
 Коды: 0 — успех (в т.ч. «нет работы»), 1 — домовая ошибка (текст в stderr), 2 — ошибка аргументов.
 
 5.3. UI/API:

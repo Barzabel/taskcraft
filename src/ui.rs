@@ -1,8 +1,10 @@
 //! `taskcraft-cli ui`: kanban board over the per-project file store.
 //!
 //! Binds 127.0.0.1 only, serves one embedded HTML page (no external assets),
-//! two JSON read endpoints per docs/storage-and-tools-spec.md §4 and human write routes:
+//! JSON read endpoints per docs/storage-and-tools-spec.md §4/§17 and human write routes:
 //!   GET  /api/projects                         -> [{"name","created_at","task_count"}]
+//!   GET  /api/project?project=<name>           -> editable metadata + ABOUT.md
+//!   POST /api/project/edit?project=<name>      -> human edit {author, description?, links?, about?}
 //!   GET  /api/tasks?project=<name>             -> {"project","tasks":[Task]} (deleted hidden)
 //!   POST /api/tasks                            -> create (payload {project,subject,description?,priority?})
 //!   POST /api/tasks/{id}/transfer?project=<n>  -> backlog -> in_progress + owner
@@ -328,8 +330,21 @@ struct CommentPayload {
     text: String,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProjectEditPayload {
+    author: String,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    links: Option<Vec<String>>,
+    #[serde(default)]
+    about: Option<String>,
+}
+
 enum WriteRoute<'a> {
     Create,
+    ProjectEdit,
     Transfer(&'a str),
     Accept(&'a str),
     Status(&'a str),
@@ -340,6 +355,9 @@ enum WriteRoute<'a> {
 
 /// Human write routes (§11, §5.3, #2); anything else is not a write route.
 fn write_route_for(path: &str) -> Option<WriteRoute<'_>> {
+    if path == "/api/project/edit" {
+        return Some(WriteRoute::ProjectEdit);
+    }
     if path == "/api/tasks" {
         return Some(WriteRoute::Create);
     }
@@ -575,6 +593,42 @@ fn handle_comments_get(req: &Request, store: &Store, id: u64) -> Vec<u8> {
     }
 }
 
+fn handle_project_edit(req: &Request, store: &Store) -> Vec<u8> {
+    let Some(project) = query_param(&req.query, "project") else {
+        return json_response(400, &error_body("missing query parameter: project"));
+    };
+    let payload: ProjectEditPayload = match serde_json::from_slice(&req.body) {
+        Ok(p) => p,
+        Err(e) => return json_response(400, &error_body(&e.to_string())),
+    };
+    match store.project_update(
+        &project,
+        &payload.author,
+        payload.description.as_deref(),
+        payload.links,
+        payload.about.as_deref(),
+    ) {
+        Ok(v) => json_response(
+            200,
+            &serde_json::to_vec(&v).expect("serialize project page"),
+        ),
+        Err(e) => json_response(error_status(&e), &error_body(&e.to_string())),
+    }
+}
+
+fn handle_project_get(req: &Request, store: &Store) -> Vec<u8> {
+    let Some(project) = query_param(&req.query, "project") else {
+        return json_response(400, &error_body("missing query parameter: project"));
+    };
+    match store.project_get(&project) {
+        Ok(v) => json_response(
+            200,
+            &serde_json::to_vec(&v).expect("serialize project page"),
+        ),
+        Err(e) => json_response(error_status(&e), &error_body(&e.to_string())),
+    }
+}
+
 fn error_status(e: &StoreError) -> u16 {
     match e {
         StoreError::ProjectNotFound { .. }
@@ -623,6 +677,7 @@ fn route(req: &Request, store: &Store) -> Vec<u8> {
             }
             return match wr {
                 WriteRoute::Create => handle_create(req, store),
+                WriteRoute::ProjectEdit => handle_project_edit(req, store),
                 WriteRoute::Transfer(id) => match id.parse::<u64>() {
                     Ok(n) => handle_transfer(req, store, n),
                     Err(_) => json_response(400, &error_body(&format!("invalid task id: '{id}'"))),
@@ -673,6 +728,7 @@ fn route(req: &Request, store: &Store) -> Vec<u8> {
             Ok(body) => json_response(200, &body),
             Err(e) => json_response(error_status(&e), &error_body(&e.to_string())),
         },
+        "/api/project" => handle_project_get(req, store),
         "/api/tasks" => match query_param(&req.query, "project") {
             None => json_response(400, &error_body("missing query parameter: project")),
             Some(project) => match tasks_payload(store, &project) {
@@ -1390,6 +1446,144 @@ mod tests {
     }
 
     #[test]
+    fn project_page_read_write_strict_security_and_noop() {
+        let (dir, store) = write_store();
+        let meta_path = dir.path().join("p/project.json");
+        let tasks_path = dir.path().join("p/tasks.json");
+        let tasks_before = std::fs::read(&tasks_path).unwrap();
+        let legacy_meta = std::fs::read(&meta_path).unwrap();
+
+        let r = req("GET", "/api/project", "project=p");
+        let (status, _, v) = resp_parts(&route(&r, &store));
+        assert_eq!(status, 200);
+        assert_eq!(v["name"], "p");
+        assert_eq!(v["description"], "");
+        assert_eq!(v["links"], serde_json::json!([]));
+        assert_eq!(v["about"], "");
+        assert_eq!(v["author"], serde_json::Value::Null);
+        assert_eq!(std::fs::read(&meta_path).unwrap(), legacy_meta);
+
+        let r = post_json(
+            "/api/project/edit",
+            "project=p",
+            serde_json::json!({
+                "author": "Человек",
+                "description": "Описание проекта",
+                "links": ["https://example.com/docs"],
+                "about": "# Цели\n\n- первая"
+            }),
+        );
+        let (status, _, saved) = resp_parts(&route(&r, &store));
+        assert_eq!(status, 200, "{saved}");
+        assert_eq!(saved["author"], "Человек");
+        assert_eq!(saved["description"], "Описание проекта");
+        assert!(saved["updated_at"].is_string());
+        assert_eq!(std::fs::read(&tasks_path).unwrap(), tasks_before);
+        let meta_saved = std::fs::read(&meta_path).unwrap();
+        let about_saved = std::fs::read(dir.path().join("p/ABOUT.md")).unwrap();
+
+        let r = req("GET", "/api/project", "project=p");
+        assert_eq!(resp_parts(&route(&r, &store)).2, saved);
+        let r = post_json(
+            "/api/project/edit",
+            "project=p",
+            serde_json::json!({
+                "author": "другой",
+                "description": "Описание проекта",
+                "links": ["https://example.com/docs"],
+                "about": "# Цели\n\n- первая\n"
+            }),
+        );
+        let (status, _, noop) = resp_parts(&route(&r, &store));
+        assert_eq!(status, 200);
+        assert_eq!(noop["updated_at"], saved["updated_at"]);
+        assert_eq!(noop["author"], saved["author"]);
+        assert_eq!(std::fs::read(&meta_path).unwrap(), meta_saved);
+        assert_eq!(
+            std::fs::read(dir.path().join("p/ABOUT.md")).unwrap(),
+            about_saved
+        );
+
+        for body in [
+            serde_json::json!({"author": "h", "path": "../tasks.json"}),
+            serde_json::json!({"author": "h", "links": ["file:///etc/passwd"]}),
+            serde_json::json!({"author": " ", "description": "x"}),
+        ] {
+            let r = post_json("/api/project/edit", "project=p", body);
+            assert_eq!(resp_parts(&route(&r, &store)).0, 400);
+            assert_eq!(std::fs::read(&meta_path).unwrap(), meta_saved);
+            assert_eq!(
+                std::fs::read(dir.path().join("p/ABOUT.md")).unwrap(),
+                about_saved
+            );
+        }
+        let body =
+            serde_json::to_vec(&serde_json::json!({"author": "h", "description": "x"})).unwrap();
+        let r = write_req(
+            "/api/project/edit",
+            "project=p",
+            &[
+                ("content-type", "application/json"),
+                ("host", "127.0.0.1:7878"),
+                ("origin", "http://evil.example"),
+            ],
+            &body,
+        );
+        assert_eq!(resp_parts(&route(&r, &store)).0, 403);
+        assert_eq!(std::fs::read(&meta_path).unwrap(), meta_saved);
+        let r = req("GET", "/api/project", "");
+        assert_eq!(resp_parts(&route(&r, &store)).0, 400);
+        let r = req("GET", "/api/project", "project=ghost");
+        assert_eq!(resp_parts(&route(&r, &store)).0, 404);
+    }
+
+    #[test]
+    fn index_html_has_project_page_contract() {
+        for id in [
+            "project-page-btn",
+            "project-page",
+            "project-back",
+            "project-edit",
+            "project-form",
+            "project-author",
+            "project-description-input",
+            "project-links-input",
+            "project-about-input",
+            "project-save",
+            "project-cancel",
+            "project-form-error",
+        ] {
+            assert!(
+                INDEX_HTML.contains(&format!("id=\"{id}\"")),
+                "missing #{id}"
+            );
+        }
+        assert!(
+            INDEX_HTML.contains("GET /api/project")
+                || INDEX_HTML.contains("'/api/project?project='")
+        );
+        assert!(INDEX_HTML.contains("'/api/project/edit?project='"));
+        assert!(INDEX_HTML.contains("noreferrer noopener"));
+        assert!(INDEX_HTML.contains("function safeProjectLink(value)"));
+        assert!(INDEX_HTML.contains("new URL(value)"));
+        assert!(INDEX_HTML.contains("url.protocol === 'http:'"));
+        assert!(INDEX_HTML.contains("url.protocol === 'https:'"));
+        assert!(INDEX_HTML.contains("url.hostname"));
+        assert!(INDEX_HTML.contains(".map(safeProjectLink).filter(Boolean)"));
+        let load = INDEX_HTML
+            .split("async function loadProjectPage()")
+            .nth(1)
+            .and_then(|tail| tail.split("function openProjectPage()").next())
+            .expect("loadProjectPage body");
+        assert!(load.contains("const generation = projectEditGeneration"));
+        assert_eq!(
+            load.matches("generation !== projectEditGeneration").count(),
+            2
+        );
+        assert!(!INDEX_HTML.contains("method: 'DELETE'"));
+    }
+
+    #[test]
     fn write_routes_405_404_matrix() {
         let (_dir, store) = write_store();
         // non-GET/POST on write paths -> 405, Allow: GET, POST
@@ -1399,6 +1593,7 @@ mod tests {
                 "/api/tasks/1/transfer",
                 "/api/tasks/1/accept",
                 "/api/tasks/1/edit",
+                "/api/project/edit",
             ] {
                 let s = String::from_utf8(route(&req(m, p, ""), &store)).unwrap();
                 assert!(s.starts_with("HTTP/1.1 405"), "{m} {p}: {s}");

@@ -1,6 +1,6 @@
-//! MCP stdio server (rmcp SDK): 15 tools per docs/storage-and-tools-spec.md §12.3
-//! and docs/bus-spec.md §5.1 (8 since v0.1 + task_claim/task_release/task_next (#46)
-//! + task_comment_add/task_comments_read (#47) + task_wait (#49) + task_heartbeat (#50)).
+//! MCP stdio server (rmcp SDK): 22 tools per docs/storage-and-tools-spec.md
+//! and docs/bus-spec.md: 15 legacy tools, project_get/project_update (#72),
+//! and five additive identity tools from #73.
 //!
 //! Success: isError false, structuredContent = value, content[0].text = same JSON.
 //! Domain errors: isError true, text = message from the spec templates.
@@ -24,6 +24,28 @@ fn err(e: StoreError) -> CallToolResult {
     CallToolResult::error(vec![ContentBlock::text(e.to_string())])
 }
 
+fn identity_event(
+    operation: &str,
+    project: &str,
+    agent_id: &str,
+    session_id: Option<&str>,
+    outcome: &str,
+) {
+    let session_id = session_id.map(|id| id.chars().take(8).collect::<String>());
+    eprintln!(
+        "{}",
+        serde_json::json!({
+            "event": "agent_registry",
+            "request_id": uuid::Uuid::new_v4().to_string(),
+            "project": project,
+            "agent_id": agent_id,
+            "session_id": session_id,
+            "operation": operation,
+            "result": outcome,
+        })
+    );
+}
+
 /// Distinguishes a missing field (None) from an explicit null (Some(None)).
 fn double_option<'de, D, T>(de: D) -> Result<Option<Option<T>>, D::Error>
 where
@@ -38,6 +60,33 @@ pub struct ProjectCreateArgs {
     /// Project name: 1-100 chars, no \ / : * ? " < > | characters, not '.'/'..',
     /// no trailing dot or space.
     pub name: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectGetArgs {
+    /// Project name (must exist).
+    pub project: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectUpdateArgs {
+    /// Project name (must exist).
+    pub project: String,
+    /// Author recorded with the last actual change.
+    pub author: String,
+    /// Must be exactly "manager"; every other role is read-only for project info.
+    pub role: String,
+    /// Short project description (absent = unchanged, "" = clear).
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Full replacement list of absolute http/https links (absent = unchanged).
+    #[serde(default)]
+    pub links: Option<Vec<String>>,
+    /// Full ABOUT.md Markdown content (absent = unchanged, "" = clear).
+    #[serde(default)]
+    pub about: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -231,6 +280,57 @@ pub struct TaskCommentsReadArgs {
     pub limit: Option<usize>,
 }
 
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct AgentRegisterArgs {
+    /// Project name (registration is per project).
+    pub project: String,
+    /// Stable logical worker id: 1..64 chars of A-Za-z0-9._-
+    pub agent_id: String,
+    /// Existing session for an idempotent retry; omit to create a random UUID session.
+    #[serde(default)]
+    pub session_id: Option<String>,
+    /// Non-empty worker roles: leader, manager, analyst, designer, developer, tester, agent.
+    pub roles: Vec<String>,
+    /// Declared capabilities; unknown ids are allowed, duplicates are removed.
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    /// Registration lease in seconds, 1..86400 (default 120; independent of task lease).
+    #[serde(default)]
+    pub lease_ttl: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct AgentHeartbeatArgs {
+    /// Project name.
+    pub project: String,
+    /// Stable logical worker id.
+    pub agent_id: String,
+    /// Session returned by agent_register.
+    pub session_id: String,
+    /// Replacement capabilities (absent = unchanged).
+    #[serde(default)]
+    pub capabilities: Option<Vec<String>>,
+    /// New registration lease length in seconds (absent = keep current TTL).
+    #[serde(default)]
+    pub lease_ttl: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct AgentSessionArgs {
+    /// Project name.
+    pub project: String,
+    /// Stable logical worker id.
+    pub agent_id: String,
+    /// Session returned by agent_register.
+    pub session_id: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct AgentListArgs {
+    /// Project name.
+    pub project: String,
+}
+
 #[derive(Clone)]
 pub struct TaskCraftServer {
     store: Store,
@@ -255,6 +355,37 @@ impl TaskCraftServer {
     #[tool(description = "Create a new project (a directory under the data root).")]
     fn project_create(&self, Parameters(args): Parameters<ProjectCreateArgs>) -> CallToolResult {
         match self.store.project_create(&args.name) {
+            Ok(v) => ok(v),
+            Err(e) => err(e),
+        }
+    }
+
+    #[tool(
+        description = "Read editable project information: metadata plus ABOUT.md Markdown. Legacy projects return empty content and null author/updated_at."
+    )]
+    fn project_get(&self, Parameters(args): Parameters<ProjectGetArgs>) -> CallToolResult {
+        match self.store.project_get(&args.project) {
+            Ok(v) => ok(v),
+            Err(e) => err(e),
+        }
+    }
+
+    #[tool(
+        description = "Update project description, absolute http/https links, or ABOUT.md Markdown. Only role='manager' may write; all roles can use project_get. author is required. Absent content fields are unchanged; empty values clear. Strict payload; actual changes set updated_at/author, no-op writes nothing."
+    )]
+    fn project_update(&self, Parameters(args): Parameters<ProjectUpdateArgs>) -> CallToolResult {
+        if args.role != "manager" {
+            return CallToolResult::error(vec![ContentBlock::text(
+                "project info can only be edited by role=manager via MCP",
+            )]);
+        }
+        match self.store.project_update(
+            &args.project,
+            &args.author,
+            args.description.as_deref(),
+            args.links,
+            args.about.as_deref(),
+        ) {
             Ok(v) => ok(v),
             Err(e) => err(e),
         }
@@ -448,6 +579,119 @@ impl TaskCraftServer {
             Err(e) => err(e),
         }
     }
+
+    #[tool(
+        description = "Register a per-project agent session (#73). Returns agent_id, random/session-supplied session_id, normalized roles/capabilities, active state and registered_at/last_seen_at/registration_expires_at. A different live session for the same agent_id is rejected; retrying the same session refreshes metadata and lease; an expired record is replaced by a NEW random session. Registration lease_ttl is 1..86400 seconds (default 120), independent of task lease. No task or claim is changed."
+    )]
+    fn agent_register(&self, Parameters(args): Parameters<AgentRegisterArgs>) -> CallToolResult {
+        let result = self.store.agent_register(
+            &args.project,
+            &args.agent_id,
+            args.session_id.as_deref(),
+            args.roles,
+            args.capabilities,
+            args.lease_ttl,
+        );
+        match result {
+            Ok(v) => {
+                identity_event(
+                    "register",
+                    &args.project,
+                    &args.agent_id,
+                    Some(&v.session_id),
+                    "ok",
+                );
+                ok(v)
+            }
+            Err(e) => {
+                identity_event(
+                    "register",
+                    &args.project,
+                    &args.agent_id,
+                    args.session_id.as_deref(),
+                    "error",
+                );
+                err(e)
+            }
+        }
+    }
+
+    #[tool(
+        description = "Renew only the matching live registration session (#73). Optionally replaces capabilities and changes registration lease_ttl (1..86400); absent capabilities/TTL stay unchanged. registered_at and active/draining state are preserved. Expired, unknown or stale sessions fail without mutation. Task heartbeat remains the separate task_heartbeat tool."
+    )]
+    fn agent_heartbeat(&self, Parameters(args): Parameters<AgentHeartbeatArgs>) -> CallToolResult {
+        let result = self.store.agent_heartbeat(
+            &args.project,
+            &args.agent_id,
+            &args.session_id,
+            args.capabilities,
+            args.lease_ttl,
+        );
+        let outcome = if result.is_ok() { "ok" } else { "error" };
+        identity_event(
+            "heartbeat",
+            &args.project,
+            &args.agent_id,
+            Some(&args.session_id),
+            outcome,
+        );
+        match result {
+            Ok(v) => ok(v),
+            Err(e) => err(e),
+        }
+    }
+
+    #[tool(
+        description = "Mark the matching live session draining (#73). This does not change tasks or existing claims and is idempotent without rewriting agents.json. Routing/draining enforcement is a later stage; legacy task operations are unchanged."
+    )]
+    fn agent_drain(&self, Parameters(args): Parameters<AgentSessionArgs>) -> CallToolResult {
+        let result = self
+            .store
+            .agent_drain(&args.project, &args.agent_id, &args.session_id);
+        let outcome = if result.is_ok() { "ok" } else { "error" };
+        identity_event(
+            "drain",
+            &args.project,
+            &args.agent_id,
+            Some(&args.session_id),
+            outcome,
+        );
+        match result {
+            Ok(v) => ok(v),
+            Err(e) => err(e),
+        }
+    }
+
+    #[tool(
+        description = "Remove only the matching registration session (#73), including an expired one. Unknown/stale sessions fail. Existing task claims and tasks.json are deliberately untouched."
+    )]
+    fn agent_deregister(&self, Parameters(args): Parameters<AgentSessionArgs>) -> CallToolResult {
+        let result = self
+            .store
+            .agent_deregister(&args.project, &args.agent_id, &args.session_id);
+        let outcome = if result.is_ok() { "ok" } else { "error" };
+        identity_event(
+            "deregister",
+            &args.project,
+            &args.agent_id,
+            Some(&args.session_id),
+            outcome,
+        );
+        match result {
+            Ok(v) => ok(v),
+            Err(e) => err(e),
+        }
+    }
+
+    #[tool(
+        description = "List all registrations for a project sorted by agent_id (#73), including expired records for diagnostics. An absent agents.json returns []. Expiry is derived from registration_expires_at and never writes the registry or tasks."
+    )]
+    fn agent_list(&self, Parameters(args): Parameters<AgentListArgs>) -> CallToolResult {
+        match self.store.agent_list(&args.project) {
+            Ok(v) => ok(v),
+            Err(e) => err(e),
+        }
+    }
 }
 
 #[tool_handler]
@@ -458,12 +702,17 @@ impl ServerHandler for TaskCraftServer {
         info.server_info = Implementation::new("taskcraft", env!("CARGO_PKG_VERSION"));
         info.instructions = Some(
             "Local per-project task tracker. Create a project first (project_create), \
-             then manage tasks (task_create/task_update/task_list/task_get) and keep a \
-             decision log (journal_append/journal_read). Agents coordinate through the bus: \
+             read its current human/manager context with project_get, then manage tasks \
+             (task_create/task_update/task_list/task_get) and keep a decision log \
+             (journal_append/journal_read). Only role=manager may edit project info with \
+             project_update. Agents coordinate through the bus: \
              task_claim (atomic claim of a pending or lease-expired task, lease 600 s by \
              default), task_heartbeat (renew your lease), task_release, \
              task_next (next claimable, unblocked task; null means no work), \
              task_wait (long-poll for work). \
+             Identity is additive: agent_register/agent_heartbeat/agent_drain/\
+             agent_deregister/agent_list manage per-project registration sessions; legacy task \
+             calls do not require registration. \
              Discuss work with append-only comments carrying the author role \
              (task_comment_add/task_comments_read). \
              Statuses: backlog, refinement, \
@@ -512,7 +761,7 @@ mod tests {
     }
 
     #[test]
-    fn router_exposes_exactly_fifteen_tools() {
+    fn router_exposes_exactly_twenty_two_tools() {
         let router = TaskCraftServer::tool_router();
         let mut names: Vec<String> = router
             .list_all()
@@ -520,14 +769,21 @@ mod tests {
             .map(|t| t.name.to_string())
             .collect();
         names.sort();
-        // Д19: 8 (v0.1) → 11 после #46 → 13 после #47 → 14 после #49 → 15 после #50 (heartbeat).
+        // #72 добавляет два project tools, #73 — пять identity tools; прежние 15 не меняются.
         assert_eq!(
             names,
             [
+                "agent_deregister",
+                "agent_drain",
+                "agent_heartbeat",
+                "agent_list",
+                "agent_register",
                 "journal_append",
                 "journal_read",
                 "project_create",
+                "project_get",
                 "project_list",
+                "project_update",
                 "task_claim",
                 "task_comment_add",
                 "task_comments_read",
@@ -544,6 +800,58 @@ mod tests {
     }
 
     #[test]
+    fn tool_agent_identity_lifecycle() {
+        let (_dir, s) = server();
+        let empty = structured(&s.agent_list(Parameters(AgentListArgs {
+            project: "p".into(),
+        })));
+        assert_eq!(empty, json!([]));
+        let registered = structured(&s.agent_register(Parameters(AgentRegisterArgs {
+            project: "p".into(),
+            agent_id: "dev-a".into(),
+            session_id: Some("session-a".into()),
+            roles: vec!["developer".into()],
+            capabilities: vec!["rust.test".into()],
+            lease_ttl: Some(60),
+        })));
+        assert_eq!(registered["agent_id"], "dev-a");
+        assert_eq!(registered["session_id"], "session-a");
+        assert_eq!(registered["state"], "active");
+        let heartbeat = structured(&s.agent_heartbeat(Parameters(AgentHeartbeatArgs {
+            project: "p".into(),
+            agent_id: "dev-a".into(),
+            session_id: "session-a".into(),
+            capabilities: Some(vec!["cli".into()]),
+            lease_ttl: None,
+        })));
+        assert_eq!(heartbeat["capabilities"], json!(["cli"]));
+        let drained = structured(&s.agent_drain(Parameters(AgentSessionArgs {
+            project: "p".into(),
+            agent_id: "dev-a".into(),
+            session_id: "session-a".into(),
+        })));
+        assert_eq!(drained["state"], "draining");
+        let removed = structured(&s.agent_deregister(Parameters(AgentSessionArgs {
+            project: "p".into(),
+            agent_id: "dev-a".into(),
+            session_id: "session-a".into(),
+        })));
+        assert_eq!(removed["session_id"], "session-a");
+        let listed = structured(&s.agent_list(Parameters(AgentListArgs {
+            project: "p".into(),
+        })));
+        assert_eq!(listed, json!([]));
+        let conflict = s.agent_heartbeat(Parameters(AgentHeartbeatArgs {
+            project: "p".into(),
+            agent_id: "dev-a".into(),
+            session_id: "session-a".into(),
+            capabilities: None,
+            lease_ttl: None,
+        }));
+        assert_eq!(error_text(&conflict), "agent not registered: 'dev-a'");
+    }
+
+    #[test]
     fn tool_project_list_and_create() {
         let (_dir, s) = server();
         let v = structured(&s.project_list());
@@ -552,6 +860,82 @@ mod tests {
         assert_eq!(v["name"], "q");
         let r = s.project_create(Parameters(ProjectCreateArgs { name: "q".into() }));
         assert_eq!(error_text(&r), "project already exists: 'q'");
+    }
+
+    #[test]
+    fn tool_project_page_roundtrip_and_manager_only_write() {
+        let (dir, s) = server();
+        let legacy = structured(&s.project_get(Parameters(ProjectGetArgs {
+            project: "p".into(),
+        })));
+        assert_eq!(legacy["description"], "");
+        assert_eq!(legacy["about"], "");
+        assert_eq!(legacy["updated_at"], Value::Null);
+        assert_eq!(legacy["author"], Value::Null);
+
+        let args: ProjectUpdateArgs = serde_json::from_value(json!({
+            "project": "p",
+            "author": "manager-a",
+            "role": "manager",
+            "description": "Цель проекта",
+            "links": ["https://example.com/docs"],
+            "about": "# Правила\n\nСначала прочитать ABOUT.md"
+        }))
+        .unwrap();
+        let updated = structured(&s.project_update(Parameters(args)));
+        assert_eq!(updated["description"], "Цель проекта");
+        assert_eq!(updated["links"], json!(["https://example.com/docs"]));
+        assert_eq!(
+            updated["about"],
+            "# Правила\n\nСначала прочитать ABOUT.md\n"
+        );
+        assert_eq!(updated["author"], "manager-a");
+        assert!(updated["updated_at"].is_string());
+        let read = structured(&s.project_get(Parameters(ProjectGetArgs {
+            project: "p".into(),
+        })));
+        assert_eq!(read, updated);
+
+        let before = std::fs::read(dir.path().join("p/project.json")).unwrap();
+        for role in [
+            "человек",
+            "leader",
+            "analyst",
+            "designer",
+            "developer",
+            "tester",
+            "agent",
+            "system",
+            "unknown",
+        ] {
+            let args: ProjectUpdateArgs = serde_json::from_value(json!({
+                "project": "p", "author": "x", "role": role, "description": "forbidden"
+            }))
+            .unwrap();
+            assert_eq!(
+                error_text(&s.project_update(Parameters(args))),
+                "project info can only be edited by role=manager via MCP"
+            );
+            assert_eq!(
+                std::fs::read(dir.path().join("p/project.json")).unwrap(),
+                before
+            );
+            assert_eq!(read["description"], "Цель проекта");
+        }
+        assert!(
+            serde_json::from_value::<ProjectUpdateArgs>(json!({
+                "project": "p", "author": "m", "role": "manager", "path": "../x"
+            }))
+            .unwrap_err()
+            .to_string()
+            .contains("unknown field `path`")
+        );
+        assert!(
+            serde_json::from_value::<ProjectGetArgs>(json!({"project": "p", "path": "x"}))
+                .unwrap_err()
+                .to_string()
+                .contains("unknown field `path`")
+        );
     }
 
     #[test]

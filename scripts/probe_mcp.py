@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """MCP stdio probe for taskcraft-cli (docs/storage-and-tools-spec.md §5, Р.2–Р.7).
 
-Scenario: initialize -> tools/list (exactly 13) -> project_create -> task_create
--> task_get -> task_list (same subject) -> §11 human_accepted read-only checks
+Scenario: initialize -> tools/list (exactly 22) -> project_create -> project page
+legacy read/manager update/role and strict refusals -> identity lifecycle
+-> task_create -> task_get -> task_list (same subject) -> §11 human_accepted read-only checks
 -> journal roundtrip -> on-disk UTF-8 checks -> project isolation -> cwd
 independence -> cross-process persistence (same data dir) -> domain error ->
 corrupt-file safety -> stdout purity + clean EOF exit.
@@ -36,6 +37,9 @@ DEFAULT_EXE = str(Path(__file__).resolve().parent.parent / "target" / "release" 
 EXPECTED_TOOLS = {
     "project_list",
     "project_create",
+    # #72: страница проекта, 15 → 17
+    "project_get",
+    "project_update",
     "task_create",
     "task_update",
     "task_list",
@@ -53,6 +57,12 @@ EXPECTED_TOOLS = {
     "task_wait",
     # v0.5 шина, фаза #50 (Д19: 14 → 15)
     "task_heartbeat",
+    # #70 этап 1, #73: identity registry (15 → 20), прежние tools не изменены
+    "agent_register",
+    "agent_heartbeat",
+    "agent_drain",
+    "agent_deregister",
+    "agent_list",
 }
 CYR_SUBJECT = "Задача с кириллицей — ёжик"
 CYR_DESC = "Описание: проверка UTF-8 и точного равенства строк"
@@ -253,6 +263,159 @@ def main() -> int:
 
         p = client.call_tool("project_create", {"name": "probe"})
         check("project_create", p.get("name") == "probe", str(p))
+
+        # #72: legacy page -> manager update -> read/no-op/role and schema refusals.
+        meta_before = read_data_file(data_dir, "probe", "project.json")
+        page = client.call_tool("project_get", {"project": "probe"})
+        check(
+            "project_get: legacy project has empty content and null audit fields",
+            page.get("description") == "" and page.get("links") == []
+            and page.get("about") == "" and page.get("updated_at") is None
+            and page.get("author") is None
+            and read_data_file(data_dir, "probe", "project.json") == meta_before,
+            str(page),
+        )
+        about_text = "# Цели проекта\n\n- читать контекст\n- сохранять кириллицу"
+        page = client.call_tool(
+            "project_update",
+            {
+                "project": "probe",
+                "author": "manager-a",
+                "role": "manager",
+                "description": "Единый контекст проекта",
+                "links": ["https://example.com/docs"],
+                "about": about_text,
+            },
+        )
+        check(
+            "project_update: manager roundtrip, author/updated_at and ABOUT.md",
+            page.get("description") == "Единый контекст проекта"
+            and page.get("links") == ["https://example.com/docs"]
+            and page.get("about") == about_text + "\n"
+            and page.get("author") == "manager-a" and bool(page.get("updated_at")),
+            str(page),
+        )
+        about_raw = read_data_file(data_dir, "probe", "ABOUT.md")
+        check(
+            "project page: ABOUT.md is UTF-8 LF with trailing newline",
+            "Цели проекта".encode("utf-8") in about_raw and b"\r" not in about_raw
+            and about_raw.endswith(b"\n"),
+        )
+        meta_saved = read_data_file(data_dir, "probe", "project.json")
+        noop = client.call_tool(
+            "project_update",
+            {
+                "project": "probe", "author": "other", "role": "manager",
+                "description": "Единый контекст проекта",
+                "links": ["https://example.com/docs"], "about": about_text + "\n",
+            },
+        )
+        check(
+            "project_update: no-op preserves audit fields and file bytes",
+            noop.get("updated_at") == page.get("updated_at")
+            and noop.get("author") == "manager-a"
+            and read_data_file(data_dir, "probe", "project.json") == meta_saved
+            and read_data_file(data_dir, "probe", "ABOUT.md") == about_raw,
+            str(noop),
+        )
+        for role in ("человек", "leader", "analyst", "designer", "developer", "tester", "agent", "system"):
+            client.expect_tool_error(
+                "project_update",
+                {"project": "probe", "author": "x", "role": role, "description": "forbidden"},
+                "project info can only be edited by role=manager via MCP",
+            )
+        client.expect_tool_error(
+            "project_update",
+            {"project": "probe", "author": "m", "role": "manager", "links": ["file:///etc/passwd"]},
+            "invalid project link: 'file:///etc/passwd' (allowed: absolute http:// or https:// URL)",
+        )
+        check(
+            "project_update: role/validation refusals do not mutate files",
+            read_data_file(data_dir, "probe", "project.json") == meta_saved
+            and read_data_file(data_dir, "probe", "ABOUT.md") == about_raw,
+        )
+        try:
+            raw = client.call_tool_raw(
+                "project_update",
+                {"project": "probe", "author": "m", "role": "manager", "path": "../tasks.json"},
+            )
+            text = raw.get("content", [{}])[0].get("text", "")
+            check(
+                "project_update: unknown path key is rejected by strict schema",
+                bool(raw.get("isError")) and "unknown field `path`" in text,
+                str(raw),
+            )
+        except ProbeError as e:
+            check(
+                "project_update: unknown path key is rejected by strict schema",
+                "-32602" in str(e) and "path" in str(e),
+                str(e),
+            )
+        check(
+            "project_update: strict refusal does not mutate metadata",
+            read_data_file(data_dir, "probe", "project.json") == meta_saved,
+        )
+
+        # #73: additive identity registry, independent from task lease/claims.
+        empty_agents = client.call_tool("agent_list", {"project": "probe"})
+        check("identity: absent agents.json is an empty list", empty_agents == [], str(empty_agents))
+        reg = client.call_tool(
+            "agent_register",
+            {
+                "project": "probe",
+                "agent_id": "dev-identity",
+                "session_id": "probe-session",
+                "roles": ["developer", "developer"],
+                "capabilities": ["ui", "rust.test", "ui"],
+                "lease_ttl": 60,
+            },
+        )
+        check(
+            "identity: register persists normalized roles/capabilities and lease",
+            reg.get("agent_id") == "dev-identity"
+            and reg.get("session_id") == "probe-session"
+            and reg.get("roles") == ["developer"]
+            and reg.get("capabilities") == ["rust.test", "ui"]
+            and reg.get("state") == "active"
+            and reg.get("registration_expires_at") > reg.get("registered_at"),
+            str(reg),
+        )
+        client.expect_tool_error(
+            "agent_register",
+            {
+                "project": "probe",
+                "agent_id": "dev-identity",
+                "session_id": "conflicting-session",
+                "roles": ["developer"],
+            },
+            "agent 'dev-identity' already has a live session",
+        )
+        hb_reg = client.call_tool(
+            "agent_heartbeat",
+            {
+                "project": "probe",
+                "agent_id": "dev-identity",
+                "session_id": "probe-session",
+                "capabilities": ["cli"],
+            },
+        )
+        check(
+            "identity: registration heartbeat preserves registered_at/state",
+            hb_reg.get("capabilities") == ["cli"]
+            and hb_reg.get("registered_at") == reg.get("registered_at")
+            and hb_reg.get("state") == "active",
+            str(hb_reg),
+        )
+        drained = client.call_tool(
+            "agent_drain",
+            {"project": "probe", "agent_id": "dev-identity", "session_id": "probe-session"},
+        )
+        check("identity: drain is visible", drained.get("state") == "draining", str(drained))
+        agents_raw = read_data_file(data_dir, "probe", "agents.json")
+        check(
+            "identity: agents.json is UTF-8/LF without BOM",
+            b"\r" not in agents_raw and agents_raw.endswith(b"\n"),
+        )
 
         # Р.2: Cyrillic subject/description roundtrip create -> get -> list
         t = client.call_tool(
@@ -724,7 +887,8 @@ def main() -> int:
             "Р.5 project isolation",
             all(x["subject"] != CYR_SUBJECT for x in lb)
             and len(la) == 1
-            and {x["name"] for x in pl} == {"probe", "probe-b", "wait-probe"},
+            and {x["name"] for x in pl} == {"probe", "probe-b", "wait-probe"}
+            and all(set(x) == {"name", "created_at"} for x in pl),
             str((lb, la, pl)),
         )
 
@@ -749,6 +913,32 @@ def main() -> int:
             "persistence across processes: same data dir returns first process's task",
             any(x.get("id") == 1 and x.get("subject") == CYR_SUBJECT for x in lst2),
             str(lst2),
+        )
+        page2 = client2.call_tool("project_get", {"project": "probe"})
+        check(
+            "project page persists across MCP processes",
+            page2.get("description") == "Единый контекст проекта"
+            and page2.get("about") == about_text + "\n"
+            and page2.get("author") == "manager-a",
+            str(page2),
+        )
+        agents2 = client2.call_tool("agent_list", {"project": "probe"})
+        check(
+            "identity: registry survives MCP process restart and different cwd",
+            len(agents2) == 1
+            and agents2[0].get("session_id") == "probe-session"
+            and agents2[0].get("state") == "draining",
+            str(agents2),
+        )
+        removed = client2.call_tool(
+            "agent_deregister",
+            {"project": "probe", "agent_id": "dev-identity", "session_id": "probe-session"},
+        )
+        check(
+            "identity: deregister removes only the matching session",
+            removed.get("session_id") == "probe-session"
+            and client.call_tool("agent_list", {"project": "probe"}) == [],
+            str(removed),
         )
 
         # Domain error: isError true with exact template text
@@ -780,6 +970,14 @@ def main() -> int:
         client.close_and_check_exit()
         client2.close_and_check_exit()
         print("PASS  Р.4 stdout only JSON-RPC; exit code 0 within 5 s after EOF")
+        stderr = client.stderr_text() + client2.stderr_text()
+        check(
+            "identity: structured events use shortened session ids",
+            '"event":"agent_registry"' in stderr
+            and '"session_id":"probe-se"' in stderr
+            and '"session_id":"probe-session"' not in stderr,
+            stderr[-1000:],
+        )
 
         print("PROBE OK")
         return 0

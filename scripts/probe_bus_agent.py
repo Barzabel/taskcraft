@@ -4,7 +4,7 @@ pick up tasks via task_wait, claim, comment, set result, complete. No live data 
 
 Since #66 it also covers the two robustness scenarios of the runner:
 DB-1 claim race (2 agents, 1 task, loser survives and keeps working) and
-DB-2 quiet bus (client request timeout is "no work", the agent stays alive), plus DB-3 tools=15."""
+DB-2 quiet bus (client request timeout is "no work", the agent stays alive), plus DB-3 tools=22."""
 
 import argparse
 import hashlib
@@ -137,8 +137,8 @@ def scenario_claim_race(exe: str, script: str, data_dir: str, project: str) -> N
     for agent_id, (rc, _stdout, stderr) in outs.items():
         check(f"race: {agent_id} вышел штатно (rc 0)", rc == 0, stderr[-400:])
         check(f"race: {agent_id} без traceback", "Traceback" not in stderr, stderr[-400:])
-        check(f"race: {agent_id} видит tools OK: 15 (DB-3)",
-              "Tools OK: 15 tools" in stderr and "tools mismatch" not in stderr, stderr[:400])
+        check(f"race: {agent_id} видит tools OK: 22 (DB-3, #72/#73)",
+              "Tools OK: 22 tools" in stderr and "tools mismatch" not in stderr, stderr[:400])
     losses = sum(stderr.count("lost claim race") for _, _, stderr in outs.values())
     check("race: гонка claim реально произошла (проигравший не упал)", losses >= 1, f"losses={losses}")
     log(f"[race] observed claim-race losses: {losses}")
@@ -300,7 +300,7 @@ def main() -> int:
                 # We can't easily know original SHA, but at least verify it's readable
                 log(f"Live data tasks.json readable, SHA: {live_sha[:16]}...")
 
-        # --- #66 (DB-1/DB-2/DB-3): claim race, quiet-bus survival, tools=15 ---
+        # --- #66 (DB-1/DB-2/DB-3): claim race, quiet-bus survival, tools=22 after #72/#73 ---
         scenario_claim_race(args.exe, args.agent_script, data_dir, "probe-race")
         scenario_idle_survival(args.exe, args.agent_script, data_dir, "probe-idle")
 
