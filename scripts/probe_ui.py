@@ -305,8 +305,14 @@ def main():
               st == 200 and hd.get("Content-Type") == "text/html; charset=utf-8", (st, hd))
         # Защита от stale include_str! (sccache): бинарник обязан отдавать текущий исходник.
         src_html = (ROOT / "src" / "ui" / "index.html").read_bytes()
-        check("served HTML побайтно равен src/ui/index.html (бинарник не stale)",
-              body == src_html, (len(body), len(src_html)))
+
+        def norm_eol(raw: bytes) -> bytes:
+            """DEF-26 (#65): рабочее дерево живёт с core.autocrlf=true (LF), а `git archive`
+            отдаёт CRLF-байты — сравниваем содержимое с точностью до переводов строк."""
+            return raw.replace(b"\r\n", b"\n")
+
+        check("served HTML равен src/ui/index.html с точностью до EOL (бинарник не stale, DEF-26)",
+              norm_eol(body) == norm_eol(src_html), (len(body), len(src_html)))
         check("HTML вшит, внешних хостов нет",
               html.lstrip().lower().startswith("<!doctype html>")
               and "http://" not in html.replace("http://www.w3.org/2000/svg", "")
@@ -595,6 +601,19 @@ def main():
               and "method: 'PATCH'" not in html)
         check("HTML §10.1: комментариев нет на карточке (лента только в drawer)",
               "card-comment" not in html and ".card .comment" not in html)
+
+        # --- #65: D2/D3/D4 (fix-раунд по spot-check #48) ---
+        _wt = html.split("function renderDrawerWithTransfer(t) {", 1)
+        _wt_body = _wt[1].split("\n  function ", 1)[0] if len(_wt) == 2 else ""
+        check("HTML §10/D2: renderDrawerWithTransfer рисует commentsField (лента и форма живы)",
+              "commentsField(t)" in _wt_body, "в renderDrawerWithTransfer нет commentsField(t)")
+        check("HTML §10.3/D3: textarea.input.comment-input перебивает 96px формы -> computed 72px",
+              "textarea.input.comment-input { min-height: 72px; }" in html)
+        check("HTML §8.2/D3: форма создания сохраняет min-height 96px",
+              "textarea.input { height: auto; min-height: 96px;" in html)
+        check("HTML §5/D4: focus-trap drawer держит select/textarea (Tab не глотается)",
+              "el.drawerRoot.querySelectorAll('button:not([disabled]), input:not([disabled]), "
+              "select:not([disabled]), textarea:not([disabled])')" in html)
 
         # --- v0.5 #47: комментарии — GET/POST /api/tasks/{id}/comments (§5.3) ---
         run_cli(exe, data_dir, "task", "create", "w", "для комментариев", "--status", "pending")
