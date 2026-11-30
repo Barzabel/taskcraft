@@ -7,7 +7,10 @@ claims them, writes a comment with role=agent, sets result, and completes the ta
 
 Usage:
     python tasks/bus_agent.py --data-dir <path> --project <name> --agent <id> [--exe <path>] [--role <role>] [--once]
+                              [--wait-timeout-ms <ms>] [--request-timeout <s>] [--max-idle <n>]
 
+Robustness (#66): losing a claim race and a quiet bus are normal conditions — the agent logs them
+to stderr, keeps the loop alive and exits 0 on an orderly stop (`--max-idle` / `--once` / stdin EOF).
 All runs use a temporary data directory; the live data/ is never touched.
 Logs go to stderr. Clean shutdown on stdin EOF.
 """
@@ -27,6 +30,16 @@ from pathlib import Path
 
 DEFAULT_EXE = str(Path(__file__).resolve().parent.parent / "target" / "release" / "taskcraft-cli.exe")
 
+#: DB-2 (#66): task_wait must return well before the client-side request timeout, otherwise the
+#: agent dies of "timeout waiting for response to tools/call" on every quiet period.
+DEFAULT_WAIT_TIMEOUT_MS = 25000
+#: Client JSON-RPC request timeout: comfortably above DEFAULT_WAIT_TIMEOUT_MS (40 s > 25 s).
+DEFAULT_REQUEST_TIMEOUT = 40.0
+#: DB-1 (#66): after losing a claim race the loser backs off instead of spinning hot.
+CLAIM_LOST_BACKOFF_S = 0.3
+#: DB-1 (#66): both are NORMAL outcomes of an offered-but-not-yet-claimed task: another agent took
+#: it first (`already claimed by`) or the task moved on before we got to claim it (completed etc.).
+CLAIM_LOST_MARKERS = ("already claimed by", "invalid status for claim")
 
 class McpStdioClient:
     """Newline-delimited JSON-RPC over stdio; thread-safe request demux."""
@@ -84,7 +97,7 @@ class McpStdioClient:
             msg["params"] = params
         self._send(msg)
 
-    def request(self, method: str, params: dict | None = None, timeout: float = 30.0) -> dict:
+    def request(self, method: str, params: dict | None = None, timeout: float = DEFAULT_REQUEST_TIMEOUT) -> dict:
         with self._lock:
             self._next_id += 1
             rid = self._next_id
@@ -105,12 +118,12 @@ class McpStdioClient:
             raise RuntimeError(f"{method} returned JSON-RPC error: {resp['error']}")
         return resp["result"]
 
-    def call_tool_raw(self, name: str, arguments: dict) -> dict:
-        return self.request("tools/call", {"name": name, "arguments": arguments})
+    def call_tool_raw(self, name: str, arguments: dict, timeout: float = DEFAULT_REQUEST_TIMEOUT) -> dict:
+        return self.request("tools/call", {"name": name, "arguments": arguments}, timeout=timeout)
 
-    def call_tool(self, name: str, arguments: dict):
+    def call_tool(self, name: str, arguments: dict, timeout: float = DEFAULT_REQUEST_TIMEOUT):
         """Success path: isError false; value in structuredContent and/or text."""
-        result = self.call_tool_raw(name, arguments)
+        result = self.call_tool_raw(name, arguments, timeout=timeout)
         if result.get("isError"):
             raise RuntimeError(f"tool {name} unexpectedly returned isError: {result}")
         texts = [c.get("text", "") for c in result.get("content", []) if c.get("type") == "text"]
@@ -150,7 +163,26 @@ def log(msg: str):
     print(f"[{time.strftime('%H:%M:%S')}] {msg}", file=sys.stderr, flush=True)
 
 
-def run_agent(exe: str, data_dir: str, project: str, agent_id: str, role: str, once: bool) -> int:
+def tool_value(raw: dict):
+    """Value of a tools/call result (content[0].text), isError NOT checked by the caller."""
+    texts = [c.get("text", "") for c in raw.get("content", []) if c.get("type") == "text"]
+    if not texts:
+        raise RuntimeError(f"tool result has no text content: {raw}")
+    return json.loads(texts[0])
+
+
+def run_agent(
+    exe: str,
+    data_dir: str,
+    project: str,
+    agent_id: str,
+    role: str,
+    once: bool,
+    wait_timeout_ms: int = DEFAULT_WAIT_TIMEOUT_MS,
+    request_timeout: float = DEFAULT_REQUEST_TIMEOUT,
+    max_idle: int = 0,
+    claim_delay_ms: int = 0,
+) -> int:
     """Run one agent loop. Returns number of tasks completed."""
     log(f"Starting agent {agent_id} for project {project}")
     client = McpStdioClient(exe, data_dir, cwd=os.path.dirname(exe))
@@ -174,44 +206,77 @@ def run_agent(exe: str, data_dir: str, project: str, agent_id: str, role: str, o
         expected = {
             "project_list", "project_create", "task_create", "task_update", "task_list", "task_get",
             "journal_append", "journal_read", "task_claim", "task_release", "task_next",
-            "task_comment_add", "task_comments_read", "task_wait",
+            "task_comment_add", "task_comments_read", "task_wait", "task_heartbeat",
         }
         if tool_names != expected:
             log(f"WARNING: tools mismatch. Got {sorted(tool_names)}, expected {sorted(expected)}")
         else:
             log(f"Tools OK: {len(tool_names)} tools")
 
+        idle = 0
         while True:
-            # Get next available task
+            # Get next available task. A client-side request timeout is "no work", not death (DB-2).
             log(f"Agent {agent_id}: waiting for work...")
-            wait_result = client.call_tool(
-                "task_wait",
-                {
-                    "project": project,
-                    "agent": agent_id,
-                    "timeout_ms": 30000,
-                    "poll_ms": 200,
-                    "require_owner": True,
-                },
-            )
+            try:
+                wait_result = client.call_tool(
+                    "task_wait",
+                    {
+                        "project": project,
+                        "agent": agent_id,
+                        "timeout_ms": wait_timeout_ms,
+                        "poll_ms": 200,
+                        "require_owner": True,
+                    },
+                    timeout=request_timeout,
+                )
+            except RuntimeError as e:
+                if "timeout waiting for response" not in str(e):
+                    raise
+                log(f"Agent {agent_id}: task_wait request timed out ({e}); treated as no work")
+                idle += 1
+                if max_idle and idle >= max_idle:
+                    log(f"Agent {agent_id}: idle limit {max_idle} reached, stopping (rc 0)")
+                    break
+                time.sleep(CLAIM_LOST_BACKOFF_S)
+                continue
             task = wait_result.get("task")
             waited_ms = wait_result.get("waited_ms", 0)
             log(f"Agent {agent_id}: wait returned after {waited_ms} ms, task={task}")
 
             if task is None:
                 log(f"Agent {agent_id}: no work available (timeout)")
-                if once:
+                idle += 1
+                if once or (max_idle and idle >= max_idle):
                     break
                 continue
 
+            idle = 0
             task_id = task["id"]
-            log(f"Agent {agent_id}: claimed task #{task_id} ({task['subject']})")
+            log(f"Agent {agent_id}: offered task #{task_id} ({task['subject']})")
+            if claim_delay_ms:
+                # Test hook (#66): widens the claim window so probe_bus_agent reproduces the
+                # race deterministically instead of depending on sub-millisecond timing.
+                time.sleep(claim_delay_ms / 1000.0)
 
-            # Claim the task
-            claimed = client.call_tool(
+            # Claim it. DB-1 (#66): losing the race for a task that task_wait offered to two agents
+            # is a NORMAL outcome — log it, back off and wait for the next one (no traceback, rc 0).
+            claim_raw = client.call_tool_raw(
                 "task_claim",
                 {"project": project, "id": task_id, "agent": agent_id, "require_owner": True},
+                timeout=request_timeout,
             )
+            if claim_raw.get("isError"):
+                reason = claim_raw.get("content", [{}])[0].get("text", str(claim_raw))
+                if "already claimed by" in reason:
+                    log(f"Agent {agent_id}: lost claim race for #{task_id} ({reason}); back to waiting")
+                    time.sleep(CLAIM_LOST_BACKOFF_S)
+                    continue
+                if any(marker in reason for marker in CLAIM_LOST_MARKERS):
+                    log(f"Agent {agent_id}: task #{task_id} moved on before claim ({reason}); back to waiting")
+                    time.sleep(CLAIM_LOST_BACKOFF_S)
+                    continue
+                raise RuntimeError(f"task_claim failed for #{task_id}: {reason}")
+            claimed = tool_value(claim_raw)
             log(f"Agent {agent_id}: claim result status={claimed['status']}, claimed_by={claimed.get('claimed_by')}")
 
             # Add a comment as the agent
@@ -281,6 +346,30 @@ def main() -> int:
     parser.add_argument("--agent", required=True, help="Agent ID (A-Za-z0-9._-)")
     parser.add_argument("--role", default="agent", help="Author role for comments")
     parser.add_argument("--once", action="store_true", help="Process one task and exit")
+    parser.add_argument(
+        "--wait-timeout-ms",
+        type=int,
+        default=DEFAULT_WAIT_TIMEOUT_MS,
+        help=f"task_wait timeout in ms (default {DEFAULT_WAIT_TIMEOUT_MS}; keep it below --request-timeout)",
+    )
+    parser.add_argument(
+        "--request-timeout",
+        type=float,
+        default=DEFAULT_REQUEST_TIMEOUT,
+        help=f"JSON-RPC request timeout in seconds (default {DEFAULT_REQUEST_TIMEOUT})",
+    )
+    parser.add_argument(
+        "--max-idle",
+        type=int,
+        default=0,
+        help="Stop cleanly (rc 0) after N consecutive idle waits/timeouts; 0 = wait forever",
+    )
+    parser.add_argument(
+        "--claim-delay-ms",
+        type=int,
+        default=0,
+        help="TEST HOOK: sleep this long between being offered a task and claiming it (race probe)",
+    )
     args = parser.parse_args()
 
     if not os.path.isfile(args.exe):
@@ -299,7 +388,18 @@ def main() -> int:
         print(f"ERROR: invalid role: {args.role} (allowed: {', '.join(sorted(valid_roles))})", file=sys.stderr)
         return 1
 
-    completed = run_agent(args.exe, args.data_dir, args.project, args.agent, args.role, args.once)
+    completed = run_agent(
+        args.exe,
+        args.data_dir,
+        args.project,
+        args.agent,
+        args.role,
+        args.once,
+        wait_timeout_ms=args.wait_timeout_ms,
+        request_timeout=args.request_timeout,
+        max_idle=args.max_idle,
+        claim_delay_ms=args.claim_delay_ms,
+    )
     log(f"Agent {args.agent} finished: {completed} task(s) completed")
     return 0
 
