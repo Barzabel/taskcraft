@@ -6,14 +6,21 @@ tasks with unique ids and zero errors; 10 rounds in a row.
 Part 2 (§11 AC11): UI server (HTTP POST /api/tasks from 5 threads) + 10
 concurrent MCP task_create into the SAME temp data dir -> 15 unique ids,
 UI-created tasks forced to backlog with human_accepted=false, tasks.json stays
-valid; 3 rounds on port 7878 (Host allowlist §11).
+valid; 3 rounds on a TEMPORARY port (default 7879). Since #59/§14 the server's
+Host/Origin allowlist is derived from the actual --port, so this probe sends the
+real Host header of its own port — no spoofing of 127.0.0.1:7878 (DEF-24).
 Temporary data dir per round; the repository data\\ directory is never touched.
+
+Safety barrier (DEF-21, same contract as probe_ui.py): 7878 is the LIVE BOARD
+port — the UI rounds POST real writes, so running against it is REFUSED with
+exit code 2 unless --allow-live-port is given explicitly.
 
 Usage:
     python scripts/probe_parallel.py
-    python scripts/probe_parallel.py --exe <path> --rounds 10 --ui-rounds 3 --port 7878
+    python scripts/probe_parallel.py --exe <path> --rounds 10 --ui-rounds 3 --port 7879
 
-Exit code 0 and 'PARALLEL OK' = success. Requires Python 3.10+, stdlib only.
+Exit codes: 0 = 'PARALLEL OK'; 1 = a check failed; 2 = refused to start (live
+board port without --allow-live-port). Requires Python 3.10+, stdlib only.
 """
 
 import argparse
@@ -28,7 +35,10 @@ import threading
 import time
 
 from probe_mcp import DEFAULT_EXE, McpStdioClient, ProbeError
-from probe_ui import build_post, listeners, parse_response, raw_request
+from probe_ui import build_post, listeners, parse_response, raw_request, set_allowlist
+
+#: Порт живой доски (§11). Запуск probe на нём без явного флага запрещён (DEF-21).
+LIVE_BOARD_PORT = 7878
 
 
 def run_round(exe: str, round_no: int) -> None:
@@ -208,11 +218,37 @@ def main() -> int:
     parser.add_argument("--exe", default=DEFAULT_EXE)
     parser.add_argument("--rounds", type=int, default=10)
     parser.add_argument("--ui-rounds", type=int, default=3)
-    parser.add_argument("--port", type=int, default=7878)
+    parser.add_argument("--port", type=int, default=7879,
+                        help="default 7879. ВНИМАНИЕ: 7878 — порт живой доски, без "
+                             "--allow-live-port запуск на нём запрещён (exit 2). "
+                             "Host/Origin allowlist сервера вычисляется из этого порта "
+                             "(§14/#59), поэтому заголовки не подменяются.")
+    parser.add_argument("--allow-live-port", action="store_true",
+                        help="Разрешить запуск на 7878 (порт живой доски). ОПАСНО: UI-раунды "
+                             "делают реальные POST-записи — использовать только если 7878 "
+                             "гарантированно свободен.")
     args = parser.parse_args()
     if not os.path.isfile(args.exe):
         print(f"FAIL  exe not found: {args.exe} (run cargo build --release first)")
         return 1
+
+    # DEF-21: барьер ДО любых запросов — порт живой доски отклоняется отдельным кодом 2
+    # (отличие от кода 1 = «есть проваленные проверки»), как в probe_ui.py (DEF-19).
+    if args.port == LIVE_BOARD_PORT and not args.allow_live_port:
+        busy = [r for r in listeners(LIVE_BOARD_PORT) if r[1].upper() == "LISTENING"]
+        in_use = " (PORT IN USE by live board!)" if busy else ""
+        print(
+            f"REFUSED: port {LIVE_BOARD_PORT} is the live board port. UI rounds POST real "
+            f"writes and may mutate user data.\n"
+            f"Use --port <other> (default 7879) for safe runs, or --allow-live-port if "
+            f"{LIVE_BOARD_PORT} is truly free.{in_use}",
+            file=sys.stderr,
+        )
+        return 2
+
+    # DEF-24/#59: Host/Origin и точные тексты 403 — от фактического порта, без подмены.
+    set_allowlist(args.port)
+
     try:
         for r in range(1, args.rounds + 1):
             run_round(args.exe, r)
