@@ -243,7 +243,7 @@ def main() -> int:
         tools = client.request("tools/list").get("tools", [])
         names = {t["name"] for t in tools}
         check(
-            "tools/list: exactly 13 tools with inputSchema",
+            f"tools/list: exactly {len(EXPECTED_TOOLS)} tools with inputSchema",
             names == EXPECTED_TOOLS and all("inputSchema" in t for t in tools),
             str(sorted(names)),
         )
