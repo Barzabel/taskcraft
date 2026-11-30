@@ -1,6 +1,7 @@
 //! taskcraft-cli: human CLI + `mcp` subcommand (stdio MCP server) + `ui` (board; human writes via UI).
 //! CLI surface per docs/storage-and-tools-spec.md §3, ui per §4.
 
+mod export;
 mod import;
 mod mcp;
 mod store;
@@ -134,9 +135,22 @@ enum TaskCmd {
         /// Filter: low | medium | high | critical
         #[arg(long)]
         priority: Option<String>,
+        /// Print a Markdown checklist (§8) instead of the short list
+        #[arg(long)]
+        markdown: bool,
     },
     /// Show one task (including deleted).
     Get { project: String, id: u64 },
+    /// Export tasks as a Markdown checklist (§8) — import-compatible round-trip.
+    Export {
+        project: String,
+        /// Markdown checklist on stdout (the only export format, §8)
+        #[arg(long)]
+        markdown: bool,
+        /// Filter by status; repeat for several statuses (--status pending --status testing)
+        #[arg(long = "status", action = clap::ArgAction::Append)]
+        status: Vec<String>,
+    },
     /// Import tasks from a Markdown checklist (§8). `-` reads stdin as UTF-8 bytes.
     Import {
         project: String,
@@ -428,15 +442,35 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 status,
                 owner,
                 priority,
+                markdown,
             } => {
-                for v in store.task_list(
+                let views = store.task_list(
                     &project,
                     status.as_deref(),
                     owner.as_deref(),
                     priority.as_deref(),
-                )? {
-                    print_task_short(&v);
+                )?;
+                if markdown {
+                    print!("{}", export::render_checklist(&project, &views));
+                } else {
+                    for v in views {
+                        print_task_short(&v);
+                    }
                 }
+            }
+            TaskCmd::Export {
+                project,
+                markdown,
+                status,
+            } => {
+                if !markdown {
+                    // §8 has exactly one export format; fail loudly instead of guessing.
+                    return Err(anyhow::anyhow!(
+                        "export: only --markdown is supported (task export <project> --markdown)"
+                    ));
+                }
+                let views = store.task_export(&project, &status)?;
+                print!("{}", export::render_checklist(&project, &views));
             }
             TaskCmd::Get { project, id } => {
                 print_task_full(&store.task_get(&project, id)?);

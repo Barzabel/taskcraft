@@ -769,7 +769,14 @@ mod tests {
             owner: None,
             priority: None,
         }));
-        assert_eq!(error_text(&r), "project not found: 'ghost'");
+        // DEF-4/#60: the tool error names the data dir that was searched plus the hint.
+        let text = error_text(&r);
+        assert!(
+            text.starts_with("project 'ghost' not found in data dir '"),
+            "{text}"
+        );
+        assert!(text.contains("--data-dir <path>"), "{text}");
+        assert!(text.contains("TASKCRAFT_DATA_DIR"), "{text}");
     }
 
     #[test]

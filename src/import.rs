@@ -21,10 +21,29 @@
 //! * CRLF and LF both accepted, a leading UTF-8 BOM is skipped, invalid UTF-8 is rejected
 //!   with the byte position.
 //!
+//! Export metadata (§8.2 as-built, #57): a single-line HTML comment
+//! `<!-- taskcraft: {"status":"pending","priority":"high","owner":"dev","id":12} -->` right
+//! above a task line overrides `--status` / `--owner` for THAT task, so `task export
+//! --markdown` → `task import` keeps subject/status/priority/owner/description. Other HTML
+//! comments are Markdown no-ops and are ignored; unknown JSON keys (e.g. `id`) are ignored.
+//!
 //! Storage side (project lookup, duplicate skipping, ids, atomic write, journal) lives in
 //! `Store::task_import` — parsing/validation always happens BEFORE the lock is taken (§8.1 п.2).
 
 use std::fmt;
+
+use crate::store::{Priority, Status};
+
+/// Per-task metadata from an export comment (§8.2 as-built, #57).
+///
+/// `None` means «no metadata comment, the CLI flags apply»; `owner: Some(None)` is an
+/// explicit `"owner": null` (unassigned even when `--owner` was passed).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ImportMeta {
+    pub status: Option<Status>,
+    pub priority: Option<Priority>,
+    pub owner: Option<Option<String>>,
+}
 
 /// One parsed task. `line` is the 1-based line number of the task line, used for
 /// `skipped: line N → …` messages (§8.1 п.3/4).
@@ -33,6 +52,8 @@ pub struct ImportItem {
     pub line: usize,
     pub subject: String,
     pub description: String,
+    /// Metadata from the export comment above the task (#57); empty = CLI flags win.
+    pub meta: ImportMeta,
 }
 
 /// Parse error: 1-based line number + human reason. Display matches the CLI contract
@@ -135,16 +156,48 @@ fn join_description(raw: &[String]) -> String {
         .join("\n")
 }
 
-type Pending = (usize, String, Vec<String>);
+type Pending = (usize, String, Vec<String>, ImportMeta);
 
 fn flush(cur: &mut Option<Pending>, out: &mut Vec<ImportItem>) {
-    if let Some((line, subject, raw)) = cur.take() {
+    if let Some((line, subject, raw, meta)) = cur.take() {
         out.push(ImportItem {
             line,
             subject,
             description: join_description(&raw),
+            meta,
         });
     }
+}
+
+/// `<!-- taskcraft: {json} -->` → metadata for the next task (#57). `id` and any other
+/// unknown key are ignored on purpose: task ids are never preserved by an import.
+fn parse_meta_json(json: &str) -> Result<ImportMeta, String> {
+    let value: serde_json::Value = serde_json::from_str(json.trim())
+        .map_err(|e| format!("taskcraft metadata is not valid JSON: {e}"))?;
+    let obj = value
+        .as_object()
+        .ok_or_else(|| "taskcraft metadata must be a JSON object".to_string())?;
+    let mut meta = ImportMeta::default();
+    if let Some(v) = obj.get("status") {
+        let s = v
+            .as_str()
+            .ok_or_else(|| "taskcraft metadata: 'status' must be a string".to_string())?;
+        meta.status = Some(Status::parse(s).map_err(|e| format!("taskcraft metadata: {e}"))?);
+    }
+    if let Some(v) = obj.get("priority") {
+        let s = v
+            .as_str()
+            .ok_or_else(|| "taskcraft metadata: 'priority' must be a string".to_string())?;
+        meta.priority = Some(Priority::parse(s).map_err(|e| format!("taskcraft metadata: {e}"))?);
+    }
+    if let Some(v) = obj.get("owner") {
+        meta.owner = Some(match v {
+            serde_json::Value::Null => None,
+            serde_json::Value::String(s) => Some(s.clone()),
+            _ => return Err("taskcraft metadata: 'owner' must be a string or null".to_string()),
+        });
+    }
+    Ok(meta)
 }
 
 /// Parse a markdown checklist into import items. Never touches the storage.
@@ -152,6 +205,8 @@ pub fn parse_checklist(text: &str) -> Result<Vec<ImportItem>, ImportError> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut out: Vec<ImportItem> = Vec::new();
     let mut cur: Option<Pending> = None;
+    // Metadata comment seen but not yet applied: (line of the comment, metadata).
+    let mut pending_meta: Option<(usize, ImportMeta)> = None;
 
     for (idx, raw_line) in text.split('\n').enumerate() {
         let line_no = idx + 1;
@@ -159,7 +214,7 @@ pub fn parse_checklist(text: &str) -> Result<Vec<ImportItem>, ImportError> {
 
         if line.trim().is_empty() {
             // Empty lines never close a block (§8.1 п.1); inside a block they are kept.
-            if let Some((_, _, raw)) = &mut cur {
+            if let Some((_, _, raw, _)) = &mut cur {
                 raw.push(String::new());
             }
             continue;
@@ -167,7 +222,7 @@ pub fn parse_checklist(text: &str) -> Result<Vec<ImportItem>, ImportError> {
 
         if indent_width(line) > 0 {
             match &mut cur {
-                Some((_, _, raw)) => raw.push(line.to_string()),
+                Some((_, _, raw, _)) => raw.push(line.to_string()),
                 None => {
                     return Err(ImportError {
                         line: line_no,
@@ -181,7 +236,37 @@ pub fn parse_checklist(text: &str) -> Result<Vec<ImportItem>, ImportError> {
         // Non-empty and not indented: closes the current description block.
         flush(&mut cur, &mut out);
         let content = line.trim_end();
+        // HTML comments are Markdown no-ops (§8.2 as-built, #57): `<!-- taskcraft: {json} -->`
+        // carries metadata for the NEXT task line, any other comment is ignored.
+        if let Some(rest) = content.strip_prefix("<!--") {
+            let Some(body) = rest.strip_suffix("-->") else {
+                return Err(ImportError {
+                    line: line_no,
+                    reason: "unterminated HTML comment (multi-line comments are not supported)"
+                        .to_string(),
+                });
+            };
+            if let Some(json) = body.trim().strip_prefix("taskcraft:") {
+                if pending_meta.is_some() {
+                    return Err(ImportError {
+                        line: line_no,
+                        reason: "taskcraft metadata comment is not followed by a task".to_string(),
+                    });
+                }
+                let meta = parse_meta_json(json)
+                    .map_err(|reason| ImportError { line: line_no, reason })?;
+                pending_meta = Some((line_no, meta));
+            }
+            continue;
+        }
+        let meta_without_task = |line_no: usize| ImportError {
+            line: line_no,
+            reason: "taskcraft metadata comment must be followed by a '- ' task line".to_string(),
+        };
         if content.starts_with('#') {
+            if let Some((meta_line, _)) = pending_meta {
+                return Err(meta_without_task(meta_line));
+            }
             continue; // heading — ignored (§8)
         }
         if let Some(rest) = content.strip_prefix('-') {
@@ -192,8 +277,12 @@ pub fn parse_checklist(text: &str) -> Result<Vec<ImportItem>, ImportError> {
                     reason: "empty task subject".to_string(),
                 });
             }
-            cur = Some((line_no, subject.trim_end().to_string(), Vec::new()));
+            let meta = pending_meta.take().map(|(_, m)| m).unwrap_or_default();
+            cur = Some((line_no, subject.trim_end().to_string(), Vec::new(), meta));
             continue;
+        }
+        if let Some((meta_line, _)) = pending_meta {
+            return Err(meta_without_task(meta_line));
         }
         return Err(ImportError {
             line: line_no,
@@ -202,6 +291,12 @@ pub fn parse_checklist(text: &str) -> Result<Vec<ImportItem>, ImportError> {
     }
 
     flush(&mut cur, &mut out);
+    if let Some((meta_line, _)) = pending_meta {
+        return Err(ImportError {
+            line: meta_line,
+            reason: "taskcraft metadata comment must be followed by a '- ' task line".to_string(),
+        });
+    }
     Ok(out)
 }
 
@@ -332,5 +427,93 @@ mod tests {
         assert_eq!(got[0].subject, "Задача 1");
         assert_eq!(got[24].subject, "Задача 25");
         assert_eq!(got[24].line, 25);
+    }
+
+    // --- export metadata (#57, §8.2 as-built) -------------------------------------------
+
+    #[test]
+    fn metadata_comment_applies_to_the_next_task_only() {
+        let text = "# t\n\n\
+             <!-- taskcraft: {\"id\":7,\"status\":\"pending\",\"priority\":\"high\",\"owner\":\"dev\"} -->\n\
+             - [ ] Первая\n\
+             <!-- обычный комментарий игнорируется -->\n\
+             - [ ] Вторая\n";
+        let got = items(text);
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].meta.status, Some(Status::Pending));
+        assert_eq!(got[0].meta.priority, Some(Priority::High));
+        assert_eq!(got[0].meta.owner, Some(Some("dev".into())));
+        // the comment is not a task and its metadata is not reused
+        assert_eq!(got[1].meta, ImportMeta::default());
+        assert_eq!(got[1].line, 6);
+    }
+
+    #[test]
+    fn metadata_owner_null_is_explicit_and_unknown_keys_are_ignored() {
+        let got = items(
+            "<!-- taskcraft: {\"owner\":null,\"id\":1,\"extra\":true} -->\n- [x] t\n",
+        );
+        assert_eq!(got[0].meta.owner, Some(None));
+        assert_eq!(got[0].meta.status, None);
+        assert_eq!(got[0].meta.priority, None);
+    }
+
+    #[test]
+    fn metadata_does_not_break_the_description_block() {
+        let text = "<!-- taskcraft: {\"status\":\"testing\"} -->\n- [ ] t\n    desc\n";
+        let got = items(text);
+        assert_eq!(got[0].description, "desc");
+        assert_eq!(got[0].meta.status, Some(Status::Testing));
+    }
+
+    #[test]
+    fn metadata_errors_carry_the_line_number() {
+        let err = parse_checklist("<!-- taskcraft: nope -->\n- [ ] t\n").unwrap_err();
+        assert_eq!(err.line, 1);
+        assert!(
+            err.reason.starts_with("taskcraft metadata is not valid JSON:"),
+            "{err}"
+        );
+        let err = parse_checklist("<!-- taskcraft: {\"status\":\"nope\"} -->\n- [ ] t\n")
+            .unwrap_err();
+        assert_eq!(err.line, 1);
+        assert_eq!(
+            err.reason,
+            "taskcraft metadata: invalid status: 'nope' (allowed: backlog, refinement, pending, in_progress, testing, blocked, completed, deleted)"
+        );
+        let err = parse_checklist("<!-- не закрыт\n- [ ] t\n").unwrap_err();
+        assert_eq!(err.line, 1);
+        assert_eq!(
+            err.reason,
+            "unterminated HTML comment (multi-line comments are not supported)"
+        );
+        let err = parse_checklist("<!-- taskcraft: {} -->\n# heading\n- [ ] t\n").unwrap_err();
+        assert_eq!(err.line, 1);
+        assert_eq!(
+            err.reason,
+            "taskcraft metadata comment must be followed by a '- ' task line"
+        );
+        let err = parse_checklist("<!-- taskcraft: {} -->\n").unwrap_err();
+        assert_eq!(err.line, 1);
+        assert_eq!(
+            err.reason,
+            "taskcraft metadata comment must be followed by a '- ' task line"
+        );
+        let err =
+            parse_checklist("<!-- taskcraft: {} -->\n<!-- taskcraft: {} -->\n- [ ] t\n")
+                .unwrap_err();
+        assert_eq!(err.line, 2);
+        assert_eq!(
+            err.reason,
+            "taskcraft metadata comment is not followed by a task"
+        );
+    }
+
+    #[test]
+    fn metadata_survives_crlf_and_bom() {
+        let text = "\u{feff}<!-- taskcraft: {\"priority\":\"low\"} -->\r\n- [ ] t\r\n    d\r\n";
+        let got = items(text);
+        assert_eq!(got[0].meta.priority, Some(Priority::Low));
+        assert_eq!(got[0].description, "d");
     }
 }
