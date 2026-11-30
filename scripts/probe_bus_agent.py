@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """Probe for task #51: two independent agent processes connect to same data-dir,
-pick up tasks via task_wait, claim, comment, set result, complete. No live data touched."""
+pick up tasks via task_wait, claim, comment, set result, complete. No live data touched.
+
+Since #66 it also covers the two robustness scenarios of the runner:
+DB-1 claim race (2 agents, 1 task, loser survives and keeps working) and
+DB-2 quiet bus (client request timeout is "no work", the agent stays alive), plus DB-3 tools=15."""
 
 import argparse
 import hashlib
@@ -63,6 +67,123 @@ def read_json_file(path: str):
     if raw[:3] == b"\xef\xbb\xbf":
         raise RuntimeError(f"{path}: BOM detected")
     return json.loads(raw.decode("utf-8"))
+
+
+def read_tasks(data_dir: str, project: str):
+    return read_json_file(os.path.join(data_dir, project, "tasks.json"))["tasks"]
+
+
+def start_agent(exe: str, script: str, data_dir: str, project: str, agent_id: str, extra: list[str]):
+    return subprocess.Popen(
+        [sys.executable, script, "--exe", exe, "--data-dir", data_dir, "--project", project,
+         "--agent", agent_id, "--role", "agent"] + extra,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+
+
+def finish_agent(proc, timeout: float):
+    out, err = proc.communicate(timeout=timeout)
+    return proc.returncode, out.decode("utf-8", errors="replace"), err.decode("utf-8", errors="replace")
+
+
+def scenario_claim_race(exe: str, script: str, data_dir: str, project: str) -> None:
+    """DB-1 (#66): two agents are offered the SAME task; the loser must not crash (rc 0, no
+    traceback), must back off and keep picking up work afterwards."""
+    subprocess.run([exe, "--data-dir", data_dir, "project", "create", project],
+                   check=True, capture_output=True, encoding="utf-8")
+    log(f"[race] two agents waiting on an empty bus in {project}")
+    procs = {
+        agent_id: start_agent(exe, script, data_dir, project, agent_id,
+                              ["--wait-timeout-ms", "1500", "--max-idle", "3",
+                               "--claim-delay-ms", "600"])
+        for agent_id in ("race-a", "race-b")
+    }
+    try:
+        time.sleep(0.8)  # both agents are inside task_wait -> the next task is offered to both
+        for i in range(4):
+            subprocess.run([exe, "--data-dir", data_dir, "task", "create", project, f"Race task {i}",
+                            "--status", "pending"], check=True, capture_output=True, encoding="utf-8")
+            time.sleep(0.5)  # let the race resolve before the next task arrives
+
+        deadline = time.time() + 25
+        while time.time() < deadline:
+            if len([t for t in read_tasks(data_dir, project) if t["status"] == "completed"]) >= 4:
+                break
+            time.sleep(0.25)
+
+        # The loser must keep working: two more tasks, each still-idle agent picks one up.
+        # (Created BEFORE the agents idle out, otherwise there is nobody left to pick them up.)
+        for i in range(2):
+            subprocess.run([exe, "--data-dir", data_dir, "task", "create", project, f"Race tail {i}",
+                            "--status", "pending"], check=True, capture_output=True, encoding="utf-8")
+        deadline = time.time() + 25
+        while time.time() < deadline:
+            if len([t for t in read_tasks(data_dir, project) if t["status"] == "completed"]) >= 6:
+                break
+            time.sleep(0.25)
+
+        outs = {agent_id: finish_agent(proc, 60) for agent_id, proc in procs.items()}
+    finally:
+        for proc in procs.values():
+            if proc.poll() is None:
+                proc.kill()
+
+    tasks = read_tasks(data_dir, project)
+    done = [t for t in tasks if t["status"] == "completed"]
+    check("race: все 6 задач выполнены", len(done) == 6,
+          f"statuses: {[t['status'] for t in tasks]}")
+    check("race: ни одна задача не выполнена дважды", len({t["id"] for t in done}) == 6)
+    for agent_id, (rc, _stdout, stderr) in outs.items():
+        check(f"race: {agent_id} вышел штатно (rc 0)", rc == 0, stderr[-400:])
+        check(f"race: {agent_id} без traceback", "Traceback" not in stderr, stderr[-400:])
+        check(f"race: {agent_id} видит tools OK: 15 (DB-3)",
+              "Tools OK: 15 tools" in stderr and "tools mismatch" not in stderr, stderr[:400])
+    losses = sum(stderr.count("lost claim race") for _, _, stderr in outs.values())
+    check("race: гонка claim реально произошла (проигравший не упал)", losses >= 1, f"losses={losses}")
+    log(f"[race] observed claim-race losses: {losses}")
+
+    # The loser must keep working: two more tasks, each still-idle agent picks one up.
+    for i in range(2):
+        subprocess.run([exe, "--data-dir", data_dir, "task", "create", project, f"Race tail {i}",
+                        "--status", "pending"], check=True, capture_output=True, encoding="utf-8")
+    deadline = time.time() + 25
+    while time.time() < deadline:
+        if len([t for t in read_tasks(data_dir, project) if t["status"] == "completed"]) >= 6:
+            break
+        time.sleep(0.25)
+    done = [t for t in read_tasks(data_dir, project) if t["status"] == "completed"]
+    check("race: после гонки выполнены ещё 2 задачи", len(done) >= 6, f"completed={len(done)}")
+    agents_in_results = set()
+    for t in done:
+        result = t.get("result", "")
+        if "агентом " in result:
+            agents_in_results.add(result.split("агентом ")[1].split(".")[0])
+    check("race: проигравший продолжил работу (оба агента завершили задачи)",
+          set(outs) <= agents_in_results, f"agents in results: {sorted(agents_in_results)}")
+
+
+def scenario_idle_survival(exe: str, script: str, data_dir: str, project: str) -> None:
+    """DB-2 (#66): a quiet bus must not kill the agent — a client-side request timeout is treated
+    as "no work"; the default task_wait timeout stays below the client request timeout."""
+    subprocess.run([exe, "--data-dir", data_dir, "project", "create", project],
+                   check=True, capture_output=True, encoding="utf-8")
+    help_text = subprocess.run([sys.executable, script, "--help"], capture_output=True,
+                               encoding="utf-8", errors="replace").stdout
+    check("idle: дефолты task_wait 25 с < клиентского request timeout 40 с (DB-2)",
+          "default 25000" in help_text and "default 40.0" in help_text, help_text[:400])
+
+    started = time.time()
+    proc = start_agent(exe, script, data_dir, project, "idle-a",
+                       ["--wait-timeout-ms", "3000", "--request-timeout", "0.3", "--max-idle", "3"])
+    rc, _stdout, stderr = finish_agent(proc, 60)
+    elapsed = time.time() - started
+    check("idle: агент пережил серию клиентских таймаутов и вышел rc 0", rc == 0, stderr[-400:])
+    check("idle: каждый таймаут обработан как «нет работы»",
+          stderr.count("treated as no work") >= 3, stderr[-600:])
+    check("idle: без traceback", "Traceback" not in stderr, stderr[-400:])
+    check("idle: простой длился дольше клиентского таймаута", elapsed >= 0.9, f"{elapsed:.2f}s")
+    log(f"[idle] agent survived {elapsed:.2f}s of quiet bus, rc=0")
 
 
 def main() -> int:
@@ -178,6 +299,10 @@ def main() -> int:
                 live_sha = hashlib.sha256(open(live_tasks, "rb").read()).hexdigest()
                 # We can't easily know original SHA, but at least verify it's readable
                 log(f"Live data tasks.json readable, SHA: {live_sha[:16]}...")
+
+        # --- #66 (DB-1/DB-2/DB-3): claim race, quiet-bus survival, tools=15 ---
+        scenario_claim_race(args.exe, args.agent_script, data_dir, "probe-race")
+        scenario_idle_survival(args.exe, args.agent_script, data_dir, "probe-idle")
 
         print("\nALL CHECKS PASSED — BUS AGENT POC OK")
         return 0
