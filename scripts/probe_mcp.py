@@ -29,6 +29,7 @@ import sys
 import tempfile
 import threading
 import time
+from datetime import datetime
 from pathlib import Path
 
 DEFAULT_EXE = str(Path(__file__).resolve().parent.parent / "target" / "release" / "taskcraft-cli.exe")
@@ -50,6 +51,8 @@ EXPECTED_TOOLS = {
     "task_comments_read",
     # v0.5 шина, фаза #49 (Д19: 13 → 14)
     "task_wait",
+    # v0.5 шина, фаза #50 (Д19: 14 → 15)
+    "task_heartbeat",
 }
 CYR_SUBJECT = "Задача с кириллицей — ёжик"
 CYR_DESC = "Описание: проверка UTF-8 и точного равенства строк"
@@ -313,6 +316,36 @@ def main() -> int:
             "task_claim",
             {"project": "probe", "id": aid, "agent": "dev-b"},
             f"task #{aid} already claimed by 'dev-a'",
+        )
+        # #50: heartbeat продлевает lease на дефолтные 600 c, не трогая claim/status
+        hb = client.call_tool(
+            "task_heartbeat", {"project": "probe", "id": aid, "agent": "dev-a"}
+        )
+
+        def _lease_span(task):
+            stamp = task["lease_until"].replace("Z", "+00:00")
+            upd = task["updated_at"].replace("Z", "+00:00")
+            return int(
+                (datetime.fromisoformat(stamp) - datetime.fromisoformat(upd)).total_seconds()
+            )
+
+        check(
+            "heartbeat: lease = now+600s, claimed_by/claimed_at/status untouched (#50)",
+            hb.get("status") == "in_progress"
+            and hb.get("claimed_by") == "dev-a"
+            and hb.get("claimed_at") == cl.get("claimed_at")
+            and _lease_span(hb) == 600,
+            f"{hb.get('lease_until')} / {hb.get('updated_at')}",
+        )
+        client.expect_tool_error(
+            "task_heartbeat",
+            {"project": "probe", "id": aid, "agent": "dev-b"},
+            f"task #{aid} is not claimed by 'dev-b'",
+        )
+        client.expect_tool_error(
+            "task_heartbeat",
+            {"project": "probe", "id": bid, "agent": "dev-b"},
+            f"task #{bid} is not in progress",
         )
         client.expect_tool_error(
             "task_claim",

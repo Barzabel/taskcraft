@@ -138,7 +138,8 @@ pub struct Task {
     #[serde(default)]
     pub claimed_at: Option<String>,
     /// RFC 3339 UTC moment the claim stops being live (§12.1, Д16: default 600 s).
-    /// Expiry-driven re-claim and heartbeat are T6 (#50).
+    /// Once passed the claim is dead: `task_next` offers the task again and `task_claim`
+    /// re-claims it (T6/#50), recording the previous holder in a `role=system` comment.
     #[serde(default)]
     pub lease_until: Option<String>,
     pub blocked_by: Vec<u64>,
@@ -424,6 +425,46 @@ fn priority_rank(p: Priority) -> u8 {
         Priority::Medium => 2,
         Priority::Low => 3,
     }
+}
+
+/// §3.3 selection shared by `task_next` and `task_wait`. A task is available when its claim
+/// is free — never claimed, or the claim's lease has expired (T6/#50: the abandoned-task case,
+/// which must be handed out again, #50 AC2) — its status allows work (pending, or in_progress
+/// whose lease expired), every `blocked_by` task is completed/deleted, and (with
+/// `require_owner`) the owner is null or the calling agent. Order: priority, then id ascending.
+fn select_next<'a>(
+    data: &'a TasksFile,
+    agent: &str,
+    require_owner: bool,
+    now_ts: &str,
+) -> Option<&'a Task> {
+    let blockers_done = |t: &Task| {
+        t.blocked_by.iter().all(|b| {
+            data.tasks.iter().any(|o| {
+                o.id == *b && (o.status == Status::Completed || o.status == Status::Deleted)
+            })
+        })
+    };
+    let claim_free = |t: &Task| match &t.claimed_by {
+        None => true,
+        Some(_) => lease_expired(t, now_ts),
+    };
+    let mut candidates: Vec<&Task> = data
+        .tasks
+        .iter()
+        .filter(|t| {
+            claim_free(t)
+                && (t.status == Status::Pending || t.status == Status::InProgress)
+                && blockers_done(t)
+                && (!require_owner || t.owner.is_none() || t.owner.as_deref() == Some(agent))
+        })
+        .collect();
+    candidates.sort_by(|a, b| {
+        priority_rank(a.priority)
+            .cmp(&priority_rank(b.priority))
+            .then(a.id.cmp(&b.id))
+    });
+    candidates.first().copied()
 }
 
 /// §12.2: a completed or deleted task is not claimed — clear all three fields in the same
@@ -1014,8 +1055,10 @@ impl Store {
     ///
     /// Only from `pending`. Re-claim by the SAME agent is a no-op: the task is returned
     /// unchanged, nothing is written, `updated_at` is untouched. Another agent gets
-    /// `task #N already claimed by '<holder>'`. Expiry-driven re-claim is T6 (#50) — until
-    /// then an expired lease still counts as claimed. On success one atomic write sets
+    /// `task #N already claimed by '<holder>'` while that lease is live. An EXPIRED lease makes
+    /// the task claimable again (§3.1 row 6, T6/#50): the previous holder is recorded in a
+    /// `role=system` comment "lease expired, re-claimed from '<old>'" and nothing else on the
+    /// task is touched. On success one atomic write sets
     /// status=in_progress + claimed_by/claimed_at/lease_until (now + lease_ttl, default
     /// 600 s) under the directory lock. §13's "owner is required for in_progress" does NOT
     /// apply here: claim never requires an owner unless `require_owner` is set.
@@ -1042,33 +1085,47 @@ impl Store {
             .ok_or_else(|| StoreError::TaskNotFound(id, project.to_string()))?;
         let original = data.tasks[idx].clone();
 
-        if let Some(holder) = original.claimed_by.as_deref() {
-            if holder == agent {
-                // §3.1 row 4: no-op — no write, updated_at untouched.
-                return Ok(Self::view(&data, &original));
-            }
-            // §3.1 row 5 (row 6, re-claim of an expired lease, is T6/#50).
-            return Err(StoreError::AlreadyClaimed(id, holder.to_string()));
+        let ts = now();
+        let holder = original.claimed_by.clone();
+        let expired = lease_expired(&original, &ts);
+        let own = matches!(holder.as_deref(), Some(h) if h == agent);
+        // §3.1 row 4: claiming your own live claim is a no-op — no write, updated_at untouched.
+        if own && !expired {
+            return Ok(Self::view(&data, &original));
         }
-        if original.status != Status::Pending {
+        // §3.1 row 5: somebody else's live claim is still off-limits.
+        if let Some(h) = holder.as_deref() {
+            if h != agent && !expired {
+                return Err(StoreError::AlreadyClaimed(id, h.to_string()));
+            }
+        }
+        // Status rules: a free claim exists only on `pending`; `in_progress` is claimable only
+        // when its own lease expired — the abandoned task T6/#50 returns to the pool (row 6).
+        let reclaim = holder.as_deref().is_some_and(|h| h != agent) && expired;
+        let own_expired = own && expired;
+        if original.status != Status::Pending
+            && !(original.status == Status::InProgress && (reclaim || own_expired))
+        {
             return Err(StoreError::InvalidStatusForClaim(
                 original.status.as_str().to_string(),
             ));
         }
-        // §3.1 row 2: require_owner refuses a task assigned to somebody else.
-        let owner_conflict = require_owner
-            .then_some(original.owner.as_deref())
-            .flatten()
-            .filter(|o| *o != agent);
-        if let Some(owner) = owner_conflict {
-            return Err(StoreError::AssignedToOther(
-                id,
-                owner.to_string(),
-                agent.to_string(),
-            ));
+        // §3.1 row 2: require_owner refuses a task assigned to somebody else. Renewing your own
+        // expired claim never trips it — the task is already yours.
+        if !own_expired {
+            let owner_conflict = require_owner
+                .then_some(original.owner.as_deref())
+                .flatten()
+                .filter(|o| *o != agent);
+            if let Some(owner) = owner_conflict {
+                return Err(StoreError::AssignedToOther(
+                    id,
+                    owner.to_string(),
+                    agent.to_string(),
+                ));
+            }
         }
 
-        let ts = now();
         let mut updated = original;
         updated.status = Status::InProgress;
         updated.claimed_by = Some(agent.to_string());
@@ -1077,6 +1134,19 @@ impl Store {
         updated.updated_at = ts;
         data.tasks[idx] = updated.clone();
         write_json_atomic(&dir, "tasks.json", &data)?;
+        // §3.1 row 6: the abandoned claim is never lost silently — the previous holder goes into
+        // a system comment; task fields, result and existing comments stay untouched.
+        if reclaim {
+            if let Some(old) = holder.as_deref() {
+                self.comment_add_locked(
+                    &dir,
+                    id,
+                    agent,
+                    "system",
+                    &format!("lease expired, re-claimed from '{old}'"),
+                )?;
+            }
+        }
         Ok(Self::view(&data, &updated))
     }
 
@@ -1120,12 +1190,43 @@ impl Store {
         Ok(Self::view(&data, &updated))
     }
 
+    /// bus-spec §3.4 (T6/#50): a live agent renews its claim — `lease_until` = now + the default
+    /// lease_ttl (600 s), `updated_at` = now. Nothing else changes: `claimed_at` keeps the moment
+    /// of the claim and `status` stays in_progress. A heartbeat from an agent that does not hold
+    /// the claim is refused with the exact §3.4 text; a task that is not in progress either.
+    pub fn task_heartbeat(&self, project: &str, id: u64, agent: &str) -> Result<TaskView> {
+        validate_agent(agent)?;
+        let dir = self.project_dir(project)?;
+        let _lock = acquire_lock(&dir)?;
+        let mut data = self.load_tasks(&dir, project)?;
+        let idx = data
+            .tasks
+            .iter()
+            .position(|t| t.id == id)
+            .ok_or_else(|| StoreError::TaskNotFound(id, project.to_string()))?;
+        let original = data.tasks[idx].clone();
+        if original.status != Status::InProgress {
+            return Err(StoreError::NotInProgress(id));
+        }
+        if original.claimed_by.as_deref() != Some(agent) {
+            return Err(StoreError::NotClaimedBy(id, agent.to_string()));
+        }
+        let ts = now();
+        let mut updated = original;
+        updated.claimed_at.get_or_insert_with(|| ts.clone());
+        updated.lease_until = lease_until_from(&ts, DEFAULT_LEASE_TTL_SECS);
+        updated.updated_at = ts;
+        data.tasks[idx] = updated.clone();
+        write_json_atomic(&dir, "tasks.json", &data)?;
+        Ok(Self::view(&data, &updated))
+    }
+
     /// bus-spec §3.3: pick the next work item for an agent. `None` means "no work" and is
     /// NOT an error. Read-only: readers never take the lock (§1.4).
-    /// Selection: status=pending, not claimed, every `blocked_by` task completed or deleted,
-    /// and (when `require_owner`) owner is null or equals the agent. `role` is a hint only —
-    /// no subject-prefix filtering in v0.5. Order: priority (critical>high>medium>low), id asc.
-    /// An expired lease as a source of free work is T6 (#50).
+    /// Selection is `select_next`: free claim (never claimed or lease expired), pending or
+    /// abandoned in_progress, every `blocked_by` task completed or deleted, and (when
+    /// `require_owner`) owner null or the agent. `role` is a hint only — no subject-prefix
+    /// filtering in v0.5. Order: priority (critical>high>medium>low), id asc.
     pub fn task_next(
         &self,
         project: &str,
@@ -1137,29 +1238,7 @@ impl Store {
         let _ = role; // hint only in v0.5 (§3.3): logged by callers, never a filter
         let dir = self.project_dir(project)?;
         let data = self.load_tasks(&dir, project)?;
-        let blockers_done = |t: &Task| {
-            t.blocked_by.iter().all(|b| {
-                data.tasks.iter().any(|o| {
-                    o.id == *b && (o.status == Status::Completed || o.status == Status::Deleted)
-                })
-            })
-        };
-        let mut candidates: Vec<&Task> = data
-            .tasks
-            .iter()
-            .filter(|t| {
-                t.status == Status::Pending
-                    && t.claimed_by.is_none()
-                    && blockers_done(t)
-                    && (!require_owner || t.owner.is_none() || t.owner.as_deref() == Some(agent))
-            })
-            .collect();
-        candidates.sort_by(|a, b| {
-            priority_rank(a.priority)
-                .cmp(&priority_rank(b.priority))
-                .then(a.id.cmp(&b.id))
-        });
-        Ok(candidates.first().map(|t| Self::view(&data, t)))
+        Ok(select_next(&data, agent, require_owner, &now()).map(|t| Self::view(&data, t)))
     }
 
     /// bus-spec §4.1: long-poll wait for the next available task for an agent.
@@ -1196,33 +1275,9 @@ impl Store {
             let dir = self.project_dir(project)?;
             let data = self.load_tasks(&dir, project)?;
 
-            // Same selection logic as task_next with require_owner=true
-            let blockers_done = |t: &Task| {
-                t.blocked_by.iter().all(|b| {
-                    data.tasks.iter().any(|o| {
-                        o.id == *b && (o.status == Status::Completed || o.status == Status::Deleted)
-                    })
-                })
-            };
-
-            let mut candidates: Vec<&Task> = data
-                .tasks
-                .iter()
-                .filter(|t| {
-                    t.status == Status::Pending
-                        && t.claimed_by.is_none()
-                        && blockers_done(t)
-                        && (t.owner.is_none() || t.owner.as_deref() == Some(agent))
-                })
-                .collect();
-
-            candidates.sort_by(|a, b| {
-                priority_rank(a.priority)
-                    .cmp(&priority_rank(b.priority))
-                    .then(a.id.cmp(&b.id))
-            });
-
-            if let Some(task) = candidates.first() {
+            // Same selection logic as task_next with require_owner=true. `now()` is taken per
+            // snapshot: a lease may expire while we wait, which turns the task into work (#50).
+            if let Some(task) = select_next(&data, agent, true, &now()) {
                 let waited = start.elapsed().as_millis() as u64;
                 return Ok((Some(Self::view(&data, task)), waited));
             }
@@ -1282,7 +1337,20 @@ impl Store {
         if !data.tasks.iter().any(|t| t.id == task_id) {
             return Err(StoreError::TaskNotFound(task_id, project.to_string()));
         }
-        let mut file = Self::load_comments(&dir, task_id)?;
+        self.comment_add_locked(&dir, task_id, author, role, text)
+    }
+
+    /// `comment_add` body without the lock: callers that already hold the project lock (the
+    /// re-claim inside `task_claim`, #50) reuse it — a nested `acquire_lock` would deadlock.
+    fn comment_add_locked(
+        &self,
+        dir: &Path,
+        task_id: u64,
+        author: &str,
+        role: &str,
+        text: &str,
+    ) -> Result<Comment> {
+        let mut file = Self::load_comments(dir, task_id)?;
         let comment = Comment {
             id: file.next_id,
             author: author.to_string(),
@@ -2797,6 +2865,118 @@ mod tests {
         assert_eq!(listed[0].task.claimed_by.as_deref(), Some(winners[0].as_str()));
         let raw = fs::read_to_string(dir.path().join("p").join("tasks.json")).unwrap();
         assert_eq!(raw.matches("\"claimed_by\":").count(), 1, "одна запись в файле");
+    }
+
+    // ---- T6 (#50): истечение lease, перезахват брошенной задачи, heartbeat ----
+
+    /// Состарить claim в файле: lease в прошлом (2026-01-01) — «агент умер, держа claim».
+    fn expire_claim(dir: &TempDir, task_id: u64) {
+        let path = dir.path().join("p").join("tasks.json");
+        let mut v: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        let t = v["tasks"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|t| t["id"] == serde_json::json!(task_id))
+            .expect("task in file");
+        t["claimed_at"] = "2026-01-01T00:00:00Z".into();
+        t["lease_until"] = "2026-01-01T00:10:00Z".into();
+        fs::write(&path, serde_json::to_string_pretty(&v).unwrap() + "\n").unwrap();
+    }
+
+    #[test]
+    fn live_lease_is_not_offered_by_next_but_expired_lease_is() {
+        let (dir, store) = bus_setup();
+        create_task(&store, "p", "брошенная");
+        store.task_claim("p", 1, "dev-a", false, None).unwrap();
+        // AC3: lease живой — задача недоступна другому агенту
+        assert!(store.task_next("p", "dev-b", None, false).unwrap().is_none());
+        // AC2: lease истёк — задача снова в пуле (next ничего не пишет)
+        expire_claim(&dir, 1);
+        let v = store
+            .task_next("p", "dev-b", None, false)
+            .unwrap()
+            .expect("брошенная задача доступна");
+        assert_eq!(v.task.id, 1);
+        assert_eq!(v.task.claimed_by.as_deref(), Some("dev-a"), "next read-only");
+    }
+
+    #[test]
+    fn reclaim_after_expiry_records_previous_holder_and_keeps_data() {
+        let (dir, store) = bus_setup();
+        create_task(&store, "p", "работа");
+        store.task_claim("p", 1, "dev-a", false, None).unwrap();
+        store
+            .task_update("p", 1, None, None, Some("результат dev-a".into()), None, None, None, None)
+            .unwrap();
+        store.comment_add("p", 1, "dev-a", "developer", "взял в работу").unwrap();
+        expire_claim(&dir, 1);
+        // AC6: перезахват истёкшего lease другим агентом
+        let v = store.task_claim("p", 1, "dev-b", false, None).unwrap();
+        assert_eq!(v.task.claimed_by.as_deref(), Some("dev-b"));
+        assert_eq!(v.task.status, Status::InProgress);
+        assert_eq!(v.task.result, "результат dev-a", "данные задачи не потеряны");
+        let comments = store.comments_read("p", 1, None).unwrap();
+        assert_eq!(comments.comments.len(), 2, "старый коммент + системный");
+        assert_eq!(comments.comments[0].text, "взял в работу");
+        assert_eq!(comments.comments[1].role, "system");
+        assert_eq!(
+            comments.comments[1].text,
+            "lease expired, re-claimed from 'dev-a'"
+        );
+    }
+
+    #[test]
+    fn own_expired_claim_is_renewed_without_a_system_comment() {
+        let (dir, store) = bus_setup();
+        create_task(&store, "p", "работа");
+        store.task_claim("p", 1, "dev-a", false, None).unwrap();
+        expire_claim(&dir, 1);
+        let v = store.task_claim("p", 1, "dev-a", false, None).unwrap();
+        assert_eq!(v.task.claimed_by.as_deref(), Some("dev-a"));
+        assert!(
+            v.task.lease_until.as_deref().unwrap() > "2026-01-01T00:10:00Z",
+            "lease обновлён"
+        );
+        assert!(store.comments_read("p", 1, None).unwrap().comments.is_empty());
+    }
+
+    #[test]
+    fn heartbeat_extends_the_lease_of_the_holder() {
+        let (_dir, store) = bus_setup();
+        create_task(&store, "p", "работа");
+        let claimed = store.task_claim("p", 1, "dev-a", false, Some(60)).unwrap();
+        let before = claimed.task.lease_until.clone().unwrap();
+        let hb = store.task_heartbeat("p", 1, "dev-a").unwrap();
+        let after = hb.task.lease_until.clone().unwrap();
+        // AC4: heartbeat продлевает lease до now + 600 c (default lease_ttl)
+        assert!(after > before, "lease продлён: {after} > {before}");
+        let lease = chrono::DateTime::parse_from_rfc3339(&after).unwrap();
+        let updated = chrono::DateTime::parse_from_rfc3339(&hb.task.updated_at).unwrap();
+        assert_eq!((lease - updated).num_seconds(), 600);
+        assert_eq!(hb.task.claimed_at, claimed.task.claimed_at, "claimed_at не двигается");
+        assert_eq!(hb.task.claimed_by.as_deref(), Some("dev-a"));
+        assert_eq!(hb.task.status, Status::InProgress);
+    }
+
+    #[test]
+    fn heartbeat_foreign_or_non_in_progress_errors() {
+        let (_dir, store) = bus_setup();
+        create_task(&store, "p", "работа");
+        let err = store.task_heartbeat("p", 1, "dev-a").unwrap_err();
+        assert_eq!(err.to_string(), "task #1 is not in progress");
+        store.task_claim("p", 1, "dev-a", false, None).unwrap();
+        // AC5: чужой heartbeat — точная ошибка §3.4
+        let err = store.task_heartbeat("p", 1, "dev-b").unwrap_err();
+        assert_eq!(err.to_string(), "task #1 is not claimed by 'dev-b'");
+        let err = store.task_heartbeat("p", 99, "dev-a").unwrap_err();
+        assert_eq!(err.to_string(), "task not found: #99 in project 'p'");
+        let err = store.task_heartbeat("p", 1, "не валидный!").unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "invalid agent: 'не валидный!' (allowed: 1..64 chars of A-Za-z0-9._-)"
+        );
     }
 
     // ---- v0.5 шина (#47): комментарии (append-only, отдельный файл на задачу) ----

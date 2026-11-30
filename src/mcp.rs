@@ -1,6 +1,6 @@
-//! MCP stdio server (rmcp SDK): 13 tools per docs/storage-and-tools-spec.md §12.3
+//! MCP stdio server (rmcp SDK): 15 tools per docs/storage-and-tools-spec.md §12.3
 //! and docs/bus-spec.md §5.1 (8 since v0.1 + task_claim/task_release/task_next (#46)
-//! + task_comment_add/task_comments_read (#47)).
+//! + task_comment_add/task_comments_read (#47) + task_wait (#49) + task_heartbeat (#50)).
 //!
 //! Success: isError false, structuredContent = value, content[0].text = same JSON.
 //! Domain errors: isError true, text = message from the spec templates.
@@ -156,6 +156,16 @@ pub struct TaskClaimArgs {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct TaskReleaseArgs {
+    /// Project name.
+    pub project: String,
+    /// Task id within the project.
+    pub id: u64,
+    /// Agent id that holds the claim.
+    pub agent: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct TaskHeartbeatArgs {
     /// Project name.
     pub project: String,
     /// Task id within the project.
@@ -352,7 +362,7 @@ impl TaskCraftServer {
     }
 
     #[tool(
-        description = "Claim a pending task for this agent (atomic; bus-spec 3.1). Sets status=in_progress plus claimed_by/claimed_at/lease_until (now + lease_ttl, default 600 s, allowed 60..86400). Only pending tasks can be claimed; claiming your own live claim is a no-op (updated_at unchanged). require_owner=true refuses a task owned by another agent. Errors: \"invalid status for claim: '<st>' (allowed: pending)\", \"task #N already claimed by '<agent>'\", \"task #N is assigned to '<owner>', not '<agent>'\", \"invalid agent: '<v>' (allowed: 1..64 chars of A-Za-z0-9._-)\", \"invalid lease_ttl: <n> (allowed: 60..86400)\"."
+        description = "Claim a pending task for this agent (atomic; bus-spec 3.1). Sets status=in_progress plus claimed_by/claimed_at/lease_until (now + lease_ttl, default 600 s, allowed 60..86400). Only pending tasks can be claimed, plus an in_progress task whose lease expired (re-claim, #50: the previous holder is recorded in a role=system comment and the task data is kept); claiming your own live claim is a no-op (updated_at unchanged). require_owner=true refuses a task owned by another agent. Errors: \"invalid status for claim: '<st>' (allowed: pending)\", \"task #N already claimed by '<agent>'\", \"task #N is assigned to '<owner>', not '<agent>'\", \"invalid agent: '<v>' (allowed: 1..64 chars of A-Za-z0-9._-)\", \"invalid lease_ttl: <n> (allowed: 60..86400)\"."
     )]
     fn task_claim(&self, Parameters(args): Parameters<TaskClaimArgs>) -> CallToolResult {
         match self.store.task_claim(
@@ -378,7 +388,17 @@ impl TaskCraftServer {
     }
 
     #[tool(
-        description = "Next work item for this agent (bus-spec 3.3): status=pending, not claimed, every blocked_by task completed or deleted, and (when require_owner) owner is null or this agent. Ordered by priority (critical>high>medium>low) then ascending id. Returns null when there is no work - that is NOT an error. role is an informational hint, not a filter."
+        description = "Renew this agent's claim (heartbeat, bus-spec 3.4, T6/#50): sets lease_until = now + 600 s and updated_at = now; status stays in_progress and claimed_at keeps the moment of the claim. Nothing else on the task changes. Errors: \"task #N is not claimed by '<agent>'\" (another agent's claim), \"task #N is not in progress\"."
+    )]
+    fn task_heartbeat(&self, Parameters(args): Parameters<TaskHeartbeatArgs>) -> CallToolResult {
+        match self.store.task_heartbeat(&args.project, args.id, &args.agent) {
+            Ok(v) => ok(v),
+            Err(e) => err(e),
+        }
+    }
+
+    #[tool(
+        description = "Next work item for this agent (bus-spec 3.3): claim free (never claimed or its lease expired, #50), status pending or an abandoned in_progress, every blocked_by task completed or deleted, and (when require_owner) owner is null or this agent. Ordered by priority (critical>high>medium>low) then ascending id. Returns null when there is no work - that is NOT an error. role is an informational hint, not a filter."
     )]
     fn task_next(&self, Parameters(args): Parameters<TaskNextArgs>) -> CallToolResult {
         match self.store.task_next(
@@ -452,8 +472,10 @@ impl ServerHandler for TaskCraftServer {
             "Local per-project task tracker. Create a project first (project_create), \
              then manage tasks (task_create/task_update/task_list/task_get) and keep a \
              decision log (journal_append/journal_read). Agents coordinate through the bus: \
-             task_claim (atomic claim of a pending task, lease 600 s by default), \
-             task_release, task_next (next unclaimed, unblocked pending task; null means no work). \
+             task_claim (atomic claim of a pending or lease-expired task, lease 600 s by \
+             default), task_heartbeat (renew your lease), task_release, \
+             task_next (next claimable, unblocked task; null means no work), \
+             task_wait (long-poll for work). \
              Discuss work with append-only comments carrying the author role \
              (task_comment_add/task_comments_read). \
              Statuses: backlog, refinement, \
@@ -502,7 +524,7 @@ mod tests {
     }
 
     #[test]
-    fn router_exposes_exactly_fourteen_tools() {
+    fn router_exposes_exactly_fifteen_tools() {
         let router = TaskCraftServer::tool_router();
         let mut names: Vec<String> = router
             .list_all()
@@ -510,7 +532,7 @@ mod tests {
             .map(|t| t.name.to_string())
             .collect();
         names.sort();
-        // Д19: 8 (v0.1) → 11 после #46 → 13 после #47 → 14 после #49 (task_wait).
+        // Д19: 8 (v0.1) → 11 после #46 → 13 после #47 → 14 после #49 → 15 после #50 (heartbeat).
         assert_eq!(
             names,
             [
@@ -523,6 +545,7 @@ mod tests {
                 "task_comments_read",
                 "task_create",
                 "task_get",
+                "task_heartbeat",
                 "task_list",
                 "task_next",
                 "task_release",

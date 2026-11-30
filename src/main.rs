@@ -182,6 +182,14 @@ enum TaskCmd {
         #[arg(long)]
         force: bool,
     },
+    /// Renew a claim (bus-spec §3.4, #50): lease_until = now + 600 s, status unchanged.
+    Heartbeat {
+        project: String,
+        id: u64,
+        /// Agent id that holds the claim
+        #[arg(long)]
+        agent: String,
+    },
     /// Next work item for an agent (bus-spec §3.3). No work = empty stdout, exit 0.
     Next {
         project: String,
@@ -489,6 +497,13 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 force,
             } => {
                 print_task_full(&store.task_release(&project, id, &agent, force)?);
+            }
+            TaskCmd::Heartbeat {
+                project,
+                id,
+                agent,
+            } => {
+                print_task_full(&store.task_heartbeat(&project, id, &agent)?);
             }
             TaskCmd::Next {
                 project,
