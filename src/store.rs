@@ -202,7 +202,10 @@ struct TasksFile {
 pub enum StoreError {
     /// Name + the data dir that was actually searched (DEF-4/#60): a bare
     /// «project not found» reads as «no such project» даже когда проект лежит в другом data-dir.
-    ProjectNotFound { name: String, data_dir: String },
+    ProjectNotFound {
+        name: String,
+        data_dir: String,
+    },
     ProjectExists(String),
     InvalidProjectName(String),
     TaskNotFound(u64, String),
@@ -279,11 +282,18 @@ impl fmt::Display for StoreError {
             StoreError::Busy(dir) => write!(f, "storage busy: lock timeout in {dir}\\"),
             StoreError::EmptyJournalText => write!(f, "journal text must not be empty"),
             StoreError::Io(e) => write!(f, "io error: {e}"),
-            StoreError::StatusDeletedForbidden => write!(f, "invalid status for manual change: 'deleted'"),
+            StoreError::StatusDeletedForbidden => {
+                write!(f, "invalid status for manual change: 'deleted'")
+            }
             StoreError::StatusSame(id, st) => write!(f, "task #{id} already has status '{st}'"),
-            StoreError::OwnerRequiredForInProgress => write!(f, "owner is required for in_progress"),
+            StoreError::OwnerRequiredForInProgress => {
+                write!(f, "owner is required for in_progress")
+            }
             StoreError::InvalidAgent(v) => {
-                write!(f, "invalid agent: '{v}' (allowed: 1..64 chars of A-Za-z0-9._-)")
+                write!(
+                    f,
+                    "invalid agent: '{v}' (allowed: 1..64 chars of A-Za-z0-9._-)"
+                )
             }
             StoreError::InvalidStatusForClaim(st) => {
                 write!(f, "invalid status for claim: '{st}' (allowed: pending)")
@@ -384,7 +394,14 @@ pub fn validate_agent(agent: &str) -> Result<()> {
 /// Comment author role must come from the fixed set (bus-spec §2.4).
 pub fn validate_role(role: &str) -> Result<()> {
     const ROLES: [&str; 9] = [
-        "человек", "leader", "manager", "analyst", "designer", "developer", "tester", "agent",
+        "человек",
+        "leader",
+        "manager",
+        "analyst",
+        "designer",
+        "developer",
+        "tester",
+        "agent",
         "system",
     ];
     if ROLES.contains(&role) {
@@ -514,7 +531,10 @@ fn acquire_lock(dir: &Path) -> Result<ProjectLock> {
             {
                 if let Ok(meta) = fs::metadata(&path) {
                     if let Ok(modified) = meta.modified() {
-                        if modified.elapsed().is_ok_and(|age| age > Duration::from_secs(10)) {
+                        if modified
+                            .elapsed()
+                            .is_ok_and(|age| age > Duration::from_secs(10))
+                        {
                             let _ = fs::remove_file(&path);
                             continue;
                         }
@@ -661,8 +681,7 @@ impl Store {
     fn load_tasks(&self, dir: &Path, project: &str) -> Result<TasksFile> {
         let path = dir.join("tasks.json");
         let text = fs::read_to_string(&path).map_err(|e| io_op("read", &path, e))?;
-        let mut data: TasksFile =
-            serde_json::from_str(&text).map_err(|e| corrupt(&path, e))?;
+        let mut data: TasksFile = serde_json::from_str(&text).map_err(|e| corrupt(&path, e))?;
         // The directory name is the truth; the stored `project` is advisory.
         data.project = project.to_string();
         for t in &mut data.tasks {
@@ -813,13 +832,15 @@ impl Store {
                     // In-file duplicates are reported against the line of their FIRST
                     // occurrence (§8.1 п.4) — check them before the project-wide subjects,
                     // because tasks created by this very import are already in `data`.
-                    if let Some((_, line, id)) =
-                        in_file.iter().find(|(s, _, _)| *s == item.subject)
+                    if let Some((_, line, id)) = in_file.iter().find(|(s, _, _)| *s == item.subject)
                     {
                         report.skipped.push(ImportSkip {
                             line: item.line,
                             subject: item.subject.clone(),
-                            target: ImportSkipTarget::EarlierLine { line: *line, id: *id },
+                            target: ImportSkipTarget::EarlierLine {
+                                line: *line,
+                                id: *id,
+                            },
                         });
                         continue;
                     }
@@ -1005,7 +1026,10 @@ impl Store {
 
         // Same status → 400, no mutation
         if original.status == parsed_status {
-            return Err(StoreError::StatusSame(id, parsed_status.as_str().to_string()));
+            return Err(StoreError::StatusSame(
+                id,
+                parsed_status.as_str().to_string(),
+            ));
         }
 
         // →in_progress requires owner (existing or provided)
@@ -1343,8 +1367,7 @@ impl Store {
             });
         }
         let text = fs::read_to_string(&path).map_err(|e| io_op("read", &path, e))?;
-        let mut file: CommentsFile =
-            serde_json::from_str(&text).map_err(|e| corrupt(&path, e))?;
+        let mut file: CommentsFile = serde_json::from_str(&text).map_err(|e| corrupt(&path, e))?;
         file.task_id = task_id;
         Ok(file)
     }
@@ -1664,7 +1687,10 @@ mod tests {
         let (_dir, store) = setup();
         for name in ["", "..", ".", "a/b", "a\\b", "c:d", "x*", "name.", "a b "] {
             assert!(
-                matches!(store.project_create(name), Err(StoreError::InvalidProjectName(_))),
+                matches!(
+                    store.project_create(name),
+                    Err(StoreError::InvalidProjectName(_))
+                ),
                 "name {name:?} should be rejected"
             );
         }
@@ -1728,7 +1754,15 @@ mod tests {
     fn status_rules() {
         let (_dir, store) = setup();
         store.project_create("p").unwrap();
-        for s in ["backlog", "refinement", "pending", "in_progress", "testing", "blocked", "completed"] {
+        for s in [
+            "backlog",
+            "refinement",
+            "pending",
+            "in_progress",
+            "testing",
+            "blocked",
+            "completed",
+        ] {
             let v = store
                 .task_create("p", "t", "", Some(s), None, None, None)
                 .unwrap();
@@ -1746,7 +1780,10 @@ mod tests {
             "invalid status: 'done' (allowed: backlog, refinement, pending, in_progress, testing, blocked, completed, deleted)"
         );
         assert_eq!(
-            store.task_create("p", "  ", "", None, None, None, None).unwrap_err().to_string(),
+            store
+                .task_create("p", "  ", "", None, None, None, None)
+                .unwrap_err()
+                .to_string(),
             "task subject must not be empty"
         );
     }
@@ -1795,7 +1832,10 @@ mod tests {
         store
             .task_update("p", 1, None, None, None, Some("deleted"), None, None, None)
             .unwrap();
-        assert_eq!(store.task_get("p", 2).unwrap().task.blocked_by, Vec::<u64>::new());
+        assert_eq!(
+            store.task_get("p", 2).unwrap().task.blocked_by,
+            Vec::<u64>::new()
+        );
         // deleted hidden by default, visible via task_get and explicit filter
         let list = store.task_list("p", None, None, None).unwrap();
         assert_eq!(list.len(), 1);
@@ -1829,21 +1869,45 @@ mod tests {
         // no-op: updated_at unchanged, file bytes unchanged
         let before = fs::read(_dir.path().join("p/tasks.json")).unwrap();
         let ts_before = store.task_get("p", 1).unwrap().task.updated_at;
-        let v = store.task_update("p", 1, None, None, None, None, None, None, None).unwrap();
+        let v = store
+            .task_update("p", 1, None, None, None, None, None, None, None)
+            .unwrap();
         assert_eq!(v.task.updated_at, ts_before);
         assert_eq!(fs::read(_dir.path().join("p/tasks.json")).unwrap(), before);
         // missing task
         assert_eq!(
-            store.task_update("p", 42, Some("x"), None, None, None, None, None, None).unwrap_err().to_string(),
+            store
+                .task_update("p", 42, Some("x"), None, None, None, None, None, None)
+                .unwrap_err()
+                .to_string(),
             "task not found: #42 in project 'p'"
         );
         // owner filter
         store
-            .task_update("p", 1, None, None, None, None, None, Some(Some("dev".into())), None)
+            .task_update(
+                "p",
+                1,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(Some("dev".into())),
+                None,
+            )
             .unwrap();
         create_task(&store, "p", "other");
-        assert_eq!(store.task_list("p", None, Some("dev"), None).unwrap().len(), 1);
-        assert_eq!(store.task_list("p", None, Some("nobody"), None).unwrap().len(), 0);
+        assert_eq!(
+            store.task_list("p", None, Some("dev"), None).unwrap().len(),
+            1
+        );
+        assert_eq!(
+            store
+                .task_list("p", None, Some("nobody"), None)
+                .unwrap()
+                .len(),
+            0
+        );
     }
 
     #[test]
@@ -1851,8 +1915,12 @@ mod tests {
         let (dir, store) = setup();
         store.project_create("p").unwrap();
         assert!(store.journal_read("p", None).unwrap().is_empty());
-        store.journal_append("p", "первая запись", Some("analyst")).unwrap();
-        store.journal_append("p", "многострочная\nвторая строка", None).unwrap();
+        store
+            .journal_append("p", "первая запись", Some("analyst"))
+            .unwrap();
+        store
+            .journal_append("p", "многострочная\nвторая строка", None)
+            .unwrap();
         store.journal_append("p", "третья", Some("dev")).unwrap();
         let all = store.journal_read("p", None).unwrap();
         assert_eq!(all.len(), 3);
@@ -1899,7 +1967,15 @@ mod tests {
         let (dir, store) = setup();
         store.project_create("p").unwrap();
         store
-            .task_create("p", "Задача", "описание", Some("in_progress"), None, Some("dev".into()), None)
+            .task_create(
+                "p",
+                "Задача",
+                "описание",
+                Some("in_progress"),
+                None,
+                Some("dev".into()),
+                None,
+            )
             .unwrap();
         store.journal_append("p", "запись", None).unwrap();
         let reopened = Store::new(dir.path());
@@ -1920,7 +1996,9 @@ mod tests {
     fn file_format_lf_indent_no_bom() {
         let (dir, store) = setup();
         store.project_create("p").unwrap();
-        store.task_create("p", "Кириллица", "", None, None, None, None).unwrap();
+        store
+            .task_create("p", "Кириллица", "", None, None, None, None)
+            .unwrap();
         let bytes = fs::read(dir.path().join("p/tasks.json")).unwrap();
         assert_ne!(&bytes[..3], b"\xef\xbb\xbf");
         let text = String::from_utf8(bytes).unwrap();
@@ -1965,10 +2043,15 @@ mod tests {
         // a fresh foreign lock makes writes time out with the exact message
         let lock = dir.path().join("p/tasks.json.lock");
         fs::write(&lock, "pid=99999 time=now").unwrap();
-        let err = store.task_create("p", "x", "", None, None, None, None).unwrap_err();
+        let err = store
+            .task_create("p", "x", "", None, None, None, None)
+            .unwrap_err();
         assert_eq!(
             err.to_string(),
-            format!("storage busy: lock timeout in {}\\", dir.path().join("p").display())
+            format!(
+                "storage busy: lock timeout in {}\\",
+                dir.path().join("p").display()
+            )
         );
         fs::remove_file(&lock).unwrap();
     }
@@ -2024,7 +2107,17 @@ mod tests {
             .unwrap();
         assert_eq!(v.task.status, Status::Testing);
         let v = store
-            .task_update("p", 2, None, None, None, Some("completed"), None, None, None)
+            .task_update(
+                "p",
+                2,
+                None,
+                None,
+                None,
+                Some("completed"),
+                None,
+                None,
+                None,
+            )
             .unwrap();
         assert_eq!(v.task.status, Status::Completed);
         // list filter
@@ -2110,12 +2203,22 @@ mod tests {
         );
         // combined with status and owner filters (AND)
         assert_eq!(
-            ids(store.task_list("p", Some("pending"), Some("dev"), Some("high")).unwrap()),
+            ids(store
+                .task_list("p", Some("pending"), Some("dev"), Some("high"))
+                .unwrap()),
             [1]
         );
-        assert!(store.task_list("p", None, None, Some("critical")).unwrap().is_empty());
+        assert!(
+            store
+                .task_list("p", None, None, Some("critical"))
+                .unwrap()
+                .is_empty()
+        );
         assert_eq!(
-            store.task_list("p", None, None, Some("urgent")).unwrap_err().to_string(),
+            store
+                .task_list("p", None, None, Some("urgent"))
+                .unwrap_err()
+                .to_string(),
             "invalid priority: 'urgent' (allowed: low, medium, high, critical)"
         );
     }
@@ -2135,7 +2238,13 @@ mod tests {
         .unwrap();
         let v = store.task_get("p", 1).unwrap();
         assert_eq!(v.task.priority, Priority::Medium);
-        assert_eq!(store.task_list("p", None, None, Some("medium")).unwrap().len(), 1);
+        assert_eq!(
+            store
+                .task_list("p", None, None, Some("medium"))
+                .unwrap()
+                .len(),
+            1
+        );
         // a write persists the field explicitly; reopen reads it back
         store
             .task_update("p", 1, None, None, None, None, Some("high"), None, None)
@@ -2143,7 +2252,10 @@ mod tests {
         let text = fs::read_to_string(dir.path().join("p/tasks.json")).unwrap();
         assert!(text.contains("\"priority\": \"high\""));
         let reopened = Store::new(dir.path());
-        assert_eq!(reopened.task_get("p", 1).unwrap().task.priority, Priority::High);
+        assert_eq!(
+            reopened.task_get("p", 1).unwrap().task.priority,
+            Priority::High
+        );
     }
 
     #[test]
@@ -2170,10 +2282,23 @@ mod tests {
         // now() has second resolution — cross a second boundary to assert the bump
         std::thread::sleep(std::time::Duration::from_millis(1100));
         let v = store
-            .task_update("p", 1, None, None, Some("итог: src/store.rs, cargo test"), None, None, None, None)
+            .task_update(
+                "p",
+                1,
+                None,
+                None,
+                Some("итог: src/store.rs, cargo test"),
+                None,
+                None,
+                None,
+                None,
+            )
             .unwrap();
         assert_eq!(v.task.result, "итог: src/store.rs, cargo test");
-        assert!(v.task.updated_at > before, "updated_at must bump on result change");
+        assert!(
+            v.task.updated_at > before,
+            "updated_at must bump on result change"
+        );
         let text = fs::read_to_string(&path).unwrap();
         assert!(text.contains("\"result\": \"итог: src/store.rs, cargo test\""));
         let reopened = Store::new(_dir.path());
@@ -2350,7 +2475,10 @@ mod tests {
         // set → true; updated_at bumps (now() has second resolution)
         let v = store.task_set_human_accepted("p", 1, true).unwrap();
         assert!(v.task.human_accepted);
-        assert!(v.task.updated_at > ts0, "updated_at must bump on real change");
+        assert!(
+            v.task.updated_at > ts0,
+            "updated_at must bump on real change"
+        );
         let ts1 = v.task.updated_at.clone();
         let bytes1 = fs::read(&path).unwrap();
         // persisted
@@ -2408,12 +2536,32 @@ mod tests {
         assert!(v.task.human_accepted);
         // explicit same status is not a transition: no reset
         let v = store
-            .task_update("p", 1, None, None, None, Some("completed"), None, None, None)
+            .task_update(
+                "p",
+                1,
+                None,
+                None,
+                None,
+                Some("completed"),
+                None,
+                None,
+                None,
+            )
             .unwrap();
         assert!(v.task.human_accepted);
         // completed → in_progress resets and persists
         let v = store
-            .task_update("p", 1, None, None, None, Some("in_progress"), None, None, None)
+            .task_update(
+                "p",
+                1,
+                None,
+                None,
+                None,
+                Some("in_progress"),
+                None,
+                None,
+                None,
+            )
             .unwrap();
         assert!(!v.task.human_accepted);
         assert_eq!(v.task.status, Status::InProgress);
@@ -2426,7 +2574,17 @@ mod tests {
         );
         // completed → deleted resets too
         store
-            .task_update("p", 1, None, None, None, Some("completed"), None, None, None)
+            .task_update(
+                "p",
+                1,
+                None,
+                None,
+                None,
+                Some("completed"),
+                None,
+                None,
+                None,
+            )
             .unwrap();
         store.task_set_human_accepted("p", 1, true).unwrap();
         let v = store
@@ -2450,7 +2608,15 @@ mod tests {
         let (_dir, store) = setup();
         store.project_create("p").unwrap();
         let r = store
-            .task_import("p", &items("- Первая\n    Описание\n- Вторая\n"), None, None, Some("dev"), true, false)
+            .task_import(
+                "p",
+                &items("- Первая\n    Описание\n- Вторая\n"),
+                None,
+                None,
+                Some("dev"),
+                true,
+                false,
+            )
             .unwrap();
         assert_eq!(r.created.len(), 2);
         assert!(r.skipped.is_empty());
@@ -2475,7 +2641,15 @@ mod tests {
         create_task(&store, "p", "one");
         create_task(&store, "p", "two");
         let r = store
-            .task_import("p", &items("- three\n- four\n"), None, None, None, true, false)
+            .task_import(
+                "p",
+                &items("- three\n- four\n"),
+                None,
+                None,
+                None,
+                true,
+                false,
+            )
             .unwrap();
         assert_eq!((r.first_id(), r.last_id()), (Some(3), Some(4)));
     }
@@ -2486,7 +2660,15 @@ mod tests {
         store.project_create("p").unwrap();
         create_task(&store, "p", "Уже есть");
         let r = store
-            .task_import("p", &items("- Уже есть\n- Новая\n- Новая\n"), None, None, None, true, false)
+            .task_import(
+                "p",
+                &items("- Уже есть\n- Новая\n- Новая\n"),
+                None,
+                None,
+                None,
+                true,
+                false,
+            )
             .unwrap();
         assert_eq!(r.created.len(), 1);
         assert_eq!(r.created[0].task.subject, "Новая");
@@ -2508,7 +2690,15 @@ mod tests {
         let (_dir, store) = setup();
         store.project_create("p").unwrap();
         let r = store
-            .task_import("p", &items("- Одна\n- Одна\n"), None, None, None, false, false)
+            .task_import(
+                "p",
+                &items("- Одна\n- Одна\n"),
+                None,
+                None,
+                None,
+                false,
+                false,
+            )
             .unwrap();
         assert_eq!(r.created.len(), 2);
         assert!(r.skipped.is_empty());
@@ -2522,11 +2712,23 @@ mod tests {
         let journal = dir.path().join("p").join("JOURNAL.md");
         assert!(!journal.exists());
         let r = store
-            .task_import("p", &items("- Проба\n"), None, None, Some("dev"), true, true)
+            .task_import(
+                "p",
+                &items("- Проба\n"),
+                None,
+                None,
+                Some("dev"),
+                true,
+                true,
+            )
             .unwrap();
         assert_eq!(r.created.len(), 1);
         assert_eq!(r.created[0].task.id, 1, "dry-run показывает те же id");
-        assert_eq!(tasks_bytes(&dir, "p"), before, "tasks.json байт-в-байт прежний");
+        assert_eq!(
+            tasks_bytes(&dir, "p"),
+            before,
+            "tasks.json байт-в-байт прежний"
+        );
         assert!(!journal.exists(), "dry-run не пишет журнал");
         assert!(store.task_list("p", None, None, None).unwrap().is_empty());
     }
@@ -2554,7 +2756,10 @@ mod tests {
             .task_import("nope", &items("- x\n"), None, None, None, true, false)
             .unwrap_err();
         assert!(matches!(err, StoreError::ProjectNotFound { .. }), "{err}");
-        assert!(!dir.path().join("nope").exists(), "§8.1 п.5: каталог не создаётся");
+        assert!(
+            !dir.path().join("nope").exists(),
+            "§8.1 п.5: каталог не создаётся"
+        );
     }
 
     #[test]
@@ -2562,12 +2767,24 @@ mod tests {
         let (_dir, store) = setup();
         store.project_create("p").unwrap();
         store
-            .task_import("p", &items("- a\n- b\n- a\n"), None, None, Some("developer2"), true, false)
+            .task_import(
+                "p",
+                &items("- a\n- b\n- a\n"),
+                None,
+                None,
+                Some("developer2"),
+                true,
+                false,
+            )
             .unwrap();
         let entries = store.journal_read("p", None).unwrap();
         assert_eq!(entries.len(), 1, "P13: одна запись на импорт");
         assert_eq!(entries[0].author.as_deref(), Some("developer2"));
-        assert!(entries[0].text.contains("created 2 task(s) (#1–#2)"), "{}", entries[0].text);
+        assert!(
+            entries[0].text.contains("created 2 task(s) (#1–#2)"),
+            "{}",
+            entries[0].text
+        );
         assert!(entries[0].text.contains("skipped 1"), "{}", entries[0].text);
     }
 
@@ -2576,12 +2793,28 @@ mod tests {
         let (_dir, store) = setup();
         store.project_create("p").unwrap();
         let r = store
-            .task_import("p", &items("- x\n"), Some("pending"), Some("developer2".to_string()), None, true, false)
+            .task_import(
+                "p",
+                &items("- x\n"),
+                Some("pending"),
+                Some("developer2".to_string()),
+                None,
+                true,
+                false,
+            )
             .unwrap();
         assert_eq!(r.created[0].task.status, Status::Pending);
         assert_eq!(r.created[0].task.owner.as_deref(), Some("developer2"));
         let err = store
-            .task_import("p", &items("- y\n"), Some("deleted"), None, None, true, false)
+            .task_import(
+                "p",
+                &items("- y\n"),
+                Some("deleted"),
+                None,
+                None,
+                true,
+                false,
+            )
             .unwrap_err();
         assert!(matches!(err, StoreError::DeletedOnCreate), "{err}");
         let err = store
@@ -2646,9 +2879,13 @@ mod tests {
         let a = chrono::DateTime::parse_from_rfc3339(v.task.claimed_at.as_ref().unwrap()).unwrap();
         let b = chrono::DateTime::parse_from_rfc3339(v.task.lease_until.as_ref().unwrap()).unwrap();
         assert_eq!((b - a).num_seconds(), 120);
-        let err = store.task_claim("p", 1, "dev-a", false, Some(5)).unwrap_err();
+        let err = store
+            .task_claim("p", 1, "dev-a", false, Some(5))
+            .unwrap_err();
         assert_eq!(err.to_string(), "invalid lease_ttl: 5 (allowed: 60..86400)");
-        let err = store.task_claim("p", 1, "dev-a", false, Some(86_401)).unwrap_err();
+        let err = store
+            .task_claim("p", 1, "dev-a", false, Some(86_401))
+            .unwrap_err();
         assert!(matches!(err, StoreError::InvalidLeaseTtl(86_401)), "{err}");
         assert_eq!(MIN_LEASE_TTL_SECS, 60);
         assert_eq!(MAX_LEASE_TTL_SECS, 86_400);
@@ -2703,7 +2940,9 @@ mod tests {
         }
         let err = store.task_claim("p", 99, "dev-a", false, None).unwrap_err();
         assert_eq!(err.to_string(), "task not found: #99 in project 'p'");
-        let err = store.task_claim("ghost", 1, "dev-a", false, None).unwrap_err();
+        let err = store
+            .task_claim("ghost", 1, "dev-a", false, None)
+            .unwrap_err();
         assert!(matches!(err, StoreError::ProjectNotFound { .. }), "{err}");
     }
 
@@ -2711,17 +2950,38 @@ mod tests {
     fn claim_require_owner_rules() {
         let (_dir, store) = bus_setup();
         store
-            .task_create("p", "назначена", "", None, None, Some("dev-b".to_string()), None)
+            .task_create(
+                "p",
+                "назначена",
+                "",
+                None,
+                None,
+                Some("dev-b".to_string()),
+                None,
+            )
             .unwrap();
         let err = store.task_claim("p", 1, "dev-a", true, None).unwrap_err();
-        assert_eq!(err.to_string(), "task #1 is assigned to 'dev-b', not 'dev-a'");
+        assert_eq!(
+            err.to_string(),
+            "task #1 is assigned to 'dev-b', not 'dev-a'"
+        );
         let v = store.task_claim("p", 1, "dev-b", true, None).unwrap();
         assert_eq!(v.task.claimed_by.as_deref(), Some("dev-b"));
         assert_eq!(v.task.owner.as_deref(), Some("dev-b"), "owner сохраняется");
         // require_owner=false: owner остаётся, захват разрешён (§3.1 строка 3)
         create_task(&store, "p", "вторая");
         store
-            .task_update("p", 2, None, None, None, None, None, Some(Some("dev-c".into())), None)
+            .task_update(
+                "p",
+                2,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(Some("dev-c".into())),
+                None,
+            )
             .unwrap();
         let v = store.task_claim("p", 2, "dev-a", false, None).unwrap();
         assert_eq!(v.task.owner.as_deref(), Some("dev-c"));
@@ -2738,8 +2998,13 @@ mod tests {
         assert!(v.task.owner.is_none());
         // а ручной UI-маршрут правило сохраняет
         create_task(&store, "p", "вторая");
-        let err = store.task_set_status("p", 2, "in_progress", None).unwrap_err();
-        assert!(matches!(err, StoreError::OwnerRequiredForInProgress), "{err}");
+        let err = store
+            .task_set_status("p", 2, "in_progress", None)
+            .unwrap_err();
+        assert!(
+            matches!(err, StoreError::OwnerRequiredForInProgress),
+            "{err}"
+        );
     }
 
     #[test]
@@ -2789,14 +3054,23 @@ mod tests {
         create_task(&store, "p", "вторая");
         store.task_claim("p", 2, "dev-a", false, None).unwrap();
         store.task_release("p", 2, "dev-a", false).unwrap();
-        assert!(store.comments_read("p", 2, None).unwrap().comments.is_empty());
+        assert!(
+            store
+                .comments_read("p", 2, None)
+                .unwrap()
+                .comments
+                .is_empty()
+        );
     }
 
     #[test]
     fn lease_expiry_compare_is_lexicographic_and_conservative() {
         let t = task_with_lease(Some("2026-01-01T00:10:00Z"));
         assert!(lease_expired(&t, "2026-01-01T00:10:01Z"));
-        assert!(lease_expired(&t, "2026-01-01T00:10:00Z"), "граница включительно");
+        assert!(
+            lease_expired(&t, "2026-01-01T00:10:00Z"),
+            "граница включительно"
+        );
         assert!(!lease_expired(&t, "2026-01-01T00:09:59Z"));
         let none = task_with_lease(None);
         assert!(
@@ -2808,41 +3082,93 @@ mod tests {
     #[test]
     fn next_orders_by_priority_then_id_and_skips_claimed_blocked_foreign() {
         let (_dir, store) = bus_setup();
-        store.task_create("p", "low", "", None, Some("low"), None, None).unwrap();
-        store.task_create("p", "high", "", None, Some("high"), None, None).unwrap();
-        store.task_create("p", "blocked", "", None, None, None, Some(vec![1])).unwrap();
         store
-            .task_create("p", "чужая", "", None, None, Some("dev-b".to_string()), None)
+            .task_create("p", "low", "", None, Some("low"), None, None)
+            .unwrap();
+        store
+            .task_create("p", "high", "", None, Some("high"), None, None)
+            .unwrap();
+        store
+            .task_create("p", "blocked", "", None, None, None, Some(vec![1]))
+            .unwrap();
+        store
+            .task_create(
+                "p",
+                "чужая",
+                "",
+                None,
+                None,
+                Some("dev-b".to_string()),
+                None,
+            )
             .unwrap();
         store
             .task_create("p", "backlog", "", Some("backlog"), None, None, None)
             .unwrap();
         assert_eq!(
-            store.task_next("p", "dev-a", None, false).unwrap().unwrap().task.id,
+            store
+                .task_next("p", "dev-a", None, false)
+                .unwrap()
+                .unwrap()
+                .task
+                .id,
             2,
             "сначала high"
         );
         store.task_claim("p", 2, "dev-a", false, None).unwrap();
         assert_eq!(
-            store.task_next("p", "dev-a", None, false).unwrap().unwrap().task.id,
+            store
+                .task_next("p", "dev-a", None, false)
+                .unwrap()
+                .unwrap()
+                .task
+                .id,
             4,
             "захваченная #2 и заблокированная #3 пропускаются; medium #4 раньше low #1"
         );
         assert_eq!(
-            store.task_next("p", "dev-b", None, true).unwrap().unwrap().task.id,
+            store
+                .task_next("p", "dev-b", None, true)
+                .unwrap()
+                .unwrap()
+                .task
+                .id,
             4,
             "require_owner: своя #4"
         );
         assert_eq!(
-            store.task_next("p", "dev-a", None, true).unwrap().unwrap().task.id,
+            store
+                .task_next("p", "dev-a", None, true)
+                .unwrap()
+                .unwrap()
+                .task
+                .id,
             1,
             "require_owner: задача без owner доступна"
         );
         // после completed у блокатора #3 становится доступной (medium, id 3 < 4)
         store
-            .task_update("p", 1, None, None, None, Some("completed"), None, None, None)
+            .task_update(
+                "p",
+                1,
+                None,
+                None,
+                None,
+                Some("completed"),
+                None,
+                None,
+                None,
+            )
             .unwrap();
-        assert_eq!(store.task_next("p", "dev-a", None, false).unwrap().unwrap().task.id, 3);
+        assert_eq!(
+            store
+                .task_next("p", "dev-a", None, false)
+                .unwrap()
+                .unwrap()
+                .task
+                .id,
+            3
+        );
         // deleted у блокатора тоже разблокирует (§3.3)
         store
             .task_update("p", 3, None, None, None, Some("deleted"), None, None, None)
@@ -2852,7 +3178,12 @@ mod tests {
             "с require_owner чужая #4 не выдаётся — работы нет (None, не ошибка)"
         );
         assert_eq!(
-            store.task_next("p", "dev-a", None, false).unwrap().unwrap().task.id,
+            store
+                .task_next("p", "dev-a", None, false)
+                .unwrap()
+                .unwrap()
+                .task
+                .id,
             4,
             "Д13: без require_owner claim свободный — чужая задача видна"
         );
@@ -2861,13 +3192,30 @@ mod tests {
     #[test]
     fn next_returns_none_when_there_is_no_work() {
         let (_dir, store) = bus_setup();
-        assert!(store.task_next("p", "dev-a", None, false).unwrap().is_none());
+        assert!(
+            store
+                .task_next("p", "dev-a", None, false)
+                .unwrap()
+                .is_none()
+        );
         create_task(&store, "p", "работа");
         store.task_claim("p", 1, "dev-a", false, None).unwrap();
-        assert!(store.task_next("p", "dev-b", None, false).unwrap().is_none());
+        assert!(
+            store
+                .task_next("p", "dev-b", None, false)
+                .unwrap()
+                .is_none()
+        );
         // role — только подсказка: результат не меняется
-        assert!(store.task_next("p", "dev-b", Some("developer"), false).unwrap().is_none());
-        let err = store.task_next("p", "не валидный!", None, false).unwrap_err();
+        assert!(
+            store
+                .task_next("p", "dev-b", Some("developer"), false)
+                .unwrap()
+                .is_none()
+        );
+        let err = store
+            .task_next("p", "не валидный!", None, false)
+            .unwrap_err();
         assert!(matches!(err, StoreError::InvalidAgent(_)), "{err}");
     }
 
@@ -2877,14 +3225,42 @@ mod tests {
         create_task(&store, "p", "работа");
         store.task_claim("p", 1, "dev-a", false, None).unwrap();
         let v = store
-            .task_update("p", 1, Some("новая формулировка"), None, None, None, None, None, None)
+            .task_update(
+                "p",
+                1,
+                Some("новая формулировка"),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
             .unwrap();
-        assert_eq!(v.task.claimed_by.as_deref(), Some("dev-a"), "§12.2: update не трогает claim");
+        assert_eq!(
+            v.task.claimed_by.as_deref(),
+            Some("dev-a"),
+            "§12.2: update не трогает claim"
+        );
         assert!(v.task.lease_until.is_some());
         let v = store
-            .task_update("p", 1, None, None, None, Some("completed"), None, None, None)
+            .task_update(
+                "p",
+                1,
+                None,
+                None,
+                None,
+                Some("completed"),
+                None,
+                None,
+                None,
+            )
             .unwrap();
-        assert!(v.task.claimed_by.is_none() && v.task.claimed_at.is_none() && v.task.lease_until.is_none());
+        assert!(
+            v.task.claimed_by.is_none()
+                && v.task.claimed_at.is_none()
+                && v.task.lease_until.is_none()
+        );
         // то же через UI-маршрут ручной смены статуса
         create_task(&store, "p", "вторая");
         store.task_claim("p", 2, "dev-a", false, None).unwrap();
@@ -2906,19 +3282,47 @@ mod tests {
         }
         fs::write(&path, serde_json::to_string_pretty(&v).unwrap() + "\n").unwrap();
         let got = store.task_get("p", 1).unwrap();
-        assert!(got.task.claimed_by.is_none() && got.task.lease_until.is_none(), "AC 5: старый файл читается");
+        assert!(
+            got.task.claimed_by.is_none() && got.task.lease_until.is_none(),
+            "AC 5: старый файл читается"
+        );
         store
-            .task_update("p", 1, Some("обновлено"), None, None, None, None, None, None)
+            .task_update(
+                "p",
+                1,
+                Some("обновлено"),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
             .unwrap();
         let raw = fs::read_to_string(&path).unwrap();
-        assert!(raw.contains("\"claimed_by\": null"), "ключи пишутся как null: {raw}");
+        assert!(
+            raw.contains("\"claimed_by\": null"),
+            "ключи пишутся как null: {raw}"
+        );
         // §2.3 key order: ищем каждый следующий ключ ПОСЛЕ предыдущего (в файле есть
         // ещё и верхнеуровневые "project"/"next_id", поэтому сквозной поиск обязателен).
         let mut pos = 0usize;
         for key in [
-            "id", "project", "subject", "description", "result", "status", "priority",
-            "human_accepted", "owner", "claimed_by", "claimed_at", "lease_until", "blocked_by",
-            "created_at", "updated_at",
+            "id",
+            "project",
+            "subject",
+            "description",
+            "result",
+            "status",
+            "priority",
+            "human_accepted",
+            "owner",
+            "claimed_by",
+            "claimed_at",
+            "lease_until",
+            "blocked_by",
+            "created_at",
+            "updated_at",
         ] {
             let needle = format!("\"{key}\":");
             let found = raw[pos..].find(&needle);
@@ -2939,10 +3343,18 @@ mod tests {
             v["tasks"][0].as_object_mut().unwrap().remove(k);
         }
         fs::write(&path, serde_json::to_string_pretty(&v).unwrap() + "\n").unwrap();
-        assert_eq!(store.task_list("p", None, None, None).unwrap().len(), 2, "R5: смешанный файл читается");
+        assert_eq!(
+            store.task_list("p", None, None, None).unwrap().len(),
+            2,
+            "R5: смешанный файл читается"
+        );
         store.task_claim("p", 1, "dev-a", false, None).unwrap();
         let raw = fs::read_to_string(&path).unwrap();
-        assert_eq!(raw.matches("\"lease_until\":").count(), 2, "после записи ключи у всех задач");
+        assert_eq!(
+            raw.matches("\"lease_until\":").count(),
+            2,
+            "после записи ключи у всех задач"
+        );
     }
 
     #[test]
@@ -2963,15 +3375,29 @@ mod tests {
             .filter_map(|r| r.as_ref().err())
             .map(|e| e.to_string())
             .collect();
-        assert_eq!(winners.len(), 1, "ровно один успех: {winners:?} / {losers:?}");
+        assert_eq!(
+            winners.len(),
+            1,
+            "ровно один успех: {winners:?} / {losers:?}"
+        );
         assert_eq!(losers.len(), 1);
-        assert_eq!(losers[0], format!("task #1 already claimed by '{}'", winners[0]));
+        assert_eq!(
+            losers[0],
+            format!("task #1 already claimed by '{}'", winners[0])
+        );
         let listed = store.task_list("p", None, None, None).unwrap();
         assert_eq!(listed.len(), 1, "tasks.json валиден и задача одна");
         assert_eq!(listed[0].task.status, Status::InProgress);
-        assert_eq!(listed[0].task.claimed_by.as_deref(), Some(winners[0].as_str()));
+        assert_eq!(
+            listed[0].task.claimed_by.as_deref(),
+            Some(winners[0].as_str())
+        );
         let raw = fs::read_to_string(dir.path().join("p").join("tasks.json")).unwrap();
-        assert_eq!(raw.matches("\"claimed_by\":").count(), 1, "одна запись в файле");
+        assert_eq!(
+            raw.matches("\"claimed_by\":").count(),
+            1,
+            "одна запись в файле"
+        );
     }
 
     // ---- T6 (#50): истечение lease, перезахват брошенной задачи, heartbeat ----
@@ -2998,7 +3424,12 @@ mod tests {
         create_task(&store, "p", "брошенная");
         store.task_claim("p", 1, "dev-a", false, None).unwrap();
         // AC3: lease живой — задача недоступна другому агенту
-        assert!(store.task_next("p", "dev-b", None, false).unwrap().is_none());
+        assert!(
+            store
+                .task_next("p", "dev-b", None, false)
+                .unwrap()
+                .is_none()
+        );
         // AC2: lease истёк — задача снова в пуле (next ничего не пишет)
         expire_claim(&dir, 1);
         let v = store
@@ -3006,7 +3437,11 @@ mod tests {
             .unwrap()
             .expect("брошенная задача доступна");
         assert_eq!(v.task.id, 1);
-        assert_eq!(v.task.claimed_by.as_deref(), Some("dev-a"), "next read-only");
+        assert_eq!(
+            v.task.claimed_by.as_deref(),
+            Some("dev-a"),
+            "next read-only"
+        );
     }
 
     #[test]
@@ -3015,15 +3450,30 @@ mod tests {
         create_task(&store, "p", "работа");
         store.task_claim("p", 1, "dev-a", false, None).unwrap();
         store
-            .task_update("p", 1, None, None, Some("результат dev-a"), None, None, None, None)
+            .task_update(
+                "p",
+                1,
+                None,
+                None,
+                Some("результат dev-a"),
+                None,
+                None,
+                None,
+                None,
+            )
             .unwrap();
-        store.comment_add("p", 1, "dev-a", "developer", "взял в работу").unwrap();
+        store
+            .comment_add("p", 1, "dev-a", "developer", "взял в работу")
+            .unwrap();
         expire_claim(&dir, 1);
         // AC6: перезахват истёкшего lease другим агентом
         let v = store.task_claim("p", 1, "dev-b", false, None).unwrap();
         assert_eq!(v.task.claimed_by.as_deref(), Some("dev-b"));
         assert_eq!(v.task.status, Status::InProgress);
-        assert_eq!(v.task.result, "результат dev-a", "данные задачи не потеряны");
+        assert_eq!(
+            v.task.result, "результат dev-a",
+            "данные задачи не потеряны"
+        );
         let comments = store.comments_read("p", 1, None).unwrap();
         assert_eq!(comments.comments.len(), 2, "старый коммент + системный");
         assert_eq!(comments.comments[0].text, "взял в работу");
@@ -3046,7 +3496,13 @@ mod tests {
             v.task.lease_until.as_deref().unwrap() > "2026-01-01T00:10:00Z",
             "lease обновлён"
         );
-        assert!(store.comments_read("p", 1, None).unwrap().comments.is_empty());
+        assert!(
+            store
+                .comments_read("p", 1, None)
+                .unwrap()
+                .comments
+                .is_empty()
+        );
     }
 
     #[test]
@@ -3062,7 +3518,10 @@ mod tests {
         let lease = chrono::DateTime::parse_from_rfc3339(&after).unwrap();
         let updated = chrono::DateTime::parse_from_rfc3339(&hb.task.updated_at).unwrap();
         assert_eq!((lease - updated).num_seconds(), 600);
-        assert_eq!(hb.task.claimed_at, claimed.task.claimed_at, "claimed_at не двигается");
+        assert_eq!(
+            hb.task.claimed_at, claimed.task.claimed_at,
+            "claimed_at не двигается"
+        );
         assert_eq!(hb.task.claimed_by.as_deref(), Some("dev-a"));
         assert_eq!(hb.task.status, Status::InProgress);
     }
@@ -3089,27 +3548,52 @@ mod tests {
     // ---- v0.5 шина (#47): комментарии (append-only, отдельный файл на задачу) ----
 
     fn comments_file(dir: &TempDir, project: &str, task_id: u64) -> PathBuf {
-        dir.path().join(project).join("comments").join(format!("{task_id}.json"))
+        dir.path()
+            .join(project)
+            .join("comments")
+            .join(format!("{task_id}.json"))
     }
 
     #[test]
     fn comment_add_validates_role_author_and_text_without_creating_a_file() {
         let (dir, store) = bus_setup();
         create_task(&store, "p", "задача");
-        let err = store.comment_add("p", 1, "developer2", "Dev", "текст").unwrap_err();
+        let err = store
+            .comment_add("p", 1, "developer2", "Dev", "текст")
+            .unwrap_err();
         assert_eq!(
             err.to_string(),
             "invalid role: 'Dev' (allowed: человек, leader, manager, analyst, designer, developer, tester, agent, system)"
         );
-        assert!(!comments_file(&dir, "p", 1).exists(), "AC 2: файл не создан");
-        let err = store.comment_add("p", 1, "developer2", "developer", "   ").unwrap_err();
+        assert!(
+            !comments_file(&dir, "p", 1).exists(),
+            "AC 2: файл не создан"
+        );
+        let err = store
+            .comment_add("p", 1, "developer2", "developer", "   ")
+            .unwrap_err();
         assert_eq!(err.to_string(), "comment text must not be empty");
-        let err = store.comment_add("p", 1, "  ", "developer", "текст").unwrap_err();
+        let err = store
+            .comment_add("p", 1, "  ", "developer", "текст")
+            .unwrap_err();
         assert_eq!(err.to_string(), "comment author must not be empty");
         assert!(!comments_file(&dir, "p", 1).exists());
-        assert!(!dir.path().join("p").join("comments").exists(), "каталог не создаётся при отказе");
+        assert!(
+            !dir.path().join("p").join("comments").exists(),
+            "каталог не создаётся при отказе"
+        );
         // все девять ролей набора §2.4 принимаются
-        for role in ["человек", "leader", "manager", "analyst", "designer", "developer", "tester", "agent", "system"] {
+        for role in [
+            "человек",
+            "leader",
+            "manager",
+            "analyst",
+            "designer",
+            "developer",
+            "tester",
+            "agent",
+            "system",
+        ] {
             assert!(validate_role(role).is_ok(), "{role}");
         }
     }
@@ -3117,7 +3601,9 @@ mod tests {
     #[test]
     fn comment_add_requires_an_existing_task() {
         let (dir, store) = bus_setup();
-        let err = store.comment_add("p", 42, "developer2", "developer", "текст").unwrap_err();
+        let err = store
+            .comment_add("p", 42, "developer2", "developer", "текст")
+            .unwrap_err();
         assert_eq!(err.to_string(), "task not found: #42 in project 'p'");
         assert!(!comments_file(&dir, "p", 42).exists());
         let err = store.comments_read("ghost", 1, None).unwrap_err();
@@ -3130,7 +3616,10 @@ mod tests {
         create_task(&store, "p", "задача");
         let v = store.comments_read("p", 1, None).unwrap();
         assert_eq!(v.task_id, 1);
-        assert!(v.comments.is_empty(), "§6.1: нет файла = пустой список, не ошибка");
+        assert!(
+            v.comments.is_empty(),
+            "§6.1: нет файла = пустой список, не ошибка"
+        );
     }
 
     #[test]
@@ -3139,19 +3628,32 @@ mod tests {
         create_task(&store, "p", "задача");
         for i in 1..=3 {
             let c = store
-                .comment_add("p", 1, "developer2", "developer", &format!("комментарий {i}"))
+                .comment_add(
+                    "p",
+                    1,
+                    "developer2",
+                    "developer",
+                    &format!("комментарий {i}"),
+                )
                 .unwrap();
             assert_eq!(c.id, i as u64, "id монотонны из next_id");
         }
         let v = store.comments_read("p", 1, None).unwrap();
         assert_eq!(v.comments.len(), 3);
         assert_eq!(
-            v.comments.iter().map(|c| c.text.as_str()).collect::<Vec<_>>(),
+            v.comments
+                .iter()
+                .map(|c| c.text.as_str())
+                .collect::<Vec<_>>(),
             ["комментарий 1", "комментарий 2", "комментарий 3"],
             "AC 4: порядок добавления"
         );
         let last2 = store.comments_read("p", 1, Some(2)).unwrap();
-        assert_eq!(last2.comments.iter().map(|c| c.id).collect::<Vec<_>>(), [2, 3], "limit = последние N");
+        assert_eq!(
+            last2.comments.iter().map(|c| c.id).collect::<Vec<_>>(),
+            [2, 3],
+            "limit = последние N"
+        );
         let all = store.comments_read("p", 1, Some(99)).unwrap();
         assert_eq!(all.comments.len(), 3, "limit больше списка = весь список");
         // форма файла: {task_id, next_id, comments[]}, отдельный файл, не tasks.json
@@ -3161,7 +3663,10 @@ mod tests {
         assert_eq!(v["next_id"], 4, "next_id не переиспользуется");
         assert_eq!(v["comments"].as_array().unwrap().len(), 3);
         let tasks_raw = fs::read_to_string(dir.path().join("p").join("tasks.json")).unwrap();
-        assert!(!tasks_raw.contains("комментарий"), "§12.5: комментарии не пишутся в tasks.json");
+        assert!(
+            !tasks_raw.contains("комментарий"),
+            "§12.5: комментарии не пишутся в tasks.json"
+        );
     }
 
     #[test]
@@ -3171,15 +3676,24 @@ mod tests {
         let before = tasks_bytes(&dir, "p");
         let task_before = store.task_get("p", 1).unwrap();
         let text = "Итог: «ёлочки» — проверка UTF-8, строка 1\nстрока 2";
-        let c = store.comment_add("p", 1, "Андрей", "человек", text).unwrap();
+        let c = store
+            .comment_add("p", 1, "Андрей", "человек", text)
+            .unwrap();
         assert_eq!(c.text, text);
         assert_eq!(c.author, "Андрей");
         assert_eq!(c.role, "человек");
         let v = store.comments_read("p", 1, None).unwrap();
         assert_eq!(v.comments[0].text, text, "AC 5: кириллица без искажений");
-        assert_eq!(tasks_bytes(&dir, "p"), before, "AC 6: tasks.json байт-в-байт прежний");
+        assert_eq!(
+            tasks_bytes(&dir, "p"),
+            before,
+            "AC 6: tasks.json байт-в-байт прежний"
+        );
         let task_after = store.task_get("p", 1).unwrap();
-        assert_eq!(task_after.task.updated_at, task_before.task.updated_at, "updated_at задачи не меняется");
+        assert_eq!(
+            task_after.task.updated_at, task_before.task.updated_at,
+            "updated_at задачи не меняется"
+        );
         // UTF-8 без BOM, LF, отступ 2, пустая строка в конце (§6.3)
         let raw = fs::read(comments_file(&dir, "p", 1)).unwrap();
         assert!(!raw.starts_with(&[0xEF, 0xBB, 0xBF]), "без BOM");
@@ -3193,14 +3707,22 @@ mod tests {
         let (dir, store) = bus_setup();
         create_task(&store, "p", "первая");
         create_task(&store, "p", "вторая");
-        store.comment_add("p", 1, "dev-a", "developer", "в первую").unwrap();
-        store.comment_add("p", 2, "dev-b", "developer", "во вторую").unwrap();
-        store.comment_add("p", 1, "tester2", "tester", "и ещё в первую").unwrap();
+        store
+            .comment_add("p", 1, "dev-a", "developer", "в первую")
+            .unwrap();
+        store
+            .comment_add("p", 2, "dev-b", "developer", "во вторую")
+            .unwrap();
+        store
+            .comment_add("p", 1, "tester2", "tester", "и ещё в первую")
+            .unwrap();
         assert_eq!(store.comments_read("p", 1, None).unwrap().comments.len(), 2);
         assert_eq!(store.comments_read("p", 2, None).unwrap().comments.len(), 1);
         assert!(comments_file(&dir, "p", 1).exists() && comments_file(&dir, "p", 2).exists());
         // правки/удаления нет: повторная запись того же текста — новый комментарий с новым id
-        let c = store.comment_add("p", 1, "dev-a", "developer", "в первую").unwrap();
+        let c = store
+            .comment_add("p", 1, "dev-a", "developer", "в первую")
+            .unwrap();
         assert_eq!(c.id, 3);
         assert_eq!(store.comments_read("p", 1, None).unwrap().comments.len(), 3);
     }

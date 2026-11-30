@@ -253,8 +253,10 @@ pub fn parse_checklist(text: &str) -> Result<Vec<ImportItem>, ImportError> {
                         reason: "taskcraft metadata comment is not followed by a task".to_string(),
                     });
                 }
-                let meta = parse_meta_json(json)
-                    .map_err(|reason| ImportError { line: line_no, reason })?;
+                let meta = parse_meta_json(json).map_err(|reason| ImportError {
+                    line: line_no,
+                    reason,
+                })?;
                 pending_meta = Some((line_no, meta));
             }
             continue;
@@ -450,9 +452,7 @@ mod tests {
 
     #[test]
     fn metadata_owner_null_is_explicit_and_unknown_keys_are_ignored() {
-        let got = items(
-            "<!-- taskcraft: {\"owner\":null,\"id\":1,\"extra\":true} -->\n- [x] t\n",
-        );
+        let got = items("<!-- taskcraft: {\"owner\":null,\"id\":1,\"extra\":true} -->\n- [x] t\n");
         assert_eq!(got[0].meta.owner, Some(None));
         assert_eq!(got[0].meta.status, None);
         assert_eq!(got[0].meta.priority, None);
@@ -471,11 +471,12 @@ mod tests {
         let err = parse_checklist("<!-- taskcraft: nope -->\n- [ ] t\n").unwrap_err();
         assert_eq!(err.line, 1);
         assert!(
-            err.reason.starts_with("taskcraft metadata is not valid JSON:"),
+            err.reason
+                .starts_with("taskcraft metadata is not valid JSON:"),
             "{err}"
         );
-        let err = parse_checklist("<!-- taskcraft: {\"status\":\"nope\"} -->\n- [ ] t\n")
-            .unwrap_err();
+        let err =
+            parse_checklist("<!-- taskcraft: {\"status\":\"nope\"} -->\n- [ ] t\n").unwrap_err();
         assert_eq!(err.line, 1);
         assert_eq!(
             err.reason,
@@ -499,9 +500,8 @@ mod tests {
             err.reason,
             "taskcraft metadata comment must be followed by a '- ' task line"
         );
-        let err =
-            parse_checklist("<!-- taskcraft: {} -->\n<!-- taskcraft: {} -->\n- [ ] t\n")
-                .unwrap_err();
+        let err = parse_checklist("<!-- taskcraft: {} -->\n<!-- taskcraft: {} -->\n- [ ] t\n")
+            .unwrap_err();
         assert_eq!(err.line, 2);
         assert_eq!(
             err.reason,

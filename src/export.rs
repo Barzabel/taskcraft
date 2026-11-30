@@ -69,7 +69,14 @@ mod tests {
     use crate::store::{Priority, Store, Task};
     use tempfile::TempDir;
 
-    fn view(id: u64, subject: &str, description: &str, status: Status, priority: Priority, owner: Option<&str>) -> TaskView {
+    fn view(
+        id: u64,
+        subject: &str,
+        description: &str,
+        status: Status,
+        priority: Priority,
+        owner: Option<&str>,
+    ) -> TaskView {
         TaskView {
             task: Task {
                 id,
@@ -95,11 +102,28 @@ mod tests {
     #[test]
     fn renders_checklist_with_metadata_and_parses_back() {
         let views = [
-            view(2, "Вторая", "строка 1\n\n    вложенный отступ", Status::Completed, Priority::Low, None),
-            view(1, "Первая", "", Status::Pending, Priority::High, Some("developer3")),
+            view(
+                2,
+                "Вторая",
+                "строка 1\n\n    вложенный отступ",
+                Status::Completed,
+                Priority::Low,
+                None,
+            ),
+            view(
+                1,
+                "Первая",
+                "",
+                Status::Pending,
+                Priority::High,
+                Some("developer3"),
+            ),
         ];
         let text = render_checklist("p", &views);
-        assert!(text.starts_with("# p — task export (2 task(s))\n"), "{text}");
+        assert!(
+            text.starts_with("# p — task export (2 task(s))\n"),
+            "{text}"
+        );
         // order by id, checkbox only for completed, metadata above every task
         let first = text.find("- [ ] Первая").unwrap();
         let second = text.find("- [x] Вторая").unwrap();
@@ -119,10 +143,7 @@ mod tests {
         assert_eq!(items[0].meta.priority, Some(Priority::High));
         assert_eq!(items[0].meta.owner, Some(Some("developer3".into())));
         assert_eq!(items[1].subject, "Вторая");
-        assert_eq!(
-            items[1].description,
-            "строка 1\n\n    вложенный отступ"
-        );
+        assert_eq!(items[1].description, "строка 1\n\n    вложенный отступ");
         assert_eq!(items[1].meta.status, Some(Status::Completed));
         assert_eq!(items[1].meta.owner, Some(None));
     }
@@ -141,10 +162,40 @@ mod tests {
         let src_dir = TempDir::new().unwrap();
         let src = Store::new(src_dir.path());
         src.project_create("p").unwrap();
-        src.task_create("p", "Схема хранения", "Первая строка\n  вложенный отступ", Some("testing"), Some("high"), Some("tester2".into()), None).unwrap();
-        src.task_create("p", "Без owner", "", None, Some("low"), None, None).unwrap();
-        src.task_create("p", "Готово", "desc", Some("pending"), None, Some("dev".into()), None).unwrap();
-        src.task_update("p", 3, None, None, None, Some("completed"), None, None, None).unwrap();
+        src.task_create(
+            "p",
+            "Схема хранения",
+            "Первая строка\n  вложенный отступ",
+            Some("testing"),
+            Some("high"),
+            Some("tester2".into()),
+            None,
+        )
+        .unwrap();
+        src.task_create("p", "Без owner", "", None, Some("low"), None, None)
+            .unwrap();
+        src.task_create(
+            "p",
+            "Готово",
+            "desc",
+            Some("pending"),
+            None,
+            Some("dev".into()),
+            None,
+        )
+        .unwrap();
+        src.task_update(
+            "p",
+            3,
+            None,
+            None,
+            None,
+            Some("completed"),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
 
         let text = render_checklist("p", &src.task_export("p", &[]).unwrap());
         let items = parse_checklist(&text).unwrap();
@@ -152,7 +203,9 @@ mod tests {
         let dst_dir = TempDir::new().unwrap();
         let dst = Store::new(dst_dir.path());
         dst.project_create("q").unwrap();
-        let report = dst.task_import("q", &items, None, None, None, true, false).unwrap();
+        let report = dst
+            .task_import("q", &items, None, None, None, true, false)
+            .unwrap();
         assert_eq!(report.created.len(), 3);
 
         let out = dst.task_list("q", None, None, None).unwrap();
@@ -179,9 +232,15 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let store = Store::new(dir.path());
         store.project_create("p").unwrap();
-        store.task_create("p", "a", "", Some("pending"), None, None, None).unwrap();
-        store.task_create("p", "b", "", Some("testing"), None, None, None).unwrap();
-        store.task_create("p", "c", "", Some("completed"), None, None, None).unwrap();
+        store
+            .task_create("p", "a", "", Some("pending"), None, None, None)
+            .unwrap();
+        store
+            .task_create("p", "b", "", Some("testing"), None, None, None)
+            .unwrap();
+        store
+            .task_create("p", "c", "", Some("completed"), None, None, None)
+            .unwrap();
         let want = ["pending".to_string(), "testing".to_string()];
         let views = store.task_export("p", &want).unwrap();
         let subjects: Vec<&str> = views.iter().map(|v| v.task.subject.as_str()).collect();

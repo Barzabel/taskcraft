@@ -7,7 +7,9 @@
 //! Unknown tool / schema-violating arguments: JSON-RPC -32602 (handled by rmcp).
 
 use rmcp::handler::server::wrapper::Parameters;
-use rmcp::model::{CallToolResult, ContentBlock, Implementation, ProtocolVersion, ServerCapabilities, ServerConfig};
+use rmcp::model::{
+    CallToolResult, ContentBlock, Implementation, ProtocolVersion, ServerCapabilities, ServerConfig,
+};
 use rmcp::{ServerHandler, ServiceExt, tool, tool_handler, tool_router, transport};
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -251,10 +253,7 @@ impl TaskCraftServer {
     }
 
     #[tool(description = "Create a new project (a directory under the data root).")]
-    fn project_create(
-        &self,
-        Parameters(args): Parameters<ProjectCreateArgs>,
-    ) -> CallToolResult {
+    fn project_create(&self, Parameters(args): Parameters<ProjectCreateArgs>) -> CallToolResult {
         match self.store.project_create(&args.name) {
             Ok(v) => ok(v),
             Err(e) => err(e),
@@ -262,10 +261,7 @@ impl TaskCraftServer {
     }
 
     #[tool(description = "Create a task. Returns the task with its new id and computed blocks.")]
-    fn task_create(
-        &self,
-        Parameters(args): Parameters<TaskCreateArgs>,
-    ) -> CallToolResult {
+    fn task_create(&self, Parameters(args): Parameters<TaskCreateArgs>) -> CallToolResult {
         match self.store.task_create(
             &args.project,
             &args.subject,
@@ -283,10 +279,7 @@ impl TaskCraftServer {
     #[tool(
         description = "Update a task: subject, description, result (executor's final answer; \"\" clears), status (8 values incl. deleted), priority (low/medium/high/critical), owner (null unassigns), blocked_by (full replacement). Absent fields are unchanged."
     )]
-    fn task_update(
-        &self,
-        Parameters(args): Parameters<TaskUpdateArgs>,
-    ) -> CallToolResult {
+    fn task_update(&self, Parameters(args): Parameters<TaskUpdateArgs>) -> CallToolResult {
         // §11: the field is explicit in the schema so an agent gets a refusal
         // instead of serde silently dropping an unknown key. Nothing is applied.
         if args.human_accepted.is_some() {
@@ -313,10 +306,7 @@ impl TaskCraftServer {
     #[tool(
         description = "List tasks by ascending id. Deleted tasks are hidden unless status='deleted'. Optional owner and priority filters."
     )]
-    fn task_list(
-        &self,
-        Parameters(args): Parameters<TaskListArgs>,
-    ) -> CallToolResult {
+    fn task_list(&self, Parameters(args): Parameters<TaskListArgs>) -> CallToolResult {
         match self.store.task_list(
             &args.project,
             args.status.as_deref(),
@@ -337,10 +327,7 @@ impl TaskCraftServer {
     }
 
     #[tool(description = "Append one entry to the project journal (JOURNAL.md, append-only).")]
-    fn journal_append(
-        &self,
-        Parameters(args): Parameters<JournalAppendArgs>,
-    ) -> CallToolResult {
+    fn journal_append(&self, Parameters(args): Parameters<JournalAppendArgs>) -> CallToolResult {
         match self
             .store
             .journal_append(&args.project, &args.text, args.author.as_deref())
@@ -351,10 +338,7 @@ impl TaskCraftServer {
     }
 
     #[tool(description = "Read the project journal in file order; limit = last N entries.")]
-    fn journal_read(
-        &self,
-        Parameters(args): Parameters<JournalReadArgs>,
-    ) -> CallToolResult {
+    fn journal_read(&self, Parameters(args): Parameters<JournalReadArgs>) -> CallToolResult {
         match self.store.journal_read(&args.project, args.limit) {
             Ok(v) => ok(v),
             Err(e) => err(e),
@@ -381,7 +365,10 @@ impl TaskCraftServer {
         description = "Release a claim (bus-spec 3.2): in_progress -> pending and clears claimed_by/claimed_at/lease_until. Errors: \"task #N is not claimed by '<agent>'\", \"task #N is not in progress\". The --force variant (somebody else's claim with an expired lease) exists in the CLI only."
     )]
     fn task_release(&self, Parameters(args): Parameters<TaskReleaseArgs>) -> CallToolResult {
-        match self.store.task_release(&args.project, args.id, &args.agent, false) {
+        match self
+            .store
+            .task_release(&args.project, args.id, &args.agent, false)
+        {
             Ok(v) => ok(v),
             Err(e) => err(e),
         }
@@ -391,7 +378,10 @@ impl TaskCraftServer {
         description = "Renew this agent's claim (heartbeat, bus-spec 3.4, T6/#50): sets lease_until = now + 600 s and updated_at = now; status stays in_progress and claimed_at keeps the moment of the claim. Nothing else on the task changes. Errors: \"task #N is not claimed by '<agent>'\" (another agent's claim), \"task #N is not in progress\"."
     )]
     fn task_heartbeat(&self, Parameters(args): Parameters<TaskHeartbeatArgs>) -> CallToolResult {
-        match self.store.task_heartbeat(&args.project, args.id, &args.agent) {
+        match self
+            .store
+            .task_heartbeat(&args.project, args.id, &args.agent)
+        {
             Ok(v) => ok(v),
             Err(e) => err(e),
         }
@@ -413,21 +403,22 @@ impl TaskCraftServer {
         }
     }
 
-    
     #[tool(
         description = "Long-poll wait for the next available task for an agent (bus-spec 4.1). Returns the first available task (same filter as task_next with require_owner=true) or null on timeout with waited_ms. Does not hold the lock; reads snapshots with poll_ms interval. Does not mutate files. timeout_ms (1..300000, default 30000), poll_ms (50..5000, default 200). Returns {task: Task|null, waited_ms: u64}."
     )]
     fn task_wait(&self, Parameters(args): Parameters<TaskWaitArgs>) -> CallToolResult {
         let timeout_ms = args.timeout_ms.unwrap_or(30000);
         let poll_ms = args.poll_ms.unwrap_or(200);
-        match self.store.task_wait(
-            &args.project,
-            &args.agent,
-            timeout_ms,
-            poll_ms,
-        ) {
-            Ok((Some(v), waited_ms)) => ok(serde_json::json!({ "task": v, "waited_ms": waited_ms })),
-            Ok((None, waited_ms)) => ok(serde_json::json!({ "task": null, "waited_ms": waited_ms })),
+        match self
+            .store
+            .task_wait(&args.project, &args.agent, timeout_ms, poll_ms)
+        {
+            Ok((Some(v), waited_ms)) => {
+                ok(serde_json::json!({ "task": v, "waited_ms": waited_ms }))
+            }
+            Ok((None, waited_ms)) => {
+                ok(serde_json::json!({ "task": null, "waited_ms": waited_ms }))
+            }
             Err(e) => err(e),
         }
     }
@@ -435,10 +426,7 @@ impl TaskCraftServer {
     #[tool(
         description = "Add a comment to a task (append-only, bus-spec 2.5). author is a free string, role must be one of человек/leader/manager/analyst/designer/developer/tester/agent/system, text must be non-empty. Comments live in comments/<task_id>.json, never in tasks.json, and do NOT change the task's updated_at. Editing is not supported - a correction is a new comment. Errors: \"invalid role: '<r>' (allowed: человек, leader, manager, analyst, designer, developer, tester, agent, system)\", \"comment text must not be empty\", \"comment author must not be empty\", \"task not found: #<id> in project '<p>'\"."
     )]
-    fn task_comment_add(
-        &self,
-        Parameters(args): Parameters<TaskCommentAddArgs>,
-    ) -> CallToolResult {
+    fn task_comment_add(&self, Parameters(args): Parameters<TaskCommentAddArgs>) -> CallToolResult {
         match self
             .store
             .comment_add(&args.project, args.id, &args.author, &args.role, &args.text)
@@ -560,9 +548,7 @@ mod tests {
         let (_dir, s) = server();
         let v = structured(&s.project_list());
         assert_eq!(v[0]["name"], "p");
-        let v = structured(&s.project_create(Parameters(ProjectCreateArgs {
-            name: "q".into(),
-        })));
+        let v = structured(&s.project_create(Parameters(ProjectCreateArgs { name: "q".into() })));
         assert_eq!(v["name"], "q");
         let r = s.project_create(Parameters(ProjectCreateArgs { name: "q".into() }));
         assert_eq!(error_text(&r), "project already exists: 'q'");
@@ -683,10 +669,9 @@ mod tests {
     fn tool_task_create_ignores_extra_result_key() {
         let (_dir, s) = server();
         // serde silently ignores the unknown key; create always yields ""
-        let args: TaskCreateArgs = serde_json::from_value(
-            json!({"project": "p", "subject": "t", "result": "попытка"}),
-        )
-        .unwrap();
+        let args: TaskCreateArgs =
+            serde_json::from_value(json!({"project": "p", "subject": "t", "result": "попытка"}))
+                .unwrap();
         let v = structured(&s.task_create(Parameters(args)));
         assert_eq!(v["result"], "");
     }
@@ -782,10 +767,9 @@ mod tests {
     #[test]
     fn tool_testing_status_create_update_filter() {
         let (_dir, s) = server();
-        let args: TaskCreateArgs = serde_json::from_value(
-            json!({"project": "p", "subject": "t", "status": "testing"}),
-        )
-        .unwrap();
+        let args: TaskCreateArgs =
+            serde_json::from_value(json!({"project": "p", "subject": "t", "status": "testing"}))
+                .unwrap();
         let v = structured(&s.task_create(Parameters(args)));
         assert_eq!(v["status"], "testing");
         s.task_create(Parameters(TaskCreateArgs {
@@ -825,17 +809,15 @@ mod tests {
         })));
         assert_eq!(v["priority"], "medium");
         // explicit priority on create
-        let args: TaskCreateArgs = serde_json::from_value(
-            json!({"project": "p", "subject": "b", "priority": "critical"}),
-        )
-        .unwrap();
+        let args: TaskCreateArgs =
+            serde_json::from_value(json!({"project": "p", "subject": "b", "priority": "critical"}))
+                .unwrap();
         let v = structured(&s.task_create(Parameters(args)));
         assert_eq!(v["priority"], "critical");
         // invalid priority → domain error with the exact message
-        let args: TaskCreateArgs = serde_json::from_value(
-            json!({"project": "p", "subject": "c", "priority": "urgent"}),
-        )
-        .unwrap();
+        let args: TaskCreateArgs =
+            serde_json::from_value(json!({"project": "p", "subject": "c", "priority": "urgent"}))
+                .unwrap();
         assert_eq!(
             error_text(&s.task_create(Parameters(args))),
             "invalid priority: 'urgent' (allowed: low, medium, high, critical)"
