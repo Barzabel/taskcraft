@@ -1,6 +1,6 @@
 {
   "project": "taskcraft",
-  "next_id": 70,
+  "next_id": 72,
   "tasks": [
     {
       "id": 1,
@@ -12,6 +12,9 @@
       "priority": "medium",
       "human_accepted": false,
       "owner": null,
+      "claimed_by": null,
+      "claimed_at": null,
+      "lease_until": null,
       "blocked_by": [],
       "created_at": "2026-11-29T09:25:04Z",
       "updated_at": "2026-11-29T09:25:04Z"
@@ -26,6 +29,9 @@
       "priority": "medium",
       "human_accepted": false,
       "owner": null,
+      "claimed_by": null,
+      "claimed_at": null,
+      "lease_until": null,
       "blocked_by": [],
       "created_at": "2026-11-29T09:25:04Z",
       "updated_at": "2026-11-29T09:25:04Z"
@@ -35,14 +41,17 @@
       "project": "taskcraft",
       "subject": "task import + --markdown экспорт (§8)",
       "description": "",
-      "result": "",
-      "status": "backlog",
+      "result": "Родительская задача закрыта: импорт реализован и принят в #55/#56, markdown-экспорт и roundtrip — #57; независимая приёмка RUN3 #69 = PASS, human_accepted=true.",
+      "status": "completed",
       "priority": "medium",
       "human_accepted": false,
       "owner": null,
+      "claimed_by": null,
+      "claimed_at": null,
+      "lease_until": null,
       "blocked_by": [],
       "created_at": "2026-11-29T09:25:04Z",
-      "updated_at": "2026-11-29T09:25:04Z"
+      "updated_at": "2026-11-30T17:06:00Z"
     },
     {
       "id": 4,
@@ -54,6 +63,9 @@
       "priority": "medium",
       "human_accepted": false,
       "owner": null,
+      "claimed_by": null,
+      "claimed_at": null,
+      "lease_until": null,
       "blocked_by": [],
       "created_at": "2026-11-29T09:25:04Z",
       "updated_at": "2026-11-29T09:25:04Z"
@@ -68,6 +80,9 @@
       "priority": "medium",
       "human_accepted": false,
       "owner": null,
+      "claimed_by": null,
+      "claimed_at": null,
+      "lease_until": null,
       "blocked_by": [],
       "created_at": "2026-11-29T09:25:04Z",
       "updated_at": "2026-11-29T09:25:04Z"
@@ -77,14 +92,17 @@
       "project": "taskcraft",
       "subject": "Косметика: шаблон corrupt file с абсолютным путём",
       "description": "",
-      "result": "",
-      "status": "backlog",
+      "result": "Исправлено: corrupt() нормализует путь через std::path::absolute, поэтому ошибка повреждённого tasks.json содержит абсолютный путь даже при относительном --data-dir. Добавлен unit-тест corrupt_error_uses_absolute_path_for_relative_data_dir. Спека §16. Проверки: cargo test 123/123; release build 0; fmt/diff check 0; probe_mcp PROBE OK, probe_parallel PARALLEL OK, probe_ui 138 OK. Реальный CLI E2E с --data-dir data из TEMP cwd: rc=1, stderr содержит полный абсолютный путь B:\\Temp\\...\\data\\p\\tasks.json и parse error, sha256 повреждённого файла до/после совпадает.",
+      "status": "completed",
       "priority": "medium",
       "human_accepted": false,
-      "owner": null,
+      "owner": "kimi",
+      "claimed_by": null,
+      "claimed_at": null,
+      "lease_until": null,
       "blocked_by": [],
       "created_at": "2026-11-29T09:25:04Z",
-      "updated_at": "2026-11-29T09:25:04Z"
+      "updated_at": "2026-11-30T17:13:16Z"
     },
     {
       "id": 7,
@@ -96,6 +114,9 @@
       "priority": "medium",
       "human_accepted": true,
       "owner": "developer2",
+      "claimed_by": null,
+      "claimed_at": null,
+      "lease_until": null,
       "blocked_by": [],
       "created_at": "2026-11-29T11:25:12Z",
       "updated_at": "2026-11-29T20:31:14Z"
@@ -110,6 +131,9 @@
       "priority": "medium",
       "human_accepted": false,
       "owner": "product-team",
+      "claimed_by": null,
+      "claimed_at": null,
+      "lease_until": null,
       "blocked_by": [],
       "created_at": "2026-11-29T11:25:29Z",
       "updated_at": "2026-11-29T11:25:43Z"
@@ -124,6 +148,9 @@
       "priority": "medium",
       "human_accepted": true,
       "owner": "leader",
+      "claimed_by": null,
+      "claimed_at": null,
+      "lease_until": null,
       "blocked_by": [],
       "created_at": "2026-11-29T11:36:52Z",
       "updated_at": "2026-11-29T20:31:08Z"
@@ -138,6 +165,9 @@
       "priority": "medium",
       "human_accepted": true,
       "owner": "designer2",
+      "claimed_by": null,
+      "claimed_at": null,
+      "lease_until": null,
       "blocked_by": [],
       "created_at": "2026-11-29T11:36:52Z",
       "updated_at": "2026-11-29T20:30:58Z"
@@ -152,6 +182,9 @@
       "priority": "medium",
       "human_accepted": true,
       "owner": "developer2",
+      "claimed_by": null,
+      "claimed_at": null,
+      "lease_until": null,
       "blocked_by": [],
       "created_at": "2026-11-29T11:36:52Z",
       "updated_at": "2026-11-29T20:30:56Z"
@@ -166,6 +199,9 @@
       "priority": "medium",
       "human_accepted": true,
       "owner": "leader",
+      "claimed_by": null,
+      "claimed_at": null,
+      "lease_until": null,
       "blocked_by": [],
       "created_at": "2026-11-29T11:36:52Z",
       "updated_at": "2026-11-29T20:30:53Z"
@@ -180,6 +216,9 @@
       "priority": "medium",
       "human_accepted": true,
       "owner": "designer2",
+      "claimed_by": null,
+      "claimed_at": null,
+      "lease_until": null,
       "blocked_by": [],
       "created_at": "2026-11-29T11:36:52Z",
       "updated_at": "2026-11-29T20:30:49Z"
@@ -194,6 +233,9 @@
       "priority": "medium",
       "human_accepted": true,
       "owner": "developer3",
+      "claimed_by": null,
+      "claimed_at": null,
+      "lease_until": null,
       "blocked_by": [],
       "created_at": "2026-11-29T11:36:52Z",
       "updated_at": "2026-11-29T20:30:45Z"
@@ -208,6 +250,9 @@
       "priority": "high",
       "human_accepted": true,
       "owner": "developer3",
+      "claimed_by": null,
+      "claimed_at": null,
+      "lease_until": null,
       "blocked_by": [],
       "created_at": "2026-11-29T12:05:13Z",
       "updated_at": "2026-11-29T20:31:23Z"
@@ -222,6 +267,9 @@
       "priority": "high",
       "human_accepted": true,
       "owner": "tester",
+      "claimed_by": null,
+      "claimed_at": null,
+      "lease_until": null,
       "blocked_by": [],
       "created_at": "2026-11-29T12:07:11Z",
       "updated_at": "2026-11-30T12:03:17Z"
@@ -236,6 +284,9 @@
       "priority": "medium",
       "human_accepted": true,
       "owner": "developer3",
+      "claimed_by": null,
+      "claimed_at": null,
+      "lease_until": null,
       "blocked_by": [],
       "created_at": "2026-11-29T12:12:23Z",
       "updated_at": "2026-11-29T20:30:41Z"
@@ -245,14 +296,17 @@
       "project": "taskcraft",
       "subject": "Human-in-the-loop: создание тасок в бэклог человеком через UI + передача в разработку + галка Принято человеком",
       "description": "Запрос юзера 2026-11-29: человек заводит таску в бэклог через UI доски (127.0.0.1:7878) и передаёт в разработку (смена статуса backlog→pending/in_progress + owner из UI); финальная галка приёмки «Подтверждено человеком» — отдельное поле (human_accepted bool, default false, обратная совместимость), ставит ЧЕЛОВЕК в UI после приёмки, видна на карточке/drawer. UI сейчас read-only (POST 405) — нужны write-эндпоинты только на 127.0.0.1. Пересечение с backlog #2 (UI-редактирование) — analyst согласует скоуп. Спека: storage-and-tools-spec новая секция + ui-spec. TDD, тесты, probes, коммит локальный без push. Старт после таски result (§10). Конвейер: analyst→designer→developer3→tester. Team-таска #6 (blockedBy #2).",
-      "result": "",
-      "status": "backlog",
+      "result": "Родительская задача human-in-the-loop закрыта по docs/storage-and-tools-spec.md §11 и docs/ui-spec.md §8: создание в backlog, передача с owner и human_accepted реализованы, защищены security-проверками и покрыты probe_ui. Последующие ручная смена статуса и drag-and-drop вынесены в #35/#53.",
+      "status": "completed",
       "priority": "medium",
       "human_accepted": false,
       "owner": null,
+      "claimed_by": null,
+      "claimed_at": null,
+      "lease_until": null,
       "blocked_by": [],
       "created_at": "2026-11-29T12:39:32Z",
-      "updated_at": "2026-11-29T12:40:16Z"
+      "updated_at": "2026-11-30T17:06:00Z"
     },
     {
       "id": 19,
@@ -264,6 +318,9 @@
       "priority": "medium",
       "human_accepted": false,
       "owner": "developer",
+      "claimed_by": null,
+      "claimed_at": null,
+      "lease_until": null,
       "blocked_by": [],
       "created_at": "2026-11-29T14:18:04Z",
       "updated_at": "2026-11-29T14:19:37Z"
@@ -278,6 +335,9 @@
       "priority": "medium",
       "human_accepted": false,
       "owner": "designer",
+      "claimed_by": null,
+      "claimed_at": null,
+      "lease_until": null,
       "blocked_by": [],
       "created_at": "2026-11-29T14:20:00Z",
       "updated_at": "2026-11-29T14:41:08Z"
@@ -292,6 +352,9 @@
       "priority": "medium",
       "human_accepted": false,
       "owner": "designer",
+      "claimed_by": null,
+      "claimed_at": null,
+      "lease_until": null,
       "blocked_by": [],
       "created_at": "2026-11-29T14:20:12Z",
       "updated_at": "2026-11-29T14:41:08Z"
@@ -306,6 +369,9 @@
       "priority": "medium",
       "human_accepted": false,
       "owner": "designer",
+      "claimed_by": null,
+      "claimed_at": null,
+      "lease_until": null,
       "blocked_by": [],
       "created_at": "2026-11-29T14:20:26Z",
       "updated_at": "2026-11-29T14:41:08Z"
@@ -320,6 +386,9 @@
       "priority": "medium",
       "human_accepted": false,
       "owner": "designer",
+      "claimed_by": null,
+      "claimed_at": null,
+      "lease_until": null,
       "blocked_by": [],
       "created_at": "2026-11-29T14:20:30Z",
       "updated_at": "2026-11-29T14:41:09Z"
@@ -334,6 +403,9 @@
       "priority": "medium",
       "human_accepted": false,
       "owner": "designer",
+      "claimed_by": null,
+      "claimed_at": null,
+      "lease_until": null,
       "blocked_by": [],
       "created_at": "2026-11-29T14:20:39Z",
       "updated_at": "2026-11-29T14:41:09Z"
@@ -348,6 +420,9 @@
       "priority": "medium",
       "human_accepted": false,
       "owner": "designer",
+      "claimed_by": null,
+      "claimed_at": null,
+      "lease_until": null,
       "blocked_by": [],
       "created_at": "2026-11-29T14:20:50Z",
       "updated_at": "2026-11-29T14:41:09Z"
@@ -362,6 +437,9 @@
       "priority": "medium",
       "human_accepted": false,
       "owner": "designer",
+      "claimed_by": null,
+      "claimed_at": null,
+      "lease_until": null,
       "blocked_by": [],
       "created_at": "2026-11-29T14:21:16Z",
       "updated_at": "2026-11-29T14:41:09Z"
@@ -376,6 +454,9 @@
       "priority": "medium",
       "human_accepted": true,
       "owner": "analyst",
+      "claimed_by": null,
+      "claimed_at": null,
+      "lease_until": null,
       "blocked_by": [],
       "created_at": "2026-11-29T14:26:34Z",
       "updated_at": "2026-11-29T20:30:34Z"
@@ -390,6 +471,9 @@
       "priority": "medium",
       "human_accepted": true,
       "owner": "designer",
+      "claimed_by": null,
+      "claimed_at": null,
+      "lease_until": null,
       "blocked_by": [],
       "created_at": "2026-11-29T14:26:34Z",
       "updated_at": "2026-11-29T20:30:32Z"
@@ -404,6 +488,9 @@
       "priority": "high",
       "human_accepted": true,
       "owner": "tester",
+      "claimed_by": null,
+      "claimed_at": null,
+      "lease_until": null,
       "blocked_by": [],
       "created_at": "2026-11-29T14:41:43Z",
       "updated_at": "2026-11-29T20:31:17Z"
@@ -418,6 +505,9 @@
       "priority": "medium",
       "human_accepted": true,
       "owner": "analyst",
+      "claimed_by": null,
+      "claimed_at": null,
+      "lease_until": null,
       "blocked_by": [],
       "created_at": "2026-11-29T14:42:40Z",
       "updated_at": "2026-11-29T20:30:29Z"
@@ -432,6 +522,9 @@
       "priority": "medium",
       "human_accepted": true,
       "owner": "analyst",
+      "claimed_by": null,
+      "claimed_at": null,
+      "lease_until": null,
       "blocked_by": [],
       "created_at": "2026-11-29T14:43:32Z",
       "updated_at": "2026-11-29T20:30:26Z"
@@ -446,6 +539,9 @@
       "priority": "medium",
       "human_accepted": true,
       "owner": "developer",
+      "claimed_by": null,
+      "claimed_at": null,
+      "lease_until": null,
       "blocked_by": [],
       "created_at": "2026-11-29T15:15:52Z",
       "updated_at": "2026-11-29T20:30:21Z"
@@ -460,6 +556,9 @@
       "priority": "medium",
       "human_accepted": true,
       "owner": "tester",
+      "claimed_by": null,
+      "claimed_at": null,
+      "lease_until": null,
       "blocked_by": [
         32
       ],
@@ -476,6 +575,9 @@
       "priority": "medium",
       "human_accepted": true,
       "owner": "leader",
+      "claimed_by": null,
+      "claimed_at": null,
+      "lease_until": null,
       "blocked_by": [],
       "created_at": "2026-11-29T20:16:50Z",
       "updated_at": "2026-11-30T12:03:31Z"
@@ -490,6 +592,9 @@
       "priority": "medium",
       "human_accepted": false,
       "owner": "developer",
+      "claimed_by": null,
+      "claimed_at": null,
+      "lease_until": null,
       "blocked_by": [],
       "created_at": "2026-11-29T20:33:58Z",
       "updated_at": "2026-11-30T16:13:12Z"
@@ -504,6 +609,9 @@
       "priority": "medium",
       "human_accepted": true,
       "owner": "developer-free",
+      "claimed_by": null,
+      "claimed_at": null,
+      "lease_until": null,
       "blocked_by": [],
       "created_at": "2026-11-29T20:33:58Z",
       "updated_at": "2026-11-30T12:03:37Z"
@@ -518,6 +626,9 @@
       "priority": "medium",
       "human_accepted": true,
       "owner": "analyst",
+      "claimed_by": null,
+      "claimed_at": null,
+      "lease_until": null,
       "blocked_by": [],
       "created_at": "2026-11-29T20:43:02Z",
       "updated_at": "2026-11-30T12:03:46Z"
@@ -532,6 +643,9 @@
       "priority": "medium",
       "human_accepted": true,
       "owner": "developer2",
+      "claimed_by": null,
+      "claimed_at": null,
+      "lease_until": null,
       "blocked_by": [
         37
       ],
@@ -548,6 +662,9 @@
       "priority": "medium",
       "human_accepted": false,
       "owner": "tester2",
+      "claimed_by": null,
+      "claimed_at": null,
+      "lease_until": null,
       "blocked_by": [
         38
       ],
@@ -559,44 +676,53 @@
       "project": "taskcraft",
       "subject": "[PT#34-D] D пилот — небольшая фича целиком в taskcraft без нативного таск-листа (#34)",
       "description": "ФАЗА D прогона #34 — СКОУП ФИНАЛИЗИРОВАН (ответ юзера Q4 через лидера, 2026-11-29). Первоисточник: C:\\Users\\109\\.qwen\\product-teams\\taskcraft\\phaseA-package.md (раздел 2 — обоснование, раздел 3 — P1–P15).\n\nФИЧА: трекер taskcraft #3 «task import + --markdown экспорт (§8)» → срез 1 = ТОЛЬКО `task import` (парсер markdown-чеклиста: UTF-8 strict, BOM, CRLF, вложенный отступ, ошибка `line N`; атомарная запись под блокировкой каталога; skip дублей по subject; --dry-run; stdin `-` UTF-8; флаги --status/--owner/--no-skip-duplicates; одна запись JOURNAL.md на импорт; модульные тесты). --markdown-экспорт НЕ делается — создаётся backlog-таска с blocked_by на id импорта (AC 14 / P15).\n\nПРАВИЛА ПИЛОТА (новые, действуют с этой фазы): таски пилота — ТОЛЬКО в трекере taskcraft, project=taskcraft (ответ юзера Q1: все таски группы в taskcraft, процессные — с префиксом в subject); нативный таск-лист Qwen не создаётся и не меняется (AC 7); manager явно ставит owner + шлёт send_message; роли читают task_get по своей таске; итог — в result. Исполнитель-писатель таск пилота: developer2 (у manager нет ни shell, ни MCP).\nСоздание: dev-таска `task import` (owner=developer2) → tester-таска (owner=tester2, blocked_by=id dev-таски) → backlog «--markdown экспорт (§8)» (blocked_by=id импорта). Только после моего GO по завершении фазы B.\n\nПРИЁМКА: P1–P15 (phaseA-package.md раздел 3) независимым прогоном tester2 в TEMP через --data-dir + регрессия probe_mcp.py / probe_parallel.py / probe_ui.py; MCP-инструментов остаётся 8. human_accepted на пилотных тасках НЕ требуется (ответ юзера Q6) — только при закрытии #34. JOURNAL.md остаётся файлом-нарративом (Q5), journal_append — только факты импорта (P13).\n\nЗАПРЕТЫ: push/merge; живую доску 127.0.0.1:7878 не останавливать (AC 11: PID тот же, GET /api/projects → 200); данные трекера коммитит лидер локально (AC 10).\nЗАВЕРШЕНИЕ: отчёт мне → финальный отчёт лидеру; #34 закрывается в трекере с result по п.1–12 (AC 13) — при непропущенном MCP остаётся открытой с блокер-хвостом + bug-report в Qwen Code (Q3).",
-      "result": "",
-      "status": "pending",
+      "result": "Пилот D завершён: dev #55 и независимая приёмка #56 completed, P1–P15 PASS; работа велась через taskcraft, результаты записаны в result. Последующий экспорт отдельно закрыт #57/#69.",
+      "status": "completed",
       "priority": "medium",
       "human_accepted": false,
       "owner": "manager",
+      "claimed_by": null,
+      "claimed_at": null,
+      "lease_until": null,
       "blocked_by": [
         39
       ],
       "created_at": "2026-11-29T20:43:02Z",
-      "updated_at": "2026-11-29T20:43:02Z"
+      "updated_at": "2026-11-30T17:06:00Z"
     },
     {
       "id": 41,
       "project": "taskcraft",
       "subject": "Комментарии к таскам: человек + агент, с указанием роли автора",
       "description": "Запрос юзера 2026-11-30: «чтобы можно было писать комменты (и человек и агент — в комменте должна быть роль)». Комментарии к таскам taskcraft: обсуждение/уточнения/промежуточные отчёты в отличие от result (финальный итог исполнителя). Требования юзера: писать может и человек (через UI доски), и агент (через MCP/CLI); в каждом комментарии видна роль автора (например: человек / leader / manager / analyst / designer / developer / tester). Скоуп проработать analyst'у: модель хранения (отдельный файл comments или поле в tasks.json — решить по спеке, atomic/lock как у Store), контракт (author, role, text, created_at; порядок; правка/удаление — нужно ли), MCP-инструменты (task_comment_add / task_comments_read? число инструментов изменится — учесть в спеке и probe), CLI-подкоманды, UI (лента комментариев в drawer + форма ввода для человека, роль автора бейджем), права (агент пишет от своей роли; человек — «человек»), обратная совместимость старых файлов. Связь: result §10 (финальный итог), HITL §11 (human_accepted), UI-редактирование v0.2. При реализации: TDD, probe-регрессия, write-маршруты по §11-паттерну (security 415/403, strict payload), доска 127.0.0.1. ВКЛЮЧЕНА в umbrella #42 [BUS]: back-end = #47 (T3), UI = #48 (T4), blocked_by T1/T2. Отдельная реализация не дублируется — закрытие через T3+T4.",
-      "result": "",
-      "status": "backlog",
+      "result": "Родительская задача комментариев закрыта: backend #47 и UI #48 завершены; роли, append-only хранение, MCP/CLI и UI-лента подтверждены итогом #64 и регрессиями probe_mcp/probe_ui.",
+      "status": "completed",
       "priority": "medium",
       "human_accepted": false,
       "owner": null,
+      "claimed_by": null,
+      "claimed_at": null,
+      "lease_until": null,
       "blocked_by": [],
       "created_at": "2026-11-29T21:07:14Z",
-      "updated_at": "2026-11-29T21:12:35Z"
+      "updated_at": "2026-11-30T17:06:00Z"
     },
     {
       "id": 42,
       "project": "taskcraft",
       "subject": "[BUS] taskcraft — шина координации агентов (MCP-first): комментарии с ролями, постановка и подхват задач",
       "description": "Umbrella (эпик) по vision юзера 2026-11-30, дословно: «MCP предпочтительнее (представь что потом несколько отдельных серверов запущены с разными агентами и общаться они будут через шину - это приложение, и менеджер им через нее ставит задачи и они ее подхватывают) - отдай аналитику в проработку пусть нарежет тасок под общей старей». Целевая архитектура: taskcraft — шина координации нескольких НЕЗАВИСИМЫХ агент-серверов (отдельные процессы/сессии, не in-process тиммейты Qwen). Менеджер ставит задачи через шину (MCP), агенты подхватывают их оттуда; общение/комментарии — через шину, у каждого сообщения видна роль автора (человек/leader/manager/analyst/designer/developer/tester). MCP-first (предпочтение юзера; CLI — переходный путь). Первая фича-кандидат под umbrella: #41 (комментарии к таскам, человек+агент, роль автора). Контекст: MCP у in-process тиммейтов Qwen 0.29.1 не экспонируется (внешний дефект, баг-репорт готовится в прогоне #34) — архитектура независимых серверов-клиентов этот дефект обходит (каждый агент — отдельный MCP-клиент taskcraft). Нарезку тасок под этим umbrella делает analyst (таска проработки создаётся отдельно); связи через blocked_by + префикс [BUS] и ссылку на этот id в description (поля parent в трекере нет).",
-      "result": "",
-      "status": "refinement",
+      "result": "Umbrella BUS закрыт по итогу #64: claim/next/release, комментарии, wait, lease/heartbeat, агент-раннер и сквозная приёмка #52 завершены; повторные сценарии #67 также закрыты. Внешние ограничения Qwen не относятся к реализации шины и остаются в #44/#63.",
+      "status": "completed",
       "priority": "medium",
       "human_accepted": false,
       "owner": "leader",
+      "claimed_by": null,
+      "claimed_at": null,
+      "lease_until": null,
       "blocked_by": [],
       "created_at": "2026-11-29T21:09:52Z",
-      "updated_at": "2026-11-29T21:09:52Z"
+      "updated_at": "2026-11-30T17:06:00Z"
     },
     {
       "id": 43,
@@ -608,6 +734,9 @@
       "priority": "medium",
       "human_accepted": false,
       "owner": "analyst",
+      "claimed_by": null,
+      "claimed_at": null,
+      "lease_until": null,
       "blocked_by": [],
       "created_at": "2026-11-29T21:09:52Z",
       "updated_at": "2026-11-29T21:45:57Z"
@@ -622,6 +751,9 @@
       "priority": "high",
       "human_accepted": false,
       "owner": "leader",
+      "claimed_by": null,
+      "claimed_at": null,
+      "lease_until": null,
       "blocked_by": [],
       "created_at": "2026-11-29T21:10:59Z",
       "updated_at": "2026-11-29T21:45:57Z"
@@ -636,6 +768,9 @@
       "priority": "medium",
       "human_accepted": false,
       "owner": "analyst",
+      "claimed_by": null,
+      "claimed_at": null,
+      "lease_until": null,
       "blocked_by": [],
       "created_at": "2026-11-29T21:12:35Z",
       "updated_at": "2026-11-29T21:15:09Z"
@@ -650,6 +785,9 @@
       "priority": "medium",
       "human_accepted": false,
       "owner": "developer2",
+      "claimed_by": null,
+      "claimed_at": null,
+      "lease_until": null,
       "blocked_by": [],
       "created_at": "2026-11-29T21:12:35Z",
       "updated_at": "2026-11-29T23:25:53Z"
@@ -664,6 +802,9 @@
       "priority": "medium",
       "human_accepted": false,
       "owner": "developer2",
+      "claimed_by": null,
+      "claimed_at": null,
+      "lease_until": null,
       "blocked_by": [
         45,
         46
@@ -681,6 +822,9 @@
       "priority": "medium",
       "human_accepted": false,
       "owner": "tester2",
+      "claimed_by": null,
+      "claimed_at": null,
+      "lease_until": null,
       "blocked_by": [
         47
       ],
@@ -697,6 +841,9 @@
       "priority": "medium",
       "human_accepted": false,
       "owner": "developer",
+      "claimed_by": null,
+      "claimed_at": null,
+      "lease_until": null,
       "blocked_by": [
         46
       ],
@@ -713,6 +860,9 @@
       "priority": "medium",
       "human_accepted": false,
       "owner": "developer",
+      "claimed_by": null,
+      "claimed_at": null,
+      "lease_until": null,
       "blocked_by": [
         46
       ],
@@ -729,6 +879,9 @@
       "priority": "medium",
       "human_accepted": false,
       "owner": "developer-free",
+      "claimed_by": null,
+      "claimed_at": null,
+      "lease_until": null,
       "blocked_by": [
         66
       ],
@@ -745,6 +898,9 @@
       "priority": "medium",
       "human_accepted": false,
       "owner": "tester",
+      "claimed_by": null,
+      "claimed_at": null,
+      "lease_until": null,
       "blocked_by": [
         48,
         50,
@@ -759,29 +915,35 @@
       "subject": "Доска: drag&drop карточек между колонками (срез B #35)",
       "description": "Срез B таски #35 (решение лидера Q4 2026-11-30: отдельной таской сразу после A). Перетаскивание карточек между колонками тем же маршрутом POST /api/tasks/{id}/status (новых маршрутов нет). Скоуп: draggable-контейнер, drop-таргеты колонок, визуальный индикатор, optimistic-move + rollback при 400 от polling-перерисовки; бросок в «В разработку» без owner → drawer открывается на поле «Исполнитель» (§8.3), статус не меняется. Риск средний: гонка с polling и focus-контракт карточки (ломали в v0.4 §8.5). AC черновые B1–B6 — в скоуп-пакете C:\\Users\\109\\.qwen\\product-teams\\taskcraft\\spec-35-status-change.md §6 (финализирует analyst при GO). UI-спеку даёт designer2. Прогоны TEMP, доска 7878 не трогать, коммит локальный без push.",
       "result": "Реализован и проверен drag-and-drop карточек между 7 колонками через существующий POST /api/tasks/{id}/status; backend и схема хранения не менялись. Есть optimistic-move, применение ответа + refetch, rollback с дословной .form-error, owner-guard с завершением переноса из любой колонки через /status, сохранение optimistic-статуса при промежуточном polling, focus guard для drawer/формы и generation guard против stale ответов A→B→A. После независимого code review исправлены 3 Important (owner-submit вне backlog, гонка polling, захват фокуса) и generation collision; повторный review подтвердил закрытие функциональных замечаний. Файлы: src/ui/index.html, src/ui.rs (точный тест mode title), scripts/probe_ui.py (+5 проверок), docs/ui-spec.md §11, docs/storage-and-tools-spec.md §15, README.md. Финальные проверки на TEMP target/data: cargo test 122/122, release build 0, fmt/diff check 0, clippy 0 errors (7 предсуществующих warnings), probe_mcp PROBE OK (15), probe_parallel PARALLEL OK, probe_ui UI PROBE OK 138. Playwright 14/14: реальные drag/drop и POST, owner-guard и submit из pending, forced 400 rollback + точная ошибка, delayed POST + подтверждённый GET polling, focus остаётся в drawer, stale response A→B→A игнорирован, keyboard/Escape/reduced motion, неожиданных ошибок консоли нет. Временные сервер 7951 и браузер остановлены; живая доска 7878 работает. Статус testing для независимой/человеческой приёмки. Коммит и push не выполнялись.",
-      "status": "testing",
+      "status": "completed",
       "priority": "medium",
-      "human_accepted": false,
+      "human_accepted": true,
       "owner": "kimi",
+      "claimed_by": null,
+      "claimed_at": null,
+      "lease_until": null,
       "blocked_by": [
         35
       ],
       "created_at": "2026-11-29T21:17:10Z",
-      "updated_at": "2026-11-30T16:54:22Z"
+      "updated_at": "2026-11-30T17:16:54Z"
     },
     {
       "id": 54,
       "project": "taskcraft",
       "subject": "Build-гигиена: не ронять живую доску при пересборке (DEF-7, защита внедрена)",
       "description": "DEF-7 (инцидент окружения, прогон #34, 2026-11-30): живая доска юзера 127.0.0.1:7878 дважды завершилась код 1 без ошибок в выводе (PID 21996, затем 28900). Ведущая гипотеза: cargo build --release перезаписывает занятый target\\release\\taskcraft-cli.exe при живом сервере, либо taskkill по имени образа задевает чужой процесс. ЗАЩИТА ВНЕДРЕНА лидером: доска работает из переименованной копии target\\release\\taskcraft-live.exe (PID 23624 на момент записи) — taskkill /IM taskcraft-cli.exe её не берёт, cargo-перезапись основного бинарника не убивает. ПРАВИЛА (закрепить в SKILL.md/промптах): (1) свои серверы останавливать ТОЛЬКО по своему PID, никогда по имени образа; (2) сборка/тесты при живой доске — cargo --target-dir в TEMP, основную target\\ не трогать без окна; (3) окно на пересборку основного бинарника + рестарт доски — согласовать с лидером/юзером, baseline AC 11/A17 снять заново; (4) живая доска юзера (taskcraft-live.exe) — не трогать ни при каких проверках. Статус: защита работает; правила developer2 вносит в SKILL.md (DEF-3-пакет). Закрыть после подтверждения правил в скилле и отсутствия инцидентов в пилоте.",
-      "result": "",
-      "status": "backlog",
+      "result": "Build-гигиена подтверждена и применена. Правила уже зафиксированы в C:\\Users\\109\\.qwen\\skills\\product-team\\SKILL.md:28: отдельный taskcraft-live.exe, сборки только с TEMP --target-dir, kill только своего PID, baseline PID+HTTP. Во время хвостов все сборки/пробы выполнялись в TEMP, доска не падала. Текущая доска переведена с основного taskcraft-cli.exe на отдельный target\\release\\taskcraft-live.exe с проверенной сборкой #53/#6; GET / -> 200, HTML содержит moveTaskToStatus, процесс taskcraft-live.exe подтверждён. Инцидентов перезаписи живого бинаря нет.",
+      "status": "completed",
       "priority": "high",
-      "human_accepted": false,
+      "human_accepted": true,
       "owner": "leader",
+      "claimed_by": null,
+      "claimed_at": null,
+      "lease_until": null,
       "blocked_by": [],
       "created_at": "2026-11-29T21:23:36Z",
-      "updated_at": "2026-11-29T21:23:36Z"
+      "updated_at": "2026-11-30T17:17:47Z"
     },
     {
       "id": 55,
@@ -793,6 +955,9 @@
       "priority": "high",
       "human_accepted": false,
       "owner": "developer2",
+      "claimed_by": null,
+      "claimed_at": null,
+      "lease_until": null,
       "blocked_by": [],
       "created_at": "2026-11-29T21:33:10Z",
       "updated_at": "2026-11-29T22:32:44Z"
@@ -807,6 +972,9 @@
       "priority": "high",
       "human_accepted": false,
       "owner": "tester2",
+      "claimed_by": null,
+      "claimed_at": null,
+      "lease_until": null,
       "blocked_by": [
         55
       ],
@@ -823,6 +991,9 @@
       "priority": "medium",
       "human_accepted": false,
       "owner": "developer3",
+      "claimed_by": null,
+      "claimed_at": null,
+      "lease_until": null,
       "blocked_by": [
         55
       ],
@@ -839,6 +1010,9 @@
       "priority": "medium",
       "human_accepted": false,
       "owner": "developer-free",
+      "claimed_by": null,
+      "claimed_at": null,
+      "lease_until": null,
       "blocked_by": [],
       "created_at": "2026-11-29T21:57:08Z",
       "updated_at": "2026-11-29T22:02:42Z"
@@ -853,6 +1027,9 @@
       "priority": "high",
       "human_accepted": false,
       "owner": "developer2",
+      "claimed_by": null,
+      "claimed_at": null,
+      "lease_until": null,
       "blocked_by": [],
       "created_at": "2026-11-29T21:57:08Z",
       "updated_at": "2026-11-30T00:19:02Z"
@@ -867,6 +1044,9 @@
       "priority": "low",
       "human_accepted": false,
       "owner": "developer3",
+      "claimed_by": null,
+      "claimed_at": null,
+      "lease_until": null,
       "blocked_by": [],
       "created_at": "2026-11-29T22:00:06Z",
       "updated_at": "2026-11-30T16:13:11Z"
@@ -881,6 +1061,9 @@
       "priority": "low",
       "human_accepted": false,
       "owner": "developer3",
+      "claimed_by": null,
+      "claimed_at": null,
+      "lease_until": null,
       "blocked_by": [],
       "created_at": "2026-11-29T22:25:49Z",
       "updated_at": "2026-11-30T16:13:12Z"
@@ -895,6 +1078,9 @@
       "priority": "high",
       "human_accepted": false,
       "owner": "developer2",
+      "claimed_by": null,
+      "claimed_at": null,
+      "lease_until": null,
       "blocked_by": [],
       "created_at": "2026-11-29T22:32:44Z",
       "updated_at": "2026-11-30T00:19:02Z"
@@ -909,6 +1095,9 @@
       "priority": "medium",
       "human_accepted": false,
       "owner": "leader",
+      "claimed_by": null,
+      "claimed_at": null,
+      "lease_until": null,
       "blocked_by": [],
       "created_at": "2026-11-29T22:36:45Z",
       "updated_at": "2026-11-30T00:20:05Z"
@@ -923,6 +1112,9 @@
       "priority": "high",
       "human_accepted": false,
       "owner": "manager",
+      "claimed_by": null,
+      "claimed_at": null,
+      "lease_until": null,
       "blocked_by": [],
       "created_at": "2026-11-30T11:32:41Z",
       "updated_at": "2026-11-30T13:06:26Z"
@@ -937,6 +1129,9 @@
       "priority": "high",
       "human_accepted": false,
       "owner": "developer",
+      "claimed_by": null,
+      "claimed_at": null,
+      "lease_until": null,
       "blocked_by": [],
       "created_at": "2026-11-30T12:04:08Z",
       "updated_at": "2026-11-30T13:06:14Z"
@@ -951,6 +1146,9 @@
       "priority": "high",
       "human_accepted": false,
       "owner": "developer",
+      "claimed_by": null,
+      "claimed_at": null,
+      "lease_until": null,
       "blocked_by": [],
       "created_at": "2026-11-30T12:23:56Z",
       "updated_at": "2026-11-30T13:06:14Z"
@@ -965,6 +1163,9 @@
       "priority": "high",
       "human_accepted": false,
       "owner": "tester2",
+      "claimed_by": null,
+      "claimed_at": null,
+      "lease_until": null,
       "blocked_by": [
         66
       ],
@@ -981,6 +1182,9 @@
       "priority": "high",
       "human_accepted": false,
       "owner": "developer3",
+      "claimed_by": null,
+      "claimed_at": null,
+      "lease_until": null,
       "blocked_by": [],
       "created_at": "2026-11-30T13:16:48Z",
       "updated_at": "2026-11-30T16:13:12Z"
@@ -995,9 +1199,46 @@
       "priority": "high",
       "human_accepted": true,
       "owner": "tester6",
+      "claimed_by": null,
+      "claimed_at": null,
+      "lease_until": null,
       "blocked_by": [],
       "created_at": "2026-11-30T13:34:39Z",
       "updated_at": "2026-11-30T16:21:23Z"
+    },
+    {
+      "id": 70,
+      "project": "taskcraft",
+      "subject": "[Future] Разные независимые агенты с разными ролями на общей шине",
+      "description": "Видение пользователя: к taskcraft должны подключаться разные независимые агенты с разными ролями, получать подходящие задачи и координироваться через общую шину. Это БОЛЬШАЯ БУДУЩАЯ ФИЧА, в текущий разбор хвостов не входит. Уже есть фундамент: MCP stdio, owner отдельно от claimed_by, роли в комментариях, claim/lease/wait. Для реализации нужна отдельная спека и декомпозиция: модель ролей и возможностей, идентичность/регистрация агентов, назначение и маршрутизация задач по ролям, права, жизненный цикл и восстановление, транспорт для внешних процессов/машин. Не путать с уже закрытым BUS #42 и не начинать без отдельного GO.",
+      "result": "",
+      "status": "backlog",
+      "priority": "low",
+      "human_accepted": false,
+      "owner": null,
+      "claimed_by": null,
+      "claimed_at": null,
+      "lease_until": null,
+      "blocked_by": [],
+      "created_at": "2026-11-30T17:11:08Z",
+      "updated_at": "2026-11-30T17:11:08Z"
+    },
+    {
+      "id": 71,
+      "project": "taskcraft",
+      "subject": "[Future] Продумать стадии workflow и какой агент из какой задачи может брать работу",
+      "description": "Аналитическая задача для будущей мультиагентной модели (#70), связана с #5. Продумать стадии жизненного цикла задачи и правила подхвата: какой агент/роль может брать задачу из каждого статуса и типа работы; назначение owner свободному агенту; соотношение owner, claimed_by и role; готовность к работе, зависимости и blocked_by; передача между ролями, возврат/переоткрытие, lease/heartbeat, соревнование за одну задачу, человеческая приёмка. Ожидаемый результат: согласованная матрица «стадия/тип задачи × роль агента», разрешённые переходы, примеры end-to-end сценариев, инварианты и декомпозиция реализации. Это проектирование, не реализация; старт по отдельному GO.",
+      "result": "",
+      "status": "backlog",
+      "priority": "medium",
+      "human_accepted": false,
+      "owner": null,
+      "claimed_by": null,
+      "claimed_at": null,
+      "lease_until": null,
+      "blocked_by": [],
+      "created_at": "2026-11-30T17:15:15Z",
+      "updated_at": "2026-11-30T17:15:15Z"
     }
   ]
 }

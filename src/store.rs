@@ -337,7 +337,8 @@ fn now() -> String {
 }
 
 fn corrupt(path: &Path, e: impl fmt::Display) -> StoreError {
-    StoreError::Corrupt(format!("corrupt file: {} — {e}", path.display()))
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    StoreError::Corrupt(format!("corrupt file: {} — {e}", absolute.display()))
 }
 
 /// IO error with operation + path context (diagnostics for Windows races).
@@ -2032,6 +2033,17 @@ mod tests {
             Err(StoreError::Corrupt(_))
         ));
         assert_eq!(fs::read(&path).unwrap(), broken);
+    }
+
+    #[test]
+    fn corrupt_error_uses_absolute_path_for_relative_data_dir() {
+        let relative = Path::new("relative-project/tasks.json");
+        let absolute = std::path::absolute(relative).unwrap();
+        let err = corrupt(relative, "bad json").to_string();
+        assert_eq!(
+            err,
+            format!("corrupt file: {} — bad json", absolute.display())
+        );
     }
 
     #[test]
