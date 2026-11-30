@@ -419,8 +419,10 @@ def main():
 
         # --- §4: ошибки и методы ---
         st, _, body = http("GET", "/api/tasks?project=ghost", port)
+        # DEF-4/#60: the 404 message names the searched data dir, so match the prefix.
         check("404 {error} для чужого проекта",
-              st == 404 and json_body(body) == {"error": "project not found: 'ghost'"}, body)
+              st == 404 and json_body(body).get("error", "").startswith(
+                  "project 'ghost' not found in data dir '"), body)
         st, _, body = http("GET", "/api/tasks", port)
         check("400 {error} без параметра project",
               st == 400 and json_body(body) == {"error": "missing query parameter: project"}, body)
@@ -496,7 +498,8 @@ def main():
                                            "(allowed: low, medium, high, critical)"}, (st, t))
         st, t, _ = post_json(port, "/api/tasks", {"project": "ghost-x", "subject": "x"})
         check("create несуществующий проект -> 404 точная ошибка store",
-              st == 404 and t == {"error": "project not found: 'ghost-x'"}, (st, t))
+              st == 404 and t.get("error", "").startswith(
+                  "project 'ghost-x' not found in data dir '"), (st, t))
         check("отклонённые create не мутировали tasks.json (sha256)",
               hashlib.sha256(wfile.read_bytes()).hexdigest() == sha_before)
 
