@@ -36,7 +36,9 @@ const ERR_EMPTY_OWNER: &str = "transfer owner must not be empty";
 /// §11 Origin/Host allowlist texts, parameterised by the ACTUAL bind port (#59/DEF-10).
 /// For the default port the wording is byte-identical to the previous constants.
 fn err_origin(port: u16) -> String {
-    format!("forbidden Origin: only http://127.0.0.1:{port} and http://localhost:{port} are allowed")
+    format!(
+        "forbidden Origin: only http://127.0.0.1:{port} and http://localhost:{port} are allowed"
+    )
 }
 
 fn err_host(port: u16) -> String {
@@ -371,7 +373,8 @@ fn write_security(req: &Request) -> Option<Vec<u8>> {
         return Some(json_response(415, &error_body(ERR_MEDIA_TYPE)));
     }
     if let Some(origin) = header_value(req, "origin") {
-        if origin != format!("http://127.0.0.1:{port}") && origin != format!("http://localhost:{port}")
+        if origin != format!("http://127.0.0.1:{port}")
+            && origin != format!("http://localhost:{port}")
         {
             return Some(json_response(403, &error_body(&err_origin(port))));
         }
@@ -567,27 +570,19 @@ fn route(req: &Request, store: &Store) -> Vec<u8> {
                 WriteRoute::Create => handle_create(req, store),
                 WriteRoute::Transfer(id) => match id.parse::<u64>() {
                     Ok(n) => handle_transfer(req, store, n),
-                    Err(_) => {
-                        json_response(400, &error_body(&format!("invalid task id: '{id}'")))
-                    }
+                    Err(_) => json_response(400, &error_body(&format!("invalid task id: '{id}'"))),
                 },
                 WriteRoute::Accept(id) => match id.parse::<u64>() {
                     Ok(n) => handle_accept(req, store, n),
-                    Err(_) => {
-                        json_response(400, &error_body(&format!("invalid task id: '{id}'")))
-                    }
+                    Err(_) => json_response(400, &error_body(&format!("invalid task id: '{id}'"))),
                 },
                 WriteRoute::Status(id) => match id.parse::<u64>() {
                     Ok(n) => handle_status(req, store, n),
-                    Err(_) => {
-                        json_response(400, &error_body(&format!("invalid task id: '{id}'")))
-                    }
+                    Err(_) => json_response(400, &error_body(&format!("invalid task id: '{id}'"))),
                 },
                 WriteRoute::Comment(id) => match id.parse::<u64>() {
                     Ok(n) => handle_comment_post(req, store, n),
-                    Err(_) => {
-                        json_response(400, &error_body(&format!("invalid task id: '{id}'")))
-                    }
+                    Err(_) => json_response(400, &error_body(&format!("invalid task id: '{id}'"))),
                 },
             };
         }
@@ -599,7 +594,10 @@ fn route(req: &Request, store: &Store) -> Vec<u8> {
                 "method not allowed: only GET and POST are supported",
             );
         }
-        return json_response(405, &error_body("method not allowed: only GET is supported"));
+        return json_response(
+            405,
+            &error_body("method not allowed: only GET is supported"),
+        );
     }
     // GET /api/tasks/{id}/comments (§5.3) — path-parameter route, checked before the
     // exact-path table below.
@@ -659,8 +657,10 @@ mod tests {
         }
     }
 
-    const OK_HEADERS: &[(&str, &str)] =
-        &[("content-type", "application/json"), ("host", "127.0.0.1:7878")];
+    const OK_HEADERS: &[(&str, &str)] = &[
+        ("content-type", "application/json"),
+        ("host", "127.0.0.1:7878"),
+    ];
 
     fn write_store() -> (TempDir, Store) {
         let dir = TempDir::new().unwrap();
@@ -728,11 +728,22 @@ mod tests {
 
     #[test]
     fn index_html_uses_snake_case_fields_only() {
-        for f in ["blocked_by", "created_at", "updated_at", "subject", "owner", "blocks", "priority"] {
+        for f in [
+            "blocked_by",
+            "created_at",
+            "updated_at",
+            "subject",
+            "owner",
+            "blocks",
+            "priority",
+        ] {
             assert!(INDEX_HTML.contains(f), "missing field {f}");
         }
         for camel in ["blockedBy", "createdAt", "updatedAt", "taskCount"] {
-            assert!(!INDEX_HTML.contains(camel), "camelCase field leaked: {camel}");
+            assert!(
+                !INDEX_HTML.contains(camel),
+                "camelCase field leaked: {camel}"
+            );
         }
     }
 
@@ -752,7 +763,10 @@ mod tests {
             Some("probe")
         );
         assert_eq!(query_param("x=1", "project"), None);
-        assert_eq!(query_param("project=%D0%BF", "project").as_deref(), Some("п"));
+        assert_eq!(
+            query_param("project=%D0%BF", "project").as_deref(),
+            Some("п")
+        );
     }
 
     #[test]
@@ -784,7 +798,8 @@ mod tests {
         let s = String::from_utf8(route(&req("GET", "/api/tasks", ""), &store)).unwrap();
         assert!(s.starts_with("HTTP/1.1 400"));
         assert!(s.contains("missing query parameter: project"));
-        let s = String::from_utf8(route(&req("GET", "/api/tasks", "project=ghost"), &store)).unwrap();
+        let s =
+            String::from_utf8(route(&req("GET", "/api/tasks", "project=ghost"), &store)).unwrap();
         assert!(s.starts_with("HTTP/1.1 404"));
         assert!(s.contains("project 'ghost' not found in data dir '"));
         let s = String::from_utf8(route(&req("GET", "/", ""), &store)).unwrap();
@@ -836,8 +851,12 @@ mod tests {
         let store = Store::new(dir.path());
         store.project_create("a").unwrap();
         store.project_create("broken").unwrap();
-        store.task_create("a", "one", "", None, None, None, None).unwrap();
-        store.task_create("a", "two", "", None, None, None, None).unwrap();
+        store
+            .task_create("a", "one", "", None, None, None, None)
+            .unwrap();
+        store
+            .task_create("a", "two", "", None, None, None, None)
+            .unwrap();
         store
             .task_update("a", 2, None, None, None, Some("deleted"), None, None, None)
             .unwrap();
@@ -870,7 +889,11 @@ mod tests {
         assert_eq!(v["priority"], "high");
         assert_eq!(v["description"], "d");
         // absent priority -> medium; absent description -> ""
-        let r = post_json("/api/tasks", "", serde_json::json!({"project": "p", "subject": "вторая"}));
+        let r = post_json(
+            "/api/tasks",
+            "",
+            serde_json::json!({"project": "p", "subject": "вторая"}),
+        );
         let (status, _, v) = resp_parts(&route(&r, &store));
         assert_eq!((status, v["priority"].as_str()), (200, Some("medium")));
         assert_eq!(v["description"], "");
@@ -884,7 +907,14 @@ mod tests {
         let (dir, store) = write_store();
         let path = dir.path().join("p/tasks.json");
         let before = std::fs::read(&path).unwrap();
-        for key in ["status", "owner", "blocked_by", "human_accepted", "result", "id"] {
+        for key in [
+            "status",
+            "owner",
+            "blocked_by",
+            "human_accepted",
+            "result",
+            "id",
+        ] {
             let mut body = serde_json::json!({"project": "p", "subject": "x"});
             body[key] = serde_json::json!("anything");
             let (status, _, v) = resp_parts(&route(&post_json("/api/tasks", "", body), &store));
@@ -928,15 +958,25 @@ mod tests {
             let (status, _, v) = resp_parts(&route(&post_json("/api/tasks", "", body), &store));
             let got = v["error"].as_str().unwrap_or_default();
             assert_eq!(status, want_status);
-            assert!(got.starts_with(want_err), "want prefix {want_err:?}, got {got:?}");
-            assert_eq!(std::fs::read(&path).unwrap(), before, "file mutated on reject");
+            assert!(
+                got.starts_with(want_err),
+                "want prefix {want_err:?}, got {got:?}"
+            );
+            assert_eq!(
+                std::fs::read(&path).unwrap(),
+                before,
+                "file mutated on reject"
+            );
         }
         // missing required key -> 400 serde error
         let r = post_json("/api/tasks", "", serde_json::json!({"project": "p"}));
         let (status, _, v) = resp_parts(&route(&r, &store));
         assert_eq!(status, 400);
         assert!(
-            v["error"].as_str().unwrap().contains("missing field `subject`"),
+            v["error"]
+                .as_str()
+                .unwrap()
+                .contains("missing field `subject`"),
             "{v}"
         );
         // malformed JSON -> 400
@@ -963,7 +1003,10 @@ mod tests {
         // свой порт принимается без подмены заголовков
         let r = on_port(
             7919,
-            &[("content-type", "application/json"), ("host", "127.0.0.1:7919")],
+            &[
+                ("content-type", "application/json"),
+                ("host", "127.0.0.1:7919"),
+            ],
             &body,
         );
         assert_eq!(resp_parts(&route(&r, &store)).0, 200);
@@ -983,7 +1026,10 @@ mod tests {
         // заголовок дефолтного порта на сервере 7919 — чужой, текст называет фактический порт
         let r = on_port(
             7919,
-            &[("content-type", "application/json"), ("host", "127.0.0.1:7878")],
+            &[
+                ("content-type", "application/json"),
+                ("host", "127.0.0.1:7878"),
+            ],
             &body,
         );
         let (status, _, v) = resp_parts(&route(&r, &store));
@@ -1023,7 +1069,8 @@ mod tests {
         let (dir, store) = write_store();
         let path = dir.path().join("p/tasks.json");
         let before = std::fs::read(&path).unwrap();
-        let body = serde_json::to_vec(&serde_json::json!({"project": "p", "subject": "x"})).unwrap();
+        let body =
+            serde_json::to_vec(&serde_json::json!({"project": "p", "subject": "x"})).unwrap();
         // missing Content-Type -> 415
         let r = write_req("/api/tasks", "", &[("host", "127.0.0.1:7878")], &body);
         let (status, _, v) = resp_parts(&route(&r, &store));
@@ -1057,7 +1104,10 @@ mod tests {
         let r = write_req(
             "/api/tasks",
             "",
-            &[("content-type", "application/json"), ("host", "evil.com:7878")],
+            &[
+                ("content-type", "application/json"),
+                ("host", "evil.com:7878"),
+            ],
             &body,
         );
         let (status, _, v) = resp_parts(&route(&r, &store));
@@ -1066,7 +1116,12 @@ mod tests {
             (403, Some(err_host(TEST_PORT).as_str()))
         );
         // missing Host -> 403
-        let r = write_req("/api/tasks", "", &[("content-type", "application/json")], &body);
+        let r = write_req(
+            "/api/tasks",
+            "",
+            &[("content-type", "application/json")],
+            &body,
+        );
         let (status, _, v) = resp_parts(&route(&r, &store));
         assert_eq!(
             (status, v["error"].as_str()),
@@ -1097,13 +1152,21 @@ mod tests {
     #[test]
     fn write_transfer_only_backlog_and_owner_rules() {
         let (dir, store) = write_store();
-        store.task_create("p", "t", "", Some("backlog"), None, None, None).unwrap();
-        store.task_create("p", "done", "", Some("completed"), None, None, None).unwrap();
+        store
+            .task_create("p", "t", "", Some("backlog"), None, None, None)
+            .unwrap();
+        store
+            .task_create("p", "done", "", Some("completed"), None, None, None)
+            .unwrap();
         let path = dir.path().join("p/tasks.json");
         // cross a second boundary so the updated_at bump is observable
         std::thread::sleep(std::time::Duration::from_millis(1100));
         let ts_before = store.task_get("p", 1).unwrap().task.updated_at;
-        let r = post_json("/api/tasks/1/transfer", "project=p", serde_json::json!({"owner": "  dev  "}));
+        let r = post_json(
+            "/api/tasks/1/transfer",
+            "project=p",
+            serde_json::json!({"owner": "  dev  "}),
+        );
         let (status, _, v) = resp_parts(&route(&r, &store));
         assert_eq!(status, 200);
         assert_eq!(v["status"], "in_progress");
@@ -1111,34 +1174,60 @@ mod tests {
         assert!(v["updated_at"].as_str().unwrap() > ts_before.as_str());
         let bytes = std::fs::read(&path).unwrap();
         // not backlog anymore -> 409 exact, file unchanged
-        let r = post_json("/api/tasks/1/transfer", "project=p", serde_json::json!({"owner": "x"}));
+        let r = post_json(
+            "/api/tasks/1/transfer",
+            "project=p",
+            serde_json::json!({"owner": "x"}),
+        );
         let (status, _, v) = resp_parts(&route(&r, &store));
         assert_eq!(
             (status, v["error"].as_str()),
-            (409, Some("task #1 must be in backlog to transfer (current status: 'in_progress')"))
+            (
+                409,
+                Some("task #1 must be in backlog to transfer (current status: 'in_progress')")
+            )
         );
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
         // empty owner after trim -> 400 exact (payload checked before task state)
-        let r = post_json("/api/tasks/2/transfer", "project=p", serde_json::json!({"owner": "   "}));
+        let r = post_json(
+            "/api/tasks/2/transfer",
+            "project=p",
+            serde_json::json!({"owner": "   "}),
+        );
         let (status, _, v) = resp_parts(&route(&r, &store));
         assert_eq!((status, v["error"].as_str()), (400, Some(ERR_EMPTY_OWNER)));
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
         // missing task -> 404; missing project param -> 400; non-numeric id -> 400
-        let r = post_json("/api/tasks/9/transfer", "project=p", serde_json::json!({"owner": "x"}));
+        let r = post_json(
+            "/api/tasks/9/transfer",
+            "project=p",
+            serde_json::json!({"owner": "x"}),
+        );
         let (status, _, v) = resp_parts(&route(&r, &store));
         assert_eq!(
             (status, v["error"].as_str()),
             (404, Some("task not found: #9 in project 'p'"))
         );
-        let r = post_json("/api/tasks/1/transfer", "", serde_json::json!({"owner": "x"}));
+        let r = post_json(
+            "/api/tasks/1/transfer",
+            "",
+            serde_json::json!({"owner": "x"}),
+        );
         let (status, _, v) = resp_parts(&route(&r, &store));
         assert_eq!(
             (status, v["error"].as_str()),
             (400, Some("missing query parameter: project"))
         );
-        let r = post_json("/api/tasks/abc/transfer", "project=p", serde_json::json!({"owner": "x"}));
+        let r = post_json(
+            "/api/tasks/abc/transfer",
+            "project=p",
+            serde_json::json!({"owner": "x"}),
+        );
         let (status, _, v) = resp_parts(&route(&r, &store));
-        assert_eq!((status, v["error"].as_str()), (400, Some("invalid task id: 'abc'")));
+        assert_eq!(
+            (status, v["error"].as_str()),
+            (400, Some("invalid task id: 'abc'"))
+        );
         // none of the rejections mutated the file
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
     }
@@ -1146,42 +1235,68 @@ mod tests {
     #[test]
     fn write_accept_only_completed_and_noop() {
         let (dir, store) = write_store();
-        store.task_create("p", "done", "", Some("completed"), None, None, None).unwrap(); // 1
-        store.task_create("p", "back", "", Some("backlog"), None, None, None).unwrap(); // 2
+        store
+            .task_create("p", "done", "", Some("completed"), None, None, None)
+            .unwrap(); // 1
+        store
+            .task_create("p", "back", "", Some("backlog"), None, None, None)
+            .unwrap(); // 2
         let path = dir.path().join("p/tasks.json");
         // set
-        let r = post_json("/api/tasks/1/accept", "project=p", serde_json::json!({"accepted": true}));
+        let r = post_json(
+            "/api/tasks/1/accept",
+            "project=p",
+            serde_json::json!({"accepted": true}),
+        );
         let (status, _, v) = resp_parts(&route(&r, &store));
         assert_eq!(status, 200);
         assert_eq!(v["human_accepted"], serde_json::json!(true));
         // no-op: same value -> 200, updated_at and file bytes unchanged
         let ts = store.task_get("p", 1).unwrap().task.updated_at;
         let bytes = std::fs::read(&path).unwrap();
-        let r = post_json("/api/tasks/1/accept", "project=p", serde_json::json!({"accepted": true}));
+        let r = post_json(
+            "/api/tasks/1/accept",
+            "project=p",
+            serde_json::json!({"accepted": true}),
+        );
         let (status, _, v) = resp_parts(&route(&r, &store));
         assert_eq!(status, 200);
         assert_eq!(v["human_accepted"], serde_json::json!(true));
         assert_eq!(v["updated_at"].as_str().unwrap(), ts.as_str());
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
         // unset
-        let r = post_json("/api/tasks/1/accept", "project=p", serde_json::json!({"accepted": false}));
+        let r = post_json(
+            "/api/tasks/1/accept",
+            "project=p",
+            serde_json::json!({"accepted": false}),
+        );
         let (status, _, v) = resp_parts(&route(&r, &store));
         assert_eq!(status, 200);
         assert_eq!(v["human_accepted"], serde_json::json!(false));
         // not completed -> 409 exact, file unchanged
         let bytes = std::fs::read(&path).unwrap();
-        let r = post_json("/api/tasks/2/accept", "project=p", serde_json::json!({"accepted": true}));
+        let r = post_json(
+            "/api/tasks/2/accept",
+            "project=p",
+            serde_json::json!({"accepted": true}),
+        );
         let (status, _, v) = resp_parts(&route(&r, &store));
         assert_eq!(
             (status, v["error"].as_str()),
             (
                 409,
-                Some("task #2 must be completed to change human_accepted (current status: 'backlog')")
+                Some(
+                    "task #2 must be completed to change human_accepted (current status: 'backlog')"
+                )
             )
         );
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
         // missing task -> 404
-        let r = post_json("/api/tasks/9/accept", "project=p", serde_json::json!({"accepted": true}));
+        let r = post_json(
+            "/api/tasks/9/accept",
+            "project=p",
+            serde_json::json!({"accepted": true}),
+        );
         let (status, _, v) = resp_parts(&route(&r, &store));
         assert_eq!(
             (status, v["error"].as_str()),
@@ -1191,7 +1306,13 @@ mod tests {
         let r = post_json("/api/tasks/1/accept", "project=p", serde_json::json!({}));
         let (status, _, v) = resp_parts(&route(&r, &store));
         assert_eq!(status, 400);
-        assert!(v["error"].as_str().unwrap().contains("missing field `accepted`"), "{v}");
+        assert!(
+            v["error"]
+                .as_str()
+                .unwrap()
+                .contains("missing field `accepted`"),
+            "{v}"
+        );
         let r = post_json(
             "/api/tasks/1/accept",
             "project=p",
@@ -1199,7 +1320,13 @@ mod tests {
         );
         let (status, _, v) = resp_parts(&route(&r, &store));
         assert_eq!(status, 400);
-        assert!(v["error"].as_str().unwrap().contains("unknown field `owner`"), "{v}");
+        assert!(
+            v["error"]
+                .as_str()
+                .unwrap()
+                .contains("unknown field `owner`"),
+            "{v}"
+        );
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
     }
 
@@ -1254,7 +1381,10 @@ mod tests {
             ),
             "mode title (§3) missing"
         );
-        assert!(!INDEX_HTML.contains("read-only"), "misleading read-only left");
+        assert!(
+            !INDEX_HTML.contains("read-only"),
+            "misleading read-only left"
+        );
         assert!(
             INDEX_HTML.contains("Сначала создайте проект через CLI/MCP"),
             "disabled title missing"
@@ -1262,8 +1392,17 @@ mod tests {
         // §8.2: form dialog contract
         assert!(INDEX_HTML.contains("aria-labelledby=\"form-title\""));
         assert!(INDEX_HTML.contains("aria-modal=\"true\""));
-        for id in ["form-subject", "form-description", "form-priority", "form-submit", "form-error"] {
-            assert!(INDEX_HTML.contains(&format!("id=\"{id}\"")), "missing #{id}");
+        for id in [
+            "form-subject",
+            "form-description",
+            "form-priority",
+            "form-submit",
+            "form-error",
+        ] {
+            assert!(
+                INDEX_HTML.contains(&format!("id=\"{id}\"")),
+                "missing #{id}"
+            );
         }
         assert!(INDEX_HTML.contains("Заполните название"));
         assert!(
@@ -1280,13 +1419,24 @@ mod tests {
             ".form-error { margin-top: 8px; font-size: 13px; line-height: 1.4; color: var(--err); }"
         ));
         assert!(
-            INDEX_HTML.contains(".input:focus { outline: 2px solid var(--accent); outline-offset: 1px; }"),
+            INDEX_HTML.contains(
+                ".input:focus { outline: 2px solid var(--accent); outline-offset: 1px; }"
+            ),
             "input focus ring missing"
         );
-        assert!(INDEX_HTML.contains("min-height: 96px"), "textarea min-height missing");
-        assert!(INDEX_HTML.contains("resize: vertical"), "textarea resize missing");
+        assert!(
+            INDEX_HTML.contains("min-height: 96px"),
+            "textarea min-height missing"
+        );
+        assert!(
+            INDEX_HTML.contains("resize: vertical"),
+            "textarea resize missing"
+        );
         // write contract in JS
-        assert!(INDEX_HTML.contains("postJson('/api/tasks'"), "create POST missing");
+        assert!(
+            INDEX_HTML.contains("postJson('/api/tasks'"),
+            "create POST missing"
+        );
         assert!(
             INDEX_HTML.contains("Сервер taskcraft ui не отвечает"),
             "network fallback text missing"
@@ -1296,7 +1446,10 @@ mod tests {
     #[test]
     fn index_html_has_human_actions_and_keyboard_contract() {
         // §8.3 «Передать в разработку»: тихая кнопка на backlog-карточке + блок в drawer
-        assert!(INDEX_HTML.contains("card-action"), "card action button missing");
+        assert!(
+            INDEX_HTML.contains("card-action"),
+            "card action button missing"
+        );
         assert!(
             INDEX_HTML.contains("Передать в разработку"),
             "transfer label missing"
@@ -1309,9 +1462,10 @@ mod tests {
             ".card-action { display: block; margin-top: 8px; text-align: left; \
              font: 400 12px/1.4 var(--font); color: var(--text-2); }"
         ));
-        assert!(INDEX_HTML.contains(
-            ".card-action:hover { color: var(--text); text-decoration: underline; }"
-        ));
+        assert!(
+            INDEX_HTML
+                .contains(".card-action:hover { color: var(--text); text-decoration: underline; }")
+        );
         assert!(INDEX_HTML.contains(
             ".card-action:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }"
         ));
@@ -1325,7 +1479,10 @@ mod tests {
             INDEX_HTML.contains("Подтверждено человеком"),
             "accept checkbox text missing"
         );
-        assert!(INDEX_HTML.contains("/accept?project="), "accept POST missing");
+        assert!(
+            INDEX_HTML.contains("/accept?project="),
+            "accept POST missing"
+        );
         assert!(INDEX_HTML.contains(
             ".accept-label { display: flex; align-items: center; gap: 8px; cursor: pointer; }"
         ));
@@ -1344,9 +1501,10 @@ mod tests {
             ".accept-flag:focus-visible + .accept-box { outline: 2px solid var(--accent); \
              outline-offset: 2px; }"
         ));
-        assert!(INDEX_HTML.contains(
-            ".accept-flag:disabled + .accept-box { opacity: .55; cursor: default; }"
-        ));
+        assert!(
+            INDEX_HTML
+                .contains(".accept-flag:disabled + .accept-box { opacity: .55; cursor: default; }")
+        );
         assert!(
             INDEX_HTML.contains("card-accepted"),
             "accepted badge class missing"
@@ -1389,9 +1547,10 @@ mod tests {
         assert!(INDEX_HTML.contains(
             ".card:focus-within { outline: 2px solid var(--accent); outline-offset: 2px; }"
         ));
-        assert!(INDEX_HTML.contains(
-            ".card-subject:focus, .card-subject:focus-visible { outline: none; }"
-        ));
+        assert!(
+            INDEX_HTML
+                .contains(".card-subject:focus, .card-subject:focus-visible { outline: none; }")
+        );
         assert!(
             INDEX_HTML.contains("querySelector('.card-subject')"),
             "focus origin/return must target the subject button"

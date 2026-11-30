@@ -40,7 +40,12 @@ impl std::error::Error for ImportFailure {}
 )]
 struct Cli {
     /// Data root directory (per-project subdirectories are created inside it).
-    #[arg(long, global = true, env = "TASKCRAFT_DATA_DIR", default_value = "data")]
+    #[arg(
+        long,
+        global = true,
+        env = "TASKCRAFT_DATA_DIR",
+        default_value = "data"
+    )]
     data_dir: PathBuf,
 
     #[command(subcommand)]
@@ -298,7 +303,10 @@ fn print_task_short(v: &TaskView) {
         .as_deref()
         .map(|o| format!(" (owner: {o})"))
         .unwrap_or_default();
-    println!("#{} [{}] {}{}", v.task.id, v.task.status, v.task.subject, owner);
+    println!(
+        "#{} [{}] {}{}",
+        v.task.id, v.task.status, v.task.subject, owner
+    );
 }
 
 /// Full task output (`task get`/create/update): line order is part of the CLI contract.
@@ -342,7 +350,11 @@ fn format_task_full(v: &TaskView) -> String {
             let _ = writeln!(out, "  lease_until: {until}");
         }
     }
-    let _ = writeln!(out, "  created: {}  updated: {}", t.created_at, t.updated_at);
+    let _ = writeln!(
+        out,
+        "  created: {}  updated: {}",
+        t.created_at, t.updated_at
+    );
     out
 }
 
@@ -361,7 +373,9 @@ fn print_import_report(r: &store::ImportReport) {
     }
     for s in &r.skipped {
         match s.target {
-            store::ImportSkipTarget::ExistingTask(id) => println!("skipped: line {} → #{id}", s.line),
+            store::ImportSkipTarget::ExistingTask(id) => {
+                println!("skipped: line {} → #{id}", s.line)
+            }
             store::ImportSkipTarget::EarlierLine { line, id: Some(id) } => {
                 println!("skipped: line {} → line {line} (#{id})", s.line)
             }
@@ -532,11 +546,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             } => {
                 print_task_full(&store.task_release(&project, id, &agent, force)?);
             }
-            TaskCmd::Heartbeat {
-                project,
-                id,
-                agent,
-            } => {
+            TaskCmd::Heartbeat { project, id, agent } => {
                 print_task_full(&store.task_heartbeat(&project, id, &agent)?);
             }
             TaskCmd::Next {
@@ -581,11 +591,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                     let c = store.comment_add(&project, id, &author, &role, &text)?;
                     println!("added comment #{} at {}", c.id, c.created_at);
                 }
-                CommentCmd::List {
-                    project,
-                    id,
-                    limit,
-                } => {
+                CommentCmd::List { project, id, limit } => {
                     let v = store.comments_read(&project, id, limit)?;
                     for c in &v.comments {
                         println!(
@@ -712,7 +718,10 @@ mod tests {
         }
         assert!(texts.len() >= 5, "subcommand help not rendered");
         for t in &texts {
-            assert!(!t.contains("read-only"), "misleading read-only in help: {t}");
+            assert!(
+                !t.contains("read-only"),
+                "misleading read-only in help: {t}"
+            );
         }
     }
 }
