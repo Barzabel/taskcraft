@@ -1,6 +1,6 @@
 {
   "project": "taskcraft",
-  "next_id": 68,
+  "next_id": 70,
   "tasks": [
     {
       "id": 1,
@@ -818,16 +818,16 @@
       "project": "taskcraft",
       "subject": "[PT#34-PILOT] --markdown экспорт (§8) — backlog, после импорта",
       "description": "BACKLOG (не делается в пилоте). Выделена отдельной таской по решению юзера Q4 и AC 14/P15: пилот #34 реализует только срез 1 — `task import`.\n\nСОДЕРЖАНИЕ (когда возьмём в работу): экспорт тасок проекта в markdown-чеклист (§8 storage-and-tools-spec.md) — флаг `--markdown` у команды экспорта, обратная совместимость с форматом импорта (round-trip: экспорт → импорт без дублей и потерь), кириллица/BOM/CRLF, вложенный отступ, стабильный порядок (id), поведение для пустого проекта и несуществующего проекта, одна запись JOURNAL.md на экспорт, модульные тесты + регрессия probe_mcp/probe_parallel/probe_ui (число MCP-инструментов меняется осознанно и фиксируется в спеке).\n\nblocked_by = id таски импорта: не стартовать до её закрытия. Owner назначается при старте (сейчас намеренно не назначен).",
-      "result": "",
-      "status": "backlog",
+      "result": "РЕАЛИЗОВАНО. CLI: taskcraft-cli task export <project> --markdown [--status <st> ...] (флаг --status повторяемый; без фильтра — все неудалённые, удалённые только по явному --status deleted; порядок по id) и taskcraft-cli task list <project> [--status] [--owner] [--priority] --markdown — тот же чеклист байт-в-байт. Без --markdown: error: export: only --markdown is supported (task export <project> --markdown), код 1.\n\nФОРМАТ (импорт-совместимый, §8): '# <project> — task export (<N> task(s))' + однострочный комментарий-подсказка; на каждую таску: '<!-- taskcraft: {\"id\":N,\"status\":\"..\",\"priority\":\"..\",\"owner\":\"..\"|null} -->', '- [ ] subject' (completed -> '- [x]'), description блоком с отступом 4 пробела (вложенный отступ сохраняется), пустая строка между тасками. Пустой проект -> только заголовок -> импорт даёт 'imported 0 tasks' (код 0).\n\nРАСШИРЕНИЕ ИМПОРТА (иначе priority/owner не переживают roundtrip): однострочные HTML-комментарии — no-op; '<!-- taskcraft: {json} -->' перед строкой задачи задаёт status/priority/owner этой таски и перекрывает --status/--owner ('owner': null = без owner, даже при --owner); неизвестные ключи (id) игнорируются; ошибки с номером строки (невалидный JSON, invalid status, owner не строка/null, metadata без следующей задачи, незакрытый комментарий). 'status: deleted' отклоняется как --status deleted.\n\nROUNDTRIP (§8.2/8.3): export -> import в другой data-dir сохраняет subject/status/priority/owner/description (id переназначаются); повторный импорт -> 'imported 0 tasks' + 4 строки skipped, tasks.json байт-в-байт прежний; BOM+CRLF работают; флаги --owner/--status не перебивают метаданные. Экспорт read-only: JOURNAL.md не пишется, tasks.json не меняется (осознанное отличие от буквы backlog-описания «одна запись JOURNAL.md на экспорт»: журнал — только у мутирующих операций; если запись обязательна — отдельное решение лидера).\nОГРАНИЧЕНИЯ формата: subject, начинающийся с [x]/[ ], импортируется без префикса; переводы строк в subject -> пробелы; хвостовые переводы строк description отсекаются (§8.1 п.1).\n\nФАЙЛЫ: src/export.rs (новый: render_checklist + 4 теста), src/store.rs:1468-1493 (Store::task_export), 784-860 (task_import: per-task meta, pre-lock отказ для deleted), src/import.rs (ImportMeta, parse_meta_json, комментарии в parse_checklist, 5 тестов), src/main.rs (mod export, TaskCmd::Export, --markdown у List), docs/storage-and-tools-spec.md §8/§8.2+новый §8.3, README.md (CLI + раздел «Markdown checklist: export → import»).\n\nПРОВЕРКИ: cargo test -> 122 passed / 0 failed (export::tests: формат+parse, пустой проект, export→import roundtrip через Store, фильтр статусов). cargo build --release -> Finished. E2E %TEMP%\\run3_probe.py (TEMP-каталоги, скрипт не в репо): 26 проверок, FAILED 0 — экспорт 4 тасок (кириллица, вложенный отступ '  '), task list --markdown == task export, --status-фильтр (2 из 4), пустой проект, импорт в другой data-dir (все поля совпали), CRLF+BOM, флаги не перебивают метаданные, повторный импорт 0/4 skipped + sha не изменился, одна запись журнала на импорт, неизвестный проект (код 1 + data-dir), export без --markdown (код 1). probe_mcp PROBE OK (exactly 15 tools — MCP не менялся), probe_ui 133 checks OK, probe_parallel PARALLEL OK, живая доска GET /api/projects 200 + PID 9604 до и после.\n\nКОММИТ: 832fb45 (вместе с #60). Push не выполнялся.",
+      "status": "testing",
       "priority": "medium",
       "human_accepted": false,
-      "owner": null,
+      "owner": "developer3",
       "blocked_by": [
         55
       ],
       "created_at": "2026-11-29T21:33:10Z",
-      "updated_at": "2026-11-29T21:33:10Z"
+      "updated_at": "2026-11-30T13:33:51Z"
     },
     {
       "id": 58,
@@ -862,28 +862,28 @@
       "project": "taskcraft",
       "subject": "[DEF-4] CLI: без --data-dir ошибка «project not found» вместо подсказки про data-dir",
       "description": "Дефект из независимой приёмки фазы C прогона #34 (tester2, 2026-11-30, DEF-4, severity low; источник: C:\\Users\\109\\.qwen\\product-teams\\taskcraft\\phaseC1-report.md).\n\nФАКТ: вызов `taskcraft-cli.exe task list <project>` БЕЗ `--data-dir` и без env `TASKCRAFT_DATA_DIR` использует дефолт `data` относительно cwd и завершается с `project not found`, exit 1 — без указания, что причина в каталоге данных. Для агента это выглядит как «проекта нет», хотя проект существует в другом data-dir (тихая, вводящая в заблуждение ошибка).\n\nОЖИДАНИЕ: сообщение об ошибке называет фактический data-dir, который использован, и подсказывает как его задать: `--data-dir <path>` или env `TASKCRAFT_DATA_DIR`. Например: `project \"taskcraft\" not found in data dir \"C:\\cwd\\data\" (set --data-dir or TASKCRAFT_DATA_DIR)`. Тот же текст — в MCP-ответе (error message инструмента).\n\nREPRO: cd в каталог без data\\ → `taskcraft-cli.exe task list taskcraft` → stderr `project not found`, exit 1.\n\nСКОУП ФИКСА: сообщения об ошибках в store/CLI (и MCP), без изменения поведения поиска проекта; опционально — явный вывод data-dir в `project list`. Тест: юнит/интеграция на текст ошибки при отсутствии проекта в указанном data-dir.\n\nСвязь: переход продуктовой группы на taskcraft (#34) — роли работают через CLI-fallback (MCP не экспонируется in-process тиммейтам, #44), поэтому понятная ошибка про data-dir снижает риск ложных «проекта нет» у агентов.",
-      "result": "",
-      "status": "backlog",
+      "result": "ИСПРАВЛЕНО (DEF-4). Ненайденный проект теперь: project '<name>' not found in data dir '<абсолютный путь>' (set --data-dir <path> or TASKCRAFT_DATA_DIR; list projects: taskcraft-cli project list). Один и тот же текст в CLI stderr, в тексте ошибки MCP-инструмента и в 404-теле UI (общий StoreError::Display). Data dir печатается абсолютным (std::path::absolute). Поведение поиска проекта НЕ менялось: каталог не создаётся, существующий проект находится как раньше.\n\nФАЙЛЫ: src/store.rs:203-207 (вариант ProjectNotFound{name,data_dir}), 252-256 (Display), 596-613 (project_dir + data_dir_display); src/mcp.rs:764-776 (тест tool_errors_for_missing_project); src/ui.rs:522 (match), 789-793, 819-825, 923-936 (тесты); scripts/probe_ui.py:421-425, 497-501; docs/storage-and-tools-spec.md §3; README.md (Storage).\n\nПРОВЕРКИ: cargo test -> 122 passed / 0 failed (новый store::tests::project_not_found_names_the_data_dir_and_the_hint: префикс с реальным путём, обе подсказки, 'taskcraft-cli project list', data-dir не создан, существующий проект найден). E2E (%TEMP%\\run3_probe.py): D1 без --data-dir в пустом cwd -> rc 1, stderr: error: project 'taskcraft' not found in data dir 'B:\\Temp\\109\\tc-run3-...\\no-data-here\\data' (set --data-dir <path> or TASKCRAFT_DATA_DIR; list projects: taskcraft-cli project list), каталог data не создан; D2 явный --data-dir -> в тексте этот путь; D3 env TASKCRAFT_DATA_DIR -> в тексте этот путь. probe_ui (port 7923) UI PROBE OK (133 checks), probe_mcp PROBE OK, probe_parallel PARALLEL OK.\n\nОТКЛОНЕНИЕ от буквы: текст оформлен в стиле существующих ошибок (одинарные кавычки, как 'invalid status: ...') и подсказка указывает на реальную команду 'taskcraft-cli project list' вместо несуществующей 'task list-projects' из #68. Смысл требований сохранён.\n\nКОММИТЫ: 832fb45 (вместе с #57 — store.rs/README/docs общие) и 5c3db98 (probe_ui под новый текст). Push не выполнялся.",
+      "status": "testing",
       "priority": "low",
       "human_accepted": false,
-      "owner": null,
+      "owner": "developer3",
       "blocked_by": [],
       "created_at": "2026-11-29T22:00:06Z",
-      "updated_at": "2026-11-29T22:00:06Z"
+      "updated_at": "2026-11-30T13:33:51Z"
     },
     {
       "id": 61,
       "project": "taskcraft",
       "subject": "cargo fmt: repo-wide formatting pass (after BUS core, before push)",
       "description": "developer2 сознательно не запускал cargo fmt при #55 (диффы в чужих mcp.rs/ui.rs). Отдельный fmt-коммит после стабилизации BUS-ядра (T2-T7) и перед push: cargo fmt --all, проверить cargo test/clippy, один локальный коммит без push. Не смешивать с функциональными правками.",
-      "result": "",
-      "status": "backlog",
+      "result": "СДЕЛАНО. cargo fmt --all по всему репо (репо был не fmt-чист с v0.1: диффы в store.rs/mcp.rs/ui.rs/main.rs/import.rs/export.rs), отдельный коммит 5913208 «fmt: repo-wide», 6 файлов, +1023/-292. Функциональных правок нет.\n\nДОКАЗАТЕЛЬСТВО «только форматирование»: после удаления из обеих версий (HEAD vs результат fmt) всех пробельных символов, скобок {} и , ; источники совпадают байт-в-байт для всех 6 файлов (скрипт %TEMP%\\run3_fmt_check.py; rustfmt добавляет скобки вокруг многострочных match-арм и trailing comma — это и есть единственные не-пробельные изменения). cargo fmt --all --check после коммита -> чисто (FMT-CHECK-OK).\n\nПРОВЕРКИ после fmt: cargo test -> 122 passed / 0 failed; cargo build --release -> Finished (release, 32.5 s); cargo clippy --all-targets -> 7 warnings, все предсуществующие и ВНЕ моих правок (store.rs:515,516,902,1294; ui.rs:321,373,560; ни одна строка не входит в мои хунки), 0 errors; probe_mcp PROBE OK (15 tools); probe_ui 133 checks OK; probe_parallel PARALLEL OK; живая доска PID 9604 + GET /api/projects 200.\n\nКОММИТ: 5913208. Push не выполнялся.",
+      "status": "testing",
       "priority": "low",
       "human_accepted": false,
-      "owner": "developer2",
+      "owner": "developer3",
       "blocked_by": [],
       "created_at": "2026-11-29T22:25:49Z",
-      "updated_at": "2026-11-29T22:25:49Z"
+      "updated_at": "2026-11-30T13:33:51Z"
     },
     {
       "id": 62,
@@ -970,6 +970,34 @@
       ],
       "created_at": "2026-11-30T12:36:44Z",
       "updated_at": "2026-11-30T13:06:14Z"
+    },
+    {
+      "id": 68,
+      "project": "taskcraft",
+      "subject": "[RUN3] Pre-push пакет: #60 DEF-4 + #57 --markdown экспорт + #61 cargo fmt",
+      "description": "ЦЕЛЬ: подготовить репо к push — закрыть мелкий дефект CLI, добить пару import/export и прогнать форматирование.\n\nОКРУЖЕНИЕ\n- Репо B:\\code\\taskcraft, ветка master, HEAD e64ef30, 97 коммитов ahead origin/master, БЕЗ push (push — только по явной команде юзера).\n- Данные: B:\\code\\taskcraft\\data (проект taskcraft).\n- Живая доска: taskcraft-live.exe PID 9604, 127.0.0.1:7878 (HTTP 200) — НЕ трогать; сборки только с --target-dir в %TEMP%; /IM-kill запрещён; параллельные cargo-сборки на этой машине роняют rustc (STATUS_STACK_BUFFER_OVERRUN) — -j 1..3.\n\nПОРЯДОК И СОДЕРЖАНИЕ\n1) #60 (DEF-4, small) — CLI без --data-dir (и без TASKCRAFT_DATA_DIR) выдаёт «project not found» вместо подсказки. Нужно: если каталог данных/проект не найден — понятная ошибка с подсказкой «укажите --data-dir (или TASKCRAFT_DATA_DIR) и имя проекта; список проектов: task list-projects». Добавить тест на текст/код возврата.\n2) #57 (§8, medium) — --markdown экспорт: CLI `task export <project> --markdown [--status S ...]` → markdown-чеклист, совместимый с импортом (#55), roundtrip export→import в temp-каталоге сохраняет задачи (id не обязаны совпадать, обязательны subject/status/priority/owner/description). Спека — docs/storage-and-tools-spec.md §8 и as-built §8.2; обновить README и спеку as-built.\n3) #61 (fmt, small) — repo-wide `cargo fmt` ПОСЛЕДНИМ (после #60/#57), отдельным коммитом «fmt: repo-wide». Проверить, что diff — только форматирование (cargo test/build зелёные, clippy без новых ошибок).\n\nПРАВИЛА\n- Таски конвейера только в taskcraft; owner явно, полный result.\n- Коммиты: `git add <свои файлы>` без -A/-a; перед коммитом `git diff --cached --stat`; чужой WIP не коммитить; worktree/архив для независимых замеров.\n- Проверки в result: cargo test (ожидается 112+ к текущим), cargo build --release, профильные probe_*, roundtrip для #57, живая доска цела (PID 9604 + GET /api/projects 200).\n- Итог каждой таски — в result, статус testing; закрытие — лидер после вердикта tester'а.\n\nAC прогона: #60/#57/#61 закрыты с evidence; cargo test/build зелёные; дерево чистое (кроме data); НИКАКОГО push.",
+      "result": "ПАКЕТ ВЫПОЛНЕН полностью, оба шага + fmt. Коммиты в master (без push, было 97 ahead -> 100 ahead origin/master):\n- 832fb45 «#60 DEF-4: project-not-found names the searched data dir + hint; #57 --markdown export (import-compatible roundtrip)» — 8 файлов, +583/-33\n- 5913208 «fmt: repo-wide» — 6 файлов, +1023/-292 (только форматирование, доказано нормализацией + cargo fmt --check)\n- 5c3db98 «#60: probe_ui asserts the new project-not-found text (prefix match)» — scripts/probe_ui.py\n\n#60: сообщение project '<name>' not found in data dir '<abs>' (set --data-dir <path> or TASKCRAFT_DATA_DIR; list projects: taskcraft-cli project list) — в CLI stderr, ошибке MCP и 404 UI; поиск проекта не менялся. Отклонение: подсказка указывает на реальную команду project list (в #68 было 'task list-projects', такой команды нет), кавычки одинарные как в остальных ошибках.\n#57: task export <project> --markdown [--status S ...] + task list --markdown; формат импорт-совместим, метаданные таски (status/priority/owner) в однострочном '<!-- taskcraft: {json} -->' над задачей, импорт их понимает (неизвестные ключи игнорируются, ошибки с номером строки); roundtrip сохраняет subject/status/priority/owner/description. Экспорт read-only (журнал не пишет) — осознанное отличие от буквы «одна запись JOURNAL.md на экспорт» в #57, вынесено в §8.3 спеки на решение лидера.\n#61: cargo fmt --all отдельным коммитом, diff только форматирование.\n\nПРОВЕРКИ (сборки только с --target-dir %TEMP%\\tc-run3-target, -j 2): cargo test 122 passed / 0 failed (было 112); cargo build --release Finished; cargo clippy --all-targets 7 warnings все предсуществующие (0 errors, ни одного в моих строках); cargo fmt --all --check чисто; E2E %TEMP%\\run3_probe.py 26/26 PASS (DEF-4 D1-D3, экспорт/импорт/roundtrip/CRLF+BOM/фильтры/пустой проект/повторный импорт/журнал/неизвестный проект); probe_mcp PROBE OK (15 tools, MCP не менялся), probe_ui UI PROBE OK (133 checks, port 7923), probe_parallel PARALLEL OK (port 7924).\n\nОКРУЖЕНИЕ: живая доска не тронута — taskcraft-live.exe PID 9604, GET /api/projects 200 до и после, порт 7878 не использовался; taskkill не применялся; сборки только в %TEMP%; дерево чистое кроме data/taskcraft/tasks.json (живые данные трекера, не коммитил). Push НЕ выполнялся (100 ahead).\n\nОТКРЫТЫЙ ВОПРОС для лидера: писать ли запись в JOURNAL.md на экспорт (сейчас read-only).",
+      "status": "testing",
+      "priority": "high",
+      "human_accepted": false,
+      "owner": "developer3",
+      "blocked_by": [],
+      "created_at": "2026-11-30T13:16:48Z",
+      "updated_at": "2026-11-30T13:33:51Z"
+    },
+    {
+      "id": 69,
+      "project": "taskcraft",
+      "subject": "[RUN3] Приёмка: #60 DEF-4 + #57 markdown export + #61 fmt (HEAD 5c3db98)",
+      "description": "ПРИЁМКА RUN3. HEAD 5c3db98 (база e64ef30). Проверяемая работа: #60 DEF-4, #57 --markdown экспорт, #61 cargo fmt. Полные ТЗ и итоги исполнителя — task get 60 / 57 / 61. Приёмка read-only: репо B:\\code\\taskcraft не менять, свои temp data-dir и свои порты для probe_ui, живая доска PID 9604 (127.0.0.1:7878) только read-only, сборки с --target-dir в B:\\Temp\\109 и -j 2, без push.",
+      "result": "",
+      "status": "in_progress",
+      "priority": "high",
+      "human_accepted": false,
+      "owner": "tester4",
+      "blocked_by": [],
+      "created_at": "2026-11-30T13:34:39Z",
+      "updated_at": "2026-11-30T13:58:33Z"
     }
   ]
 }
