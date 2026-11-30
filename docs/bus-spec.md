@@ -89,7 +89,7 @@
 | in_progress, lease истёк, force=true | как первая строка | Task |
 | status != in_progress | без изменений | `task #N is not in progress` |
 
-`force` доступен только CLI (`task release <project> <id> --agent <a> --force`), в MCP-схеме отсутствует.
+`force` доступен только CLI (`task release <project> <id> --agent <a> --force`), в MCP-схеме отсутствует. As-built T6 (#50): forced release аудируется system-комментарием `released by force from '<old>' (lease expired)`; обычный release (свой живой захват) комментарий не пишет.
 
 3.3. `task_next { project, agent, role?, require_owner? }` → Task | null
 Критерии выбора: `status == pending` **либо** (`status == in_progress` **и** lease истёк, т.е. `lease_until` < now); «истёк» вычисляется сравнением `lease_until` (RFC3339, UTC) с текущим временем при каждом снапшоте — включая каждый тик `poll_ms` внутри long-poll `task_wait` (§4.1), а не один раз на входе в вызов; все `blocked_by` в `completed` (или `deleted`); захват свободен либо lease истёк; при `require_owner=true` — owner null или == agent; если задан `role` — учитывается как подсказка (фильтр по совпадению с subject-префиксом не делаем, роль только для логов/сортировки). Порядок: priority (critical > high > medium > low), затем id по возрастанию. Пустой результат — `null`, isError=false (это не ошибка, а «нет работы»).
@@ -100,6 +100,8 @@
 | in_progress, claimed_by==agent | lease_until=now+lease_ttl, updated_at=now | Task |
 | in_progress, claimed_by!=agent | без изменений | `task #N is not claimed by '<agent>'` |
 | status != in_progress | без изменений | `task #N is not in progress` |
+
+As-built T6 (#50): `lease_ttl` — параметр claim/heartbeat (`--lease-ttl`, MCP-поле, дефолт 600, 60..86400), НЕ поле задачи (Д20 — формат `tasks.json` меняется один раз); фактический ttl = `lease_until − claimed_at`. Heartbeat продлевает и свой истёкший захват (`claimed_by == agent`) — это не перезахват, system-комментарий не пишется; `claimed_at`/`status`/`claimed_by` не меняются.
 
 3.5. Общие ошибки фазы: `invalid lease_ttl: <n> (allowed: 60..86400)`; тексты §2 storage-and-tools-spec (project not found, task not found, storage busy, corrupt file) используются без изменений.
 
