@@ -1,7 +1,7 @@
 //! Markdown checklist export (§8, as-built §8.2, task #57).
 //!
 //! The output is exactly what `crate::import::parse_checklist` reads back, so
-//! `task export --markdown` → `task import` keeps subject / status / priority / owner /
+//! `task export --markdown` → `task import` keeps subject / status / work_type / priority / owner /
 //! description (ids are reassigned by the import; the `"id"` key in the metadata comment is
 //! informational and ignored on import).
 
@@ -13,7 +13,7 @@ fn header(project: &str, count: usize) -> String {
     format!(
         "# {project} — task export ({count} task(s))\n\n\
          <!-- taskcraft export: import back with `taskcraft-cli task import <project> <file>`; \
-         status/priority/owner of every task follow in the `taskcraft:` comment above it. -->\n\n"
+         status/work_type/priority/owner of every task follow in the `taskcraft:` comment above it. -->\n\n"
     )
 }
 
@@ -34,6 +34,7 @@ pub fn render_checklist(project: &str, views: &[TaskView]) -> String {
         let meta = serde_json::json!({
             "id": t.id,
             "status": t.status.as_str(),
+            "work_type": t.work_type.as_str(),
             "priority": t.priority.as_str(),
             "owner": t.owner,
         });
@@ -85,6 +86,7 @@ mod tests {
                 description: description.into(),
                 result: String::new(),
                 status,
+                work_type: crate::store::WorkType::General,
                 priority,
                 human_accepted: false,
                 owner: owner.map(str::to_string),
@@ -130,7 +132,7 @@ mod tests {
         assert!(first < second, "{text}");
         assert!(
             text.contains(
-                "<!-- taskcraft: {\"id\":1,\"owner\":\"developer3\",\"priority\":\"high\",\"status\":\"pending\"} -->"
+                "<!-- taskcraft: {\"id\":1,\"owner\":\"developer3\",\"priority\":\"high\",\"status\":\"pending\",\"work_type\":\"general\"} -->"
             ),
             "{text}"
         );
@@ -141,6 +143,10 @@ mod tests {
         assert_eq!(items[0].description, "");
         assert_eq!(items[0].meta.status, Some(Status::Pending));
         assert_eq!(items[0].meta.priority, Some(Priority::High));
+        assert_eq!(
+            items[0].meta.work_type,
+            Some(crate::store::WorkType::General)
+        );
         assert_eq!(items[0].meta.owner, Some(Some("developer3".into())));
         assert_eq!(items[1].subject, "Вторая");
         assert_eq!(items[1].description, "строка 1\n\n    вложенный отступ");

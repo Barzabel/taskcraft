@@ -1,6 +1,6 @@
 {
   "project": "taskcraft",
-  "next_id": 74,
+  "next_id": 79,
   "tasks": [
     {
       "id": 1,
@@ -75,11 +75,11 @@
       "project": "taskcraft",
       "subject": "Автоназначение: валидация owner по типу работы",
       "description": "",
-      "result": "Проект правил подготовлен в docs/workflow-roles.md §11. Production-валидация owner по типу работы намеренно заблокирована до приёмки #71 и identity/role slice #70: нельзя выводить роль из имени owner или самозаявленной строки. После согласования нужны единые validate_owner/validate_claimant, fail-closed typed tasks, проверка итогового состояния под project lock и матричные тесты. Код не менялся.",
-      "status": "pending",
+      "result": "Реализована ролевая модель #5: Task.work_type default general; единый mapping owner/claimant roles; typed owner по agent_id из agents.json, не по имени; active session для claim; create/update/import/UI проверки под lock; optional session_id для claim/next/wait; CLI --work-type/--session-id; Markdown roundtrip. 22 MCP tools. Review fix: eligible_without_role исключает живой claim/blockers/owner mismatch до registry read; corrupt registry fail-closed для typed, но сохраняет general next/wait; import использует один lazy agents_snapshot. Повторный review: 0 Critical/Important. Финальный агентский прогон: cargo test 167/167, release 0, probe_mcp OK, bus agent POC OK; ранее UI probe 172, parallel OK, clippy 7 прежних. Human participant directory, direct claim testing, universal claim clear, deferred fencing/capability routing явно отложены в docs.",
+      "status": "completed",
       "priority": "medium",
       "human_accepted": false,
-      "owner": "agent-workflow",
+      "owner": "agent-workflow-impl",
       "claimed_by": null,
       "claimed_at": null,
       "lease_until": null,
@@ -87,7 +87,7 @@
         71
       ],
       "created_at": "2026-11-29T09:25:04Z",
-      "updated_at": "2026-11-30T18:38:45Z"
+      "updated_at": "2026-11-30T20:57:47Z"
     },
     {
       "id": 6,
@@ -1275,6 +1275,91 @@
       "blocked_by": [],
       "created_at": "2026-11-30T18:41:36Z",
       "updated_at": "2026-11-30T19:53:13Z"
+    },
+    {
+      "id": 74,
+      "project": "taskcraft",
+      "subject": "UI: убрать текст null из drawer при отсутствующих optional-секциях",
+      "description": "Дефект найден на живой доске: renderDrawer/renderDrawerWithTransfer передают null в нативный drawerBody.replaceChildren, что создаёт видимый текст null перед Ответ исполнителя, Ждёт, Блокирует и в конце drawer. Исправление: единый replaceDrawerChildren с flat+filter для null/undefined/false во всех вариантах drawer; contract test, probe_ui и browser DOM check. Не менять layout/tokens и не ломать edit/status/comments/drag/accept.",
+      "result": "Исправлено: renderDrawer/renderDrawerWithTransfer/edit используют replaceDrawerChildren с flat+filter null/undefined/false перед нативным replaceChildren. Больше нет текстовых null перед Ответ исполнителя/Ждёт/Блокирует и в конце drawer. Добавлены Rust contract test, probe_ui проверка и UI-spec инвариант. Проверки на интегрированном #5: cargo test 166/166, release build 0. Реальный headless Chrome на TEMP 7971: drawer #2 содержит 0 текстовых узлов null, optional-секции отсутствуют, формы/comments/transfer рендерятся; JS syntax/diff чистые. TEMP server остановлен.",
+      "status": "completed",
+      "priority": "high",
+      "human_accepted": false,
+      "owner": "kimi",
+      "claimed_by": null,
+      "claimed_at": null,
+      "lease_until": null,
+      "blocked_by": [],
+      "created_at": "2026-11-30T20:14:02Z",
+      "updated_at": "2026-11-30T20:45:07Z"
+    },
+    {
+      "id": 75,
+      "project": "taskcraft",
+      "subject": "UI: создание проекта с доски и из empty state",
+      "description": "Пользователь не видит способ создать проект через UI. Добавить явное действие создания проекта в шапке и empty state; имя обязательно, валидация существующего Store::project_create, strict JSON + существующие Content-Type/Origin/Host security, ошибки в форме, клавиатура/focus/Esc. После успеха проект появляется в selector и выбирается; можно создать первую задачу. Не добавлять удаление. Сохранить current project page/edit/task workflows. Добавить route/unit/probe/browser checks, docs/README. Работа ведётся в TEMP clone для параллельности с #5; родитель интегрирует.",
+      "result": "Реализовано создание проекта из header и empty state: strict POST /api/projects {name} -> 201, Store project_create, 409 duplicate/400 invalid, security до записи, no delete. UI форма с Enter/Esc/focus trap, ошибками, generation; после успеха проект выбирается и сохраняется, доступна первая задача. Review fixes: projectsRequestSequence + POST invalidation устраняет stale GET; polling обновляет projects+tasks и обнаруживает late POST; фокус на × во время запроса сохраняет Esc. Повторный review 0 Critical/Important. Интеграция с #5/#74/#76: cargo test 173/173, release 0, clippy 7 прежних, probe_ui 189, MCP/parallel/bus agent OK. Финальный browser: создание integrated + первая задача + drawer 0 null; mobile 320/390 без overflow, console/page errors 0.",
+      "status": "completed",
+      "priority": "high",
+      "human_accepted": false,
+      "owner": "agent-project-create",
+      "claimed_by": null,
+      "claimed_at": null,
+      "lease_until": null,
+      "blocked_by": [],
+      "created_at": "2026-11-30T20:15:39Z",
+      "updated_at": "2026-11-30T21:45:42Z"
+    },
+    {
+      "id": 76,
+      "project": "taskcraft",
+      "subject": "UI: цельная дизайн-полировка доски, drawer, форм и страницы проекта",
+      "description": "Пользователь считает текущий интерфейс сырым. Использовать unslop/frontend design как отдельную ветку. Product: локальная доска человека, координирующего агентов. Character: спокойный, точный, рабочий. World: верстак разработчика, terminal/git/plain files. Moments: поток статусов и changed/claim состояния реальных задач, без декоративных картинок. Signature: mono id + видимый путь к источнику. Улучшить иерархию/плотность/выравнивание header, колонок, карточек, drawer, форм, empty states, responsive; сохранить все функции, порядок контента, vanilla JS, offline и keyboard/a11y. Сначала audit и направление, затем реализация и screenshot/browser проверки. Не менять live data, не останавливать доску, не коммитить. Основной repo, только UI-зона; #5 сейчас правит другие файлы, #75 изолирован.",
+      "result": "Выполнена цельная дизайн-полировка UI: graphite text-3 #65707A с контрастом 5.06/4.67, компактная header, выровненные lane/cards, drawer 440px и inputs 36px, project page 1040px, responsive breakpoints, claim отдельно от owner. Сохранены все функции #2/#53/#72/#74, offline/vanilla/keyboard/reduced motion. Скриншоты after в B:/Temp/109/taskcraft-76-after-*.png. Независимый review 0 Critical/Important; mobile integration получила явную позицию #new-project-btn. Итоговый общий пакет: cargo test 173/173, release 0, UI probe 189, остальные probes OK; browser 21/21+4/4 на ветке и финальные integrated create/edit/drag/null/mobile проверки зелёные.",
+      "status": "completed",
+      "priority": "medium",
+      "human_accepted": false,
+      "owner": "agent-design",
+      "claimed_by": null,
+      "claimed_at": null,
+      "lease_until": null,
+      "blocked_by": [],
+      "created_at": "2026-11-30T20:51:13Z",
+      "updated_at": "2026-11-30T21:45:42Z"
+    },
+    {
+      "id": 77,
+      "project": "taskcraft",
+      "subject": "Эффективность агентского workflow: время, токены, порядок и измеримые улучшения",
+      "description": "Досконально изучить taskcraft как agentic harness и предложить приоритетные улучшения для экономии времени/токенов и порядка в агентской разработке. Прочитать реальный bus_agent/probes/store/MCP и docs #70/#71; отличать POC от настоящего LLM runner. Покрыть lifecycle/handoff, контекст и payload размеры, repeated polling, tool discovery, идемпотентность, resume/compaction, права и human acceptance, ошибки и наблюдаемость. Результат docs/agent-workflow-effectiveness.md: текущий путь с фактическими вызовами, bottlenecks, метрики (wall time, poll count, bytes, retries, conflicts, token proxy), минимальный MVP и поэтапная реализация с тестами. Сохранять local-first; не расширять multi-agent без измеримой базовой линии. Только исследование/документ, не product code, не live data, не коммит.",
+      "result": "Завершено исследование docs/agent-workflow-effectiveness.md. Доказано: bus_agent — POC без LLM, 7 JSON-RPC на успешную once-задачу; tokens/cache/cost = not_applicable, не 0. Найдены потери: ~125 snapshots за 25s idle (оценка), overlapping waits после client timeout, полные TaskView/дублирование JSON, result дублируется в comment, buffers растут, нет heartbeat/recovery/atomic handoff/fencing. Предложены JSONL trace, байты/RPC/latency metrics, один реальный model adapter с narrow tools и compact context, role-aware lifecycle, recovery, evidence и nonblocking human acceptance. Roadmap 5 срезов: baseline → adapter → lifecycle/context A/B → recovery → handoff. Fabro изучен отдельно: workflow templates, fidelity, immutable attempts, event trace, retry taxonomy/loop/stall guards; облако/SQL/центральный orchestrator не копируем. Review 0 Critical/Important; minor формулировка once/max-idle исправлена. Контрольный probe_bus_agent ALL CHECKS PASSED на TEMP. Product code не менялся.",
+      "status": "completed",
+      "priority": "high",
+      "human_accepted": false,
+      "owner": "agent-effectiveness",
+      "claimed_by": null,
+      "claimed_at": null,
+      "lease_until": null,
+      "blocked_by": [],
+      "created_at": "2026-11-30T20:51:13Z",
+      "updated_at": "2026-11-30T21:03:43Z"
+    },
+    {
+      "id": 78,
+      "project": "taskcraft",
+      "subject": "Исследование Dark Factory, AI Software Factory и Archon для taskcraft",
+      "description": "Параллельный read-only анализ https://github.com/coleam00/dark-factory-experiment (микс ai-software-factory + Archon), https://github.com/coleam00/ai-software-factory и https://github.com/coleam00/Archon. Цель: переносимые идеи для #77 и следующих срезов — workflow/orchestration, роли и handoff, evidence/gates, knowledge/context/MCP, время/токены, локальная эксплуатация. Отмечать подтверждённое кодом/доками, отличать от маркетинга, дать ссылки и риски. Не копировать тяжёлую инфраструктуру в local-first taskcraft без доказанной необходимости. Product code не менять.",
+      "result": "Завершено консолидированное исследование docs/external-factory-research.md: Fabro, Dark Factory, AI Software Factory, Archon main/archive, StrongDM. Есть таблица источник→доказано→перенять/нет, решения по time/tokens/order/quality, отрицательные уроки/ложные PASS, связь #70/#71/#73/#5/#77, 5 вертикальных срезов, риски/лицензии/неопределённости. Главный курс: один тонкий local-first runner, baseline → real adapter → independent calibrated tester → attempts/recovery/stall → handoff; human acceptance nonblocking. Код не менялся. Финальный review 0 Critical/Important/Minor.",
+      "status": "completed",
+      "priority": "medium",
+      "human_accepted": false,
+      "owner": "kimi",
+      "claimed_by": null,
+      "claimed_at": null,
+      "lease_until": null,
+      "blocked_by": [],
+      "created_at": "2026-11-30T21:05:11Z",
+      "updated_at": "2026-11-30T21:33:03Z"
     }
   ]
 }

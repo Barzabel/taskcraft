@@ -12,7 +12,7 @@
   --border-hover: #C9D1D7;
   --text: #1F2429;
   --text-2: #5B646D;
-  --text-3: #8A929B;
+  --text-3: #65707A;
   --accent: #245E9E;
   --accent-hover: #1D4F86;
   --ok: #2E7D4F;
@@ -29,7 +29,7 @@
 }
 * { box-sizing: border-box; }
 html, body { height: 100%; margin: 0; }
-body { font: 14px/1.4 var(--font); color: var(--text); background: var(--bg); }
+body { font: 14px/1.5 var(--font); color: var(--text); background: var(--bg); }
 .mono, code { font-family: var(--mono); font-variant-numeric: tabular-nums; }
 button { font: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer; }
 button:disabled { cursor: default; }
@@ -41,25 +41,27 @@ code { font-size: 12px; color: var(--text); }
 .content { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 
 /* ---------- header ---------- */
-.top { flex: none; height: var(--header-h); display: flex; align-items: center; gap: 16px; padding: 0 24px; background: var(--surface); border-bottom: 1px solid var(--border); }
-.wordmark { font: 600 15px/1 var(--mono); color: var(--text); }
-.src-path { margin-left: auto; font-size: 12px; color: var(--text-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.sync { display: inline-flex; align-items: center; gap: 8px; height: 28px; padding: 0 6px; border-radius: var(--radius-chip); font-size: 12px; color: var(--text-2); white-space: nowrap; }
+.top { flex: none; height: var(--header-h); display: flex; align-items: center; gap: 12px; padding: 0 24px; background: var(--surface); border-bottom: 1px solid var(--border); }
+.wordmark { flex: none; margin-right: 4px; font: 600 16px/1 var(--mono); color: var(--text); }
+.src-path { flex: 1; min-width: 0; margin-left: auto; font-size: 12px; color: var(--text-3); text-align: right; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.sync { flex: none; display: inline-flex; align-items: center; gap: 8px; height: 32px; padding: 0 8px; border-radius: var(--radius-chip); font-size: 12px; color: var(--text-2); white-space: nowrap; transition: background-color 120ms ease, color 120ms ease; }
 .sync:hover { background: var(--bg); color: var(--text); }
 .sync-dot { background: var(--text-3); }
 .sync[data-state="ok"] .sync-dot { background: var(--ok); }
 .sync[data-state="warn"] .sync-dot { background: var(--warn); }
 .sync[data-state="err"] .sync-dot { background: var(--err); }
-.mode { font-size: 12px; color: var(--text-3); }
+.mode { flex: none; padding-left: 12px; border-left: 1px solid var(--border); font-size: 12px; color: var(--text-3); white-space: nowrap; }
 
-.selector { position: relative; }
-.selector-btn { display: inline-flex; align-items: center; gap: 8px; height: 32px; padding: 0 8px 0 12px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-card); font: 500 16px/1 var(--font); color: var(--text); }
-.selector-btn:hover { border-color: var(--border-hover); }
-.selector-btn .icon { color: var(--text-2); transition: transform 120ms ease; }
+.selector { position: relative; flex: none; min-width: 0; }
+.selector-btn { display: inline-flex; align-items: center; gap: 8px; max-width: 100%; height: 32px; padding: 0 8px 0 12px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-card); font: 500 14px/1 var(--font); color: var(--text); transition: border-color 120ms ease, background-color 120ms ease; }
+.selector-btn:hover { border-color: var(--border-hover); background: var(--bg); }
+.selector-btn > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.selector-btn .icon { flex: none; color: var(--text-2); transition: transform 120ms ease; }
 .selector-btn[aria-expanded="true"] .icon { transform: rotate(180deg); }
-.selector-list { position: absolute; top: calc(100% + 4px); left: 0; z-index: 5; min-width: 240px; max-height: 320px; overflow-y: auto; display: flex; flex-direction: column; gap: 2px; padding: 4px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-card); }
-.selector-option { display: flex; align-items: center; justify-content: space-between; gap: 16px; height: 32px; padding: 0 8px; border-radius: var(--radius-chip); text-align: left; white-space: nowrap; }
-.selector-option.is-active { background: var(--bg); }
+.selector-list { position: absolute; top: calc(100% + 4px); left: 0; z-index: 30; min-width: 240px; max-height: 320px; overflow-y: auto; display: flex; flex-direction: column; gap: 2px; padding: 4px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-card); box-shadow: 0 8px 24px rgba(31, 36, 41, .06); }
+.selector-option { display: flex; align-items: center; justify-content: space-between; gap: 16px; min-height: 32px; padding: 4px 8px; border-radius: var(--radius-chip); text-align: left; white-space: nowrap; }
+.selector-option:hover { background: var(--bg); }
+.selector-option.is-active { background: var(--bg); box-shadow: inset 2px 0 0 var(--border-hover); }
 .selector-option[aria-selected="true"] { color: var(--accent); }
 .selector-option .mono { font-size: 12px; color: var(--text-3); }
 
@@ -70,17 +72,17 @@ code { font-size: 12px; color: var(--text); }
 .banner code { color: inherit; word-break: break-all; }
 
 /* ---------- board ---------- */
-.board-wrap { flex: 1; min-height: 0; overflow-x: auto; overflow-y: hidden; }
-.board { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(240px, 360px); justify-content: start; gap: 16px; height: 100%; padding: 12px 24px 0; }
-.col { display: flex; flex-direction: column; min-height: 0; min-width: 0; padding: 0 12px; }
-.col-head { flex: none; display: flex; align-items: center; gap: 8px; height: 32px; }
-.col-title { margin: 0; font: 500 13px/1 var(--font); color: var(--text-2); }
-.col-count { font-size: 12px; color: var(--text-3); }
-.lane { flex: 1; min-height: 0; overflow-y: auto; padding-bottom: 12px; scrollbar-gutter: stable; }
+.board-wrap { flex: 1; min-height: 0; overflow-x: auto; overflow-y: hidden; scrollbar-color: var(--border-hover) transparent; }
+.board { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(240px, 300px); justify-content: start; gap: 16px; height: 100%; padding: 16px 24px 24px; }
+.col { display: flex; flex-direction: column; min-height: 0; min-width: 0; }
+.col-head { flex: none; display: flex; align-items: center; gap: 8px; height: 36px; margin-bottom: 12px; padding: 0 2px; border-bottom: 1px solid var(--border); }
+.col-title { margin: 0; font: 500 13px/1.4 var(--font); color: var(--text); }
+.col-count { min-width: 20px; margin-left: auto; font-size: 12px; color: var(--text-3); text-align: right; }
+.lane { flex: 1; min-height: 0; overflow-y: auto; padding: 0 2px 16px; scrollbar-gutter: stable; scrollbar-color: var(--border-hover) transparent; }
 .lane-cards, .lane-skel { display: flex; flex-direction: column; gap: 8px; }
-.lane-empty { margin: 4px 0 0; font-size: 13px; line-height: 1.4; color: var(--text-3); }
-.lane-hint { margin: 4px 0 0; font-size: 12px; line-height: 1.4; color: var(--text-3); }
-.skel { height: 76px; background: var(--bg); border: 1px solid var(--border); border-radius: var(--radius-card); }
+.lane-empty { margin: 0; padding: 8px 2px; font-size: 13px; line-height: 1.5; color: var(--text-3); }
+.lane-hint { margin: 4px 0 0; padding: 0 2px; font-size: 12px; line-height: 1.5; color: var(--text-3); }
+.skel { height: 80px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-card); }
 
 .dot { flex: none; width: 8px; height: 8px; border-radius: 50%; }
 .dot.muted { background: var(--text-3); }
@@ -90,18 +92,19 @@ code { font-size: 12px; color: var(--text); }
 .dot.hollow { background: transparent; border: 2px solid var(--text-3); }
 .dot.hollow.accent { border-color: var(--accent); }
 
-.card { display: block; width: 100%; text-align: left; padding: 12px 16px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-card); transition: background-color 600ms ease, border-color 120ms ease; }
+.card { display: block; width: 100%; text-align: left; padding: 12px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-card); transition: background-color 600ms ease, border-color 120ms ease; }
 .card:hover { border-color: var(--border-hover); }
 .card.is-changed { background: var(--changed); transition: none; }
-.card.is-open { box-shadow: inset 2px 0 0 var(--accent); }
+.card.is-open { border-color: var(--border-hover); box-shadow: inset 2px 0 0 var(--accent); }
 .card:focus-within { outline: 2px solid var(--accent); outline-offset: 2px; }
-.card-row { display: flex; align-items: center; gap: 4px; margin-bottom: 4px; }
-.card-chip { flex: none; padding: 2px 6px; border-radius: var(--radius-chip); background: var(--bg); font-family: var(--mono); font-variant-numeric: tabular-nums; font-size: 12px; color: var(--text-3); }
-.card-priority { flex: none; padding: 2px 6px; border-radius: var(--radius-chip); background: var(--bg); font-family: var(--mono); font-variant-numeric: tabular-nums; font-size: 12px; font-weight: 400; color: var(--text-2); }
+.card-row { display: flex; align-items: center; gap: 4px; min-height: 20px; margin-bottom: 8px; }
+.card-chip { flex: none; padding: 2px 6px; border-radius: var(--radius-chip); background: var(--bg); font-family: var(--mono); font-variant-numeric: tabular-nums; font-size: 12px; line-height: 16px; color: var(--text-3); }
+.card-priority { flex: none; padding: 2px 6px; border-radius: var(--radius-chip); background: var(--bg); font-family: var(--mono); font-variant-numeric: tabular-nums; font-size: 12px; line-height: 16px; font-weight: 400; color: var(--text-2); }
 .card-priority.is-critical { color: var(--text); font-weight: 500; }
-.card-owner { margin-left: auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; color: var(--text-2); }
-.card-subject { margin: 0; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; width: 100%; text-align: left; background: none; border: 0; padding: 0; cursor: pointer; font: 500 14px/1.4 var(--font); color: var(--text); overflow-wrap: anywhere; }
+.card-owner { max-width: 46%; margin-left: auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--mono); font-size: 12px; color: var(--text-2); }
+.card-subject { margin: 0; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; width: 100%; text-align: left; background: none; border: 0; padding: 0; cursor: pointer; font: 500 14px/1.45 var(--font); color: var(--text); overflow-wrap: anywhere; }
 .card-subject:focus, .card-subject:focus-visible { outline: none; }
+.card-claim { display: inline-block; margin-top: 8px; margin-right: 8px; padding-left: 8px; border-left: 2px solid var(--accent); font-family: var(--mono); font-size: 12px; line-height: 16px; color: var(--text-2); }
 .card-accepted { display: inline-block; margin-top: 8px; margin-right: 4px; padding: 1px 6px 2px; border-radius: 4px; border: 1px solid var(--border); background: transparent; font-family: var(--mono); font-variant-numeric: tabular-nums; font-size: 12px; color: var(--text-2); }
 .card-block { display: inline-block; margin-top: 8px; padding: 2px 6px; border-radius: var(--radius-chip); background: var(--bg); font-family: var(--mono); font-variant-numeric: tabular-nums; font-size: 12px; color: var(--warn); }
 .card-more { color: var(--text-2); }
@@ -116,73 +119,82 @@ code { font-size: 12px; color: var(--text); }
 .card-error { margin: 8px 0 0; }
 
 /* ---------- full-area states ---------- */
-.state { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; padding: 24px; text-align: center; }
-.state-title { margin: 0; font: 500 16px/1.4 var(--font); color: var(--text); }
-.state-text { margin: 0; font-size: 14px; line-height: 1.4; color: var(--text-2); }
+.state { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; padding: 32px 24px; text-align: center; }
+.state-title { margin: 0; font: 500 20px/1.4 var(--font); color: var(--text); }
+.state-text { max-width: 560px; margin: 0; font-size: 14px; line-height: 1.5; color: var(--text-2); }
 .state-text code { color: var(--text); }
 .state-cmd { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 8px; margin-top: 8px; }
-.state-cmd code { padding: 8px 12px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-card); }
-.btn { display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 12px; border-radius: var(--radius-card); border: 1px solid transparent; font: 500 13px/1 var(--font); }
+.state-cmd code { max-width: 100%; padding: 8px 12px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-card); overflow-wrap: anywhere; }
+.btn { flex: none; display: inline-flex; align-items: center; justify-content: center; gap: 8px; height: 32px; padding: 0 12px; border-radius: var(--radius-card); border: 1px solid transparent; font: 500 13px/1 var(--font); white-space: nowrap; transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease; }
 .btn-quiet { background: var(--surface); border-color: var(--border); color: var(--text-2); }
-.btn-quiet:hover { border-color: var(--border-hover); color: var(--text); }
-.btn-primary { margin-top: 8px; background: var(--accent); border-color: var(--accent); color: #fff; }
-.btn-primary:hover { background: var(--accent-hover); border-color: var(--accent-hover); }
-.btn .icon { display: inline-flex; }
+.btn-quiet:not(:disabled):hover { border-color: var(--border-hover); color: var(--text); background: var(--bg); }
+.btn-primary { margin-top: 0; background: var(--accent); border-color: var(--accent); color: #fff; }
+.btn-primary:not(:disabled):hover { background: var(--accent-hover); border-color: var(--accent-hover); }
+.btn:disabled { opacity: .5; }
+.btn .icon { display: inline-flex; flex: none; }
 
 /* ---------- project page (#72) ---------- */
-.project-page { flex: 1; min-height: 0; overflow-y: auto; background: var(--surface); }
-.project-page-inner { width: min(860px, 100%); margin: 0 auto; padding: 32px 24px 48px; }
-.project-page-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 24px; margin-bottom: 24px; }
-.project-title { margin: 0; font: 500 24px/1.3 var(--font); overflow-wrap: anywhere; }
-.project-description { margin: 12px 0 0; max-width: 640px; font-size: 15px; line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; }
+.project-page { flex: 1; min-height: 0; overflow-y: auto; background: var(--bg); }
+.project-page-inner { width: min(1040px, 100%); margin: 0 auto; padding: 40px 32px 64px; }
+.project-page-head { display: flex; align-items: flex-end; justify-content: space-between; gap: 24px; margin-bottom: 24px; padding-bottom: 24px; border-bottom: 1px solid var(--border); }
+.project-page-head .field-label { margin-bottom: 8px; font-family: var(--mono); }
+.project-title { margin: 0; font: 500 28px/1.25 var(--font); overflow-wrap: anywhere; }
+.project-description { margin: 0 0 24px; max-width: 720px; font-size: 15px; line-height: 1.6; color: var(--text-2); white-space: pre-wrap; overflow-wrap: anywhere; }
 .project-empty { color: var(--text-3); }
 .project-actions { display: flex; flex: none; gap: 8px; }
-.project-section { margin-top: 24px; }
-.project-section-title { margin: 0 0 8px; font: 500 14px/1.4 var(--font); color: var(--text); }
-.project-about { margin: 0; padding: 16px; background: var(--bg); border: 1px solid var(--border); border-radius: var(--radius-card); font: 13px/1.6 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
-.project-links { margin: 0; padding-left: 20px; }
-.project-links li { margin: 4px 0; overflow-wrap: anywhere; }
-.project-links a { color: var(--accent); }
+.drawer-time.project-meta { max-width: 480px; grid-template-columns: 112px 1fr; margin: 0; padding: 16px 0 20px; border-top: 0; border-bottom: 1px solid var(--border); }
+.project-section { max-width: 840px; margin-top: 32px; }
+.project-section-title { margin: 0 0 12px; font: 500 16px/1.4 var(--font); color: var(--text); }
+.project-about { margin: 0; padding: 20px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-card); font: 13px/1.65 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
+.project-links { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
+.project-links li { margin: 0; overflow-wrap: anywhere; }
+.project-links a { color: var(--accent); text-underline-offset: 3px; }
+#project-form { max-width: 760px; }
 .project-about-editor { min-height: 320px; font-family: var(--mono); }
 
 /* ---------- drawer ---------- */
 .drawer-root { position: fixed; inset: var(--header-h) 0 0 0; z-index: 20; }
 .drawer-backdrop { position: absolute; inset: 0; }
-.drawer { position: absolute; top: 0; right: 0; bottom: 0; width: 400px; max-width: 100%; display: flex; flex-direction: column; background: var(--surface); border-left: 1px solid var(--border); }
-.drawer-head { flex: none; display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 16px 24px; border-bottom: 1px solid var(--border); }
+.drawer { position: absolute; top: 0; right: 0; bottom: 0; width: 440px; max-width: 100%; display: flex; flex-direction: column; background: var(--surface); border-left: 1px solid var(--border); }
+.drawer-head { flex: none; display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 64px; padding: 16px 24px; border-bottom: 1px solid var(--border); }
 .drawer-title { margin: 0; font: 500 16px/1.4 var(--font); color: var(--text); }
 .drawer-actions { display: flex; align-items: center; gap: 8px; }
-.icon-btn { display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 28px; border-radius: var(--radius-chip); color: var(--text-2); }
+.icon-btn { display: inline-flex; align-items: center; justify-content: center; width: 32px; height: 32px; border-radius: var(--radius-chip); color: var(--text-2); transition: background-color 120ms ease, color 120ms ease; }
 .icon-btn:hover { background: var(--bg); color: var(--text); }
-.drawer-body { flex: 1; min-height: 0; overflow-y: auto; padding: 24px; font-size: 14px; line-height: 1.55; color: var(--text); }
-.drawer-meta { display: flex; align-items: center; gap: 12px; font-size: 12px; color: var(--text-3); }
-.drawer-status { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--text-2); }
-.drawer-subject { margin: 8px 0 16px; font: 500 16px/1.4 var(--font); color: var(--text); overflow-wrap: anywhere; }
-.field { margin-bottom: 16px; }
-.field-label { display: block; margin-bottom: 4px; font-size: 12px; line-height: 1.4; color: var(--text-3); }
-.drawer-desc { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
-.chips { display: flex; flex-wrap: wrap; gap: 4px; }
-.chip-link { padding: 2px 6px; border-radius: var(--radius-chip); background: var(--bg); font-family: var(--mono); font-variant-numeric: tabular-nums; font-size: 12px; color: var(--accent); }
-.chip-link:hover { text-decoration: underline; }
+.drawer-body { flex: 1; min-height: 0; overflow-y: auto; padding: 24px 24px 32px; scrollbar-gutter: stable; font-size: 14px; line-height: 1.55; color: var(--text); }
+.drawer-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; min-height: 24px; font-size: 12px; color: var(--text-3); }
+.drawer-meta > .mono:first-child { padding: 2px 6px; border-radius: var(--radius-chip); background: var(--bg); color: var(--text-2); }
+.drawer-status { display: inline-flex; align-items: center; gap: 8px; font-size: 12px; color: var(--text-2); }
+.drawer-claim { color: var(--text-2); overflow-wrap: anywhere; }
+.drawer-subject { margin: 16px 0 24px; font: 500 18px/1.4 var(--font); color: var(--text); overflow-wrap: anywhere; }
+.field { margin-bottom: 20px; }
+.field-label { display: block; margin-bottom: 4px; font-size: 12px; line-height: 1.4; color: var(--text-2); }
+.field-hint { margin: 4px 0 0; font-size: 12px; line-height: 1.5; color: var(--text-3); }
+.drawer-desc { margin: 0; line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; }
+.chips { display: flex; flex-wrap: wrap; gap: 8px; }
+.chip-link { padding: 2px 6px; border: 1px solid var(--border); border-radius: var(--radius-chip); background: var(--surface); font-family: var(--mono); font-variant-numeric: tabular-nums; font-size: 12px; color: var(--accent); }
+.chip-link:not(:disabled):hover { border-color: var(--border-hover); background: var(--bg); }
 .chip-link:disabled { color: var(--text-3); text-decoration: none; }
 .chip-none { font-size: 13px; color: var(--text-3); }
-.drawer-time { display: grid; grid-template-columns: auto 1fr; gap: 4px 16px; margin: 0; font-size: 12px; line-height: 1.5; color: var(--text-2); }
+.drawer-time { display: grid; grid-template-columns: 96px 1fr; gap: 4px 16px; margin: 24px 0 0; padding-top: 16px; border-top: 1px solid var(--border); font-size: 12px; line-height: 1.5; color: var(--text-2); }
 .drawer-time dt { font-size: 12px; color: var(--text-3); }
 .drawer-time dd { margin: 0; font-family: var(--mono); font-variant-numeric: tabular-nums; }
 
 /* ---------- create form (§8.2) ---------- */
-.input { width: 100%; height: 32px; padding: 0 12px; background: var(--surface); border: 1px solid var(--border); border-radius: 6px; font: 400 14px/1.4 var(--font); color: var(--text); }
+.input { width: 100%; height: 36px; padding: 0 12px; background: var(--surface); border: 1px solid var(--border); border-radius: 6px; font: 400 14px/1.4 var(--font); color: var(--text); transition: border-color 120ms ease, background-color 120ms ease; }
+.input:hover:not(:disabled) { border-color: var(--border-hover); }
 .input:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
+.input:disabled { background: var(--bg); color: var(--text-2); }
 textarea.input { height: auto; min-height: 96px; padding: 8px 12px; line-height: 1.5; resize: vertical; }
-.form-project { font-size: 14px; line-height: 1.4; color: var(--text-2); overflow-wrap: anywhere; }
-.form-footer { display: flex; gap: 8px; margin-top: 16px; }
+.form-project { min-height: 36px; padding: 8px 12px; background: var(--bg); border: 1px solid var(--border); border-radius: var(--radius-card); font-family: var(--mono); font-size: 13px; line-height: 1.4; color: var(--text-2); overflow-wrap: anywhere; }
+.form-footer { display: flex; gap: 8px; margin-top: 8px; padding-top: 16px; border-top: 1px solid var(--border); }
 .form-footer .btn-primary { margin-top: 0; }
-.form-error { margin-top: 8px; font-size: 13px; line-height: 1.4; color: var(--err); }
+.form-error { margin-top: 8px; font-size: 13px; line-height: 1.5; color: var(--err); overflow-wrap: anywhere; }
 /* §10/#48: лента комментариев в drawer + форма ввода. Новый CSS — только .comment-*;
    токены §2, .input, .btn-primary, .form-error переиспользуются, семантических цветов нет
    (роль автора — нейтральный чип в graphite-системе, копия id-чипа). */
-.comment-list { display: flex; flex-direction: column; gap: 12px; }
-.comment { border-radius: 6px; transition: background-color 600ms ease; }
+.comment-list { display: flex; flex-direction: column; gap: 16px; }
+.comment { padding-left: 12px; border-left: 1px solid var(--border); border-radius: 0; transition: background-color 600ms ease; }
 .comment.is-changed { background: var(--changed); transition: none; }
 .comment-meta { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px; margin-bottom: 4px; }
 .comment-role { flex: none; padding: 2px 6px; border-radius: var(--radius-chip); background: var(--bg); font-family: var(--mono); font-size: 12px; font-weight: 400; color: var(--text-2); }
@@ -192,16 +204,17 @@ textarea.input { height: auto; min-height: 96px; padding: 8px 12px; line-height:
 .comment-empty { margin: 0; font-size: 13px; line-height: 1.4; color: var(--text-3); }
 .comment-skel { height: 32px; border-radius: 6px; background: var(--bg); }
 .comment-skel + .comment-skel { margin-top: 8px; }
-.comment-form { margin-top: 16px; }
+.comment-form { margin-top: 20px; }
 .comment-input { min-height: 72px; resize: vertical; line-height: 1.5; }
 /* §10.3/D3 (#65): `textarea.input` (0,1,1, 96px формы создания §8.2) перебивал `.comment-input`
    (0,1,0) — computed min-height комментария был 96px. Правило ниже (0,2,1) возвращает 72px. */
 textarea.input.comment-input { min-height: 72px; }
-.comment-form-footer { display: flex; gap: 8px; margin-top: 12px; }
+.comment-form-footer { display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px; }
 
 /* ---------- human actions in drawer (§8.3, §8.4) ---------- */
-.transfer { margin-top: 24px; }
-.accept-label { display: flex; align-items: center; gap: 8px; cursor: pointer; }
+.transfer { margin-top: 24px; padding-top: 20px; border-top: 1px solid var(--border); }
+.transfer .btn-primary { margin-top: 12px; }
+.accept-label { display: flex; align-items: center; gap: 8px; min-height: 32px; cursor: pointer; }
 .accept-label input.accept-flag { position: absolute; opacity: 0; width: 18px; height: 18px; margin: 0; pointer-events: none; }
 .accept-box { display: inline-flex; width: 18px; height: 18px; flex-shrink: 0; align-items: center; justify-content: center; border-radius: var(--radius-chip); border: 1.5px solid var(--border); background: var(--surface); transition: border-color 120ms ease, background-color 120ms ease; }
 .accept-flag:checked + .accept-box { border-color: var(--accent); background: var(--accent); }
@@ -211,17 +224,51 @@ textarea.input.comment-input { min-height: 72px; }
 .accept-flag:disabled + .accept-box { opacity: .55; cursor: default; }
 @media (prefers-reduced-motion: reduce) { .accept-box { transition: none; } }
 
-/* ---------- mobile ---------- */
-@media (max-width: 899px) {
-  .top { height: auto; flex-wrap: wrap; padding: 8px 24px; row-gap: 8px; }
-  .src-path { order: 10; flex-basis: 100%; margin-left: 0; white-space: normal; }
-  .board { grid-auto-columns: 85vw; }
+/* ---------- responsive ---------- */
+@media (max-width: 1199px) {
+  .top { height: auto; flex-wrap: wrap; padding: 12px 24px; row-gap: 8px; }
+  .src-path { order: 10; flex-basis: 100%; margin-left: 0; text-align: left; }
   .drawer-root { inset: 0; }
+}
+@media (max-width: 899px) {
+  .top { padding: 12px 16px; }
+  .board { grid-auto-columns: 85vw; padding: 16px 16px 24px; }
   .drawer { width: 100%; border-left: 0; }
+  .project-page-inner { padding: 32px 24px 48px; }
+}
+@media (max-width: 699px) {
+  .project-page-head { display: block; }
+  .project-actions { margin-top: 16px; }
+  .project-title { font-size: 24px; }
+  .drawer-time.project-meta { grid-template-columns: 96px 1fr; }
+}
+@media (max-width: 599px) {
+  .top { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 8px; padding: 12px 16px; }
+  .wordmark { grid-column: 1; grid-row: 1; margin-right: 0; }
+  .selector { grid-column: 2; grid-row: 1; width: 100%; }
+  .selector-btn { width: 100%; }
+  #new-task-btn { grid-column: 3; grid-row: 1; }
+  #new-project-btn { grid-column: 1; grid-row: 2; justify-self: start; }
+  #project-page-btn { grid-column: 2; grid-row: 2; justify-self: start; }
+  .sync { grid-column: 3; grid-row: 2; justify-self: end; }
+  .mode { grid-column: 1; grid-row: 3; padding-left: 0; border-left: 0; }
+  .src-path { grid-column: 2 / 4; grid-row: 3; text-align: right; }
+  .board { grid-auto-columns: 85vw; gap: 12px; }
+  .drawer-head { min-height: 56px; padding: 12px 16px; }
+  .drawer-body { padding: 20px 16px 24px; }
+  .drawer-subject { font-size: 16px; }
+  .input { font-size: 16px; }
+  .project-page-inner { padding: 24px 16px 48px; }
+  .project-about { padding: 16px; }
+  .state { padding: 32px 16px; }
+}
+@media (max-width: 359px) {
+  .wordmark { display: none; }
+  .selector { grid-column: 1 / 3; }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .card, .selector-btn .icon { transition: none; }
+  .card, .selector-btn, .selector-btn .icon, .sync, .icon-btn, .btn, .input { transition: none; }
   .card.is-changed { background: var(--surface); }
   .comment { transition: none; }
   .comment.is-changed { background: transparent; }
@@ -239,6 +286,7 @@ textarea.input.comment-input { min-height: 72px; }
       </button>
       <div class="selector-list" id="selector-list" role="listbox" aria-label="Проекты" hidden></div>
     </div>
+    <button type="button" class="btn btn-quiet" id="new-project-btn">Новый проект</button>
     <button type="button" class="btn btn-quiet" id="new-task-btn" disabled title="Сначала создайте проект через CLI/MCP">
       <svg class="icon" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 3.5v9M3.5 8h9"/></svg>
       Новая таска
@@ -272,7 +320,7 @@ textarea.input.comment-input { min-height: 72px; }
         <p class="form-error" id="project-error" role="alert" hidden></p>
         <div id="project-view">
           <p class="project-description" id="project-description"></p>
-          <dl class="drawer-time">
+          <dl class="drawer-time project-meta">
             <dt>Создан</dt><dd id="project-created">—</dd>
             <dt>Обновлён</dt><dd id="project-updated">—</dd>
             <dt>Автор</dt><dd id="project-author-view">—</dd>
@@ -327,6 +375,30 @@ textarea.input.comment-input { min-height: 72px; }
       </div>
     </header>
     <div class="drawer-body" id="drawer-body"></div>
+  </aside>
+</div>
+<div class="drawer-root" id="project-create-root" hidden>
+  <div class="drawer-backdrop" id="project-create-backdrop"></div>
+  <aside class="drawer" role="dialog" aria-modal="true" aria-labelledby="project-create-title">
+    <header class="drawer-head">
+      <h2 class="drawer-title" id="project-create-title">Новый проект</h2>
+      <button type="button" class="icon-btn" id="project-create-close" aria-label="Закрыть">
+        <svg class="icon" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg>
+      </button>
+    </header>
+    <div class="drawer-body">
+      <form id="project-create-form">
+        <div class="field">
+          <label class="field-label" for="project-create-name">Название</label>
+          <input class="input" id="project-create-name" type="text" autocomplete="off" required>
+        </div>
+        <div class="form-footer">
+          <button type="submit" class="btn btn-primary" id="project-create-submit" disabled title="Заполните название">Создать</button>
+          <button type="button" class="btn btn-quiet" id="project-create-cancel">Отмена</button>
+        </div>
+        <p class="form-error" id="project-create-error" role="alert" hidden></p>
+      </form>
+    </div>
   </aside>
 </div>
 <div class="drawer-root" id="form-root" hidden>
@@ -403,7 +475,11 @@ textarea.input.comment-input { min-height: 72px; }
     boardWrap: $('board-wrap'), board: $('board'), state: $('state'),
     drawerRoot: $('drawer-root'), drawerBackdrop: $('drawer-backdrop'), drawerTitle: $('drawer-title'),
     drawerClose: $('drawer-close'), drawerEdit: $('drawer-edit'), drawerBody: $('drawer-body'),
-    newTaskBtn: $('new-task-btn'), projectPageBtn: $('project-page-btn'),
+    newTaskBtn: $('new-task-btn'), newProjectBtn: $('new-project-btn'), projectPageBtn: $('project-page-btn'),
+    projectCreateRoot: $('project-create-root'), projectCreateBackdrop: $('project-create-backdrop'),
+    projectCreateForm: $('project-create-form'), projectCreateName: $('project-create-name'),
+    projectCreateSubmit: $('project-create-submit'), projectCreateCancel: $('project-create-cancel'),
+    projectCreateClose: $('project-create-close'), projectCreateError: $('project-create-error'),
     projectPage: $('project-page'), projectBack: $('project-back'), projectEdit: $('project-edit'),
     projectTitle: $('project-title'), projectError: $('project-error'), projectView: $('project-view'),
     projectDescription: $('project-description'), projectCreated: $('project-created'),
@@ -440,6 +516,7 @@ textarea.input.comment-input { min-height: 72px; }
   let pollTimer = null;
   let skeletonTimer = null;
   let inflight = false;
+  let projectsRequestSequence = 0;
   const drawerStack = [];    // open task ids, last = current
   let drawerReturnFocus = null;
   let drawerSnap = null;     // снимок данных открытой таски: перерисовка только при изменении
@@ -447,6 +524,8 @@ textarea.input.comment-input { min-height: 72px; }
   let editSessionGeneration = 0;
   let selectorActive = 0;
   let projectEditGeneration = 0;
+  let projectCreateGeneration = 0;
+  let projectCreateReturnFocus = null;
   const PROJECT_AUTHOR_KEY = 'taskcraft.ui.author';
 
   // ---------- helpers ----------
@@ -630,6 +709,7 @@ textarea.input.comment-input { min-height: 72px; }
         h('span', { class: 'card-priority' }),
         h('span', { class: 'card-owner' })),
       subject,
+      h('span', { class: 'card-claim', text: 'взято агентом', hidden: true }),
       h('span', { class: 'card-chip card-accepted', text: 'подтверждено человеком', hidden: true }),
       h('span', { class: 'card-block', hidden: true }),
       action,
@@ -667,8 +747,12 @@ textarea.input.comment-input { min-height: 72px; }
     // Raw enum value, always visible (incl. medium) per ui-spec §4.1.
     prioChip.textContent = prio.key;
     prioChip.classList.toggle('is-critical', prio.key === 'critical');
+    const claimedBy = typeof t.claimed_by === 'string' ? t.claimed_by : '';
     subject.setAttribute('aria-label', '#' + t.id + ' ' + statusLabel(t)
-      + ', приоритет ' + prio.key + ': ' + t.subject);
+      + ', приоритет ' + prio.key + (claimedBy ? ', взято агентом ' + claimedBy : '') + ': ' + t.subject);
+    const claim = card.querySelector('.card-claim');
+    claim.hidden = !claimedBy;
+    claim.title = claimedBy ? claimedBy + (t.lease_until ? ' · lease до ' + fmtDateTime(t.lease_until) : '') : '';
     // Бейдж человеческого подтверждения (§4.1, §8.4): отсутствие поля трактуем как false.
     card.querySelector('.card-accepted').hidden = t.human_accepted !== true;
     const block = card.querySelector('.card-block');
@@ -807,6 +891,7 @@ textarea.input.comment-input { min-height: 72px; }
     el.projectView.hidden = false;
     closeDrawer();
     closeForm();
+    closeProjectCreate(false);
     resetDrag();
     pendingMoves.clear();
     cards.clear();
@@ -881,6 +966,8 @@ textarea.input.comment-input { min-height: 72px; }
   function viewNoProjects() {
     const cmd = 'taskcraft-cli project create <name>';
     const note = h('span', { class: 'state-text', 'aria-live': 'polite' });
+    const create = h('button', { type: 'button', class: 'btn btn-primary', id: 'empty-project-create', text: 'Создать проект' });
+    create.addEventListener('click', () => openProjectCreate(create));
     const btn = h('button', { type: 'button', class: 'btn btn-quiet' }, COPY_ICON(), 'Скопировать');
     btn.addEventListener('click', async () => {
       let ok = false;
@@ -894,16 +981,20 @@ textarea.input.comment-input { min-height: 72px; }
     });
     return [
       h('h1', { class: 'state-title', text: 'Пока нет проектов' }),
-      h('p', { class: 'state-text', text: 'Создайте проект из терминала или через MCP' }),
+      h('p', { class: 'state-text', text: 'Создайте проект на доске или через CLI/MCP' }),
+      create,
       h('div', { class: 'state-cmd' }, h('code', { text: cmd }), btn),
       note,
     ];
   }
 
   function viewNoTasks() {
+    const create = h('button', { type: 'button', class: 'btn btn-primary', id: 'empty-task-create', text: 'Создать первую задачу' });
+    create.addEventListener('click', () => openForm());
     return [
       h('h1', { class: 'state-title', text: 'В этом проекте пока нет задач' }),
-      h('p', { class: 'state-text' }, 'Добавьте через CLI или MCP-инструмент ', h('code', { text: 'task_create' })),
+      h('p', { class: 'state-text' }, 'Добавьте первую задачу на доске или через CLI/MCP-инструмент ', h('code', { text: 'task_create' })),
+      create,
     ];
   }
 
@@ -956,7 +1047,9 @@ textarea.input.comment-input { min-height: 72px; }
   }
 
   async function loadProjects(reselect) {
+    const sequence = ++projectsRequestSequence;
     const list = await getJson('/api/projects');
+    if (sequence !== projectsRequestSequence) return;
     // Deterministic "first alphabetical" (code points, Latin before Cyrillic) — same order as `project list`;
     // localeCompare is locale-dependent (Cyrillic may sort first).
     state.projects = (Array.isArray(list) ? list : []).slice().sort((a, b) => (String(a.name) < String(b.name) ? -1 : String(a.name) > String(b.name) ? 1 : 0));
@@ -1081,18 +1174,16 @@ textarea.input.comment-input { min-height: 72px; }
     if (document.hidden || inflight) return;
     inflight = true;
     try {
-      if (!state.started || state.projects.length === 0) {
-        try {
-          await loadProjects(true);
-          state.netError = false;
-        } catch (e) {
-          state.netError = true;
-        }
-        renderHeader();
-        renderBanner();
-        renderState();
-        if (!state.project) return;
+      try {
+        await loadProjects(!state.started || state.projects.length === 0);
+        state.netError = false;
+      } catch (e) {
+        state.netError = true;
       }
+      renderHeader();
+      renderBanner();
+      renderState();
+      if (!state.project) return;
       await refreshTasks();
     } finally {
       inflight = false;
@@ -1106,6 +1197,10 @@ textarea.input.comment-input { min-height: 72px; }
   }
   function field(label, ...body) {
     return h('div', { class: 'field' }, h('div', { class: 'field-label', text: label }), ...body);
+  }
+  function replaceDrawerChildren(...children) {
+    const present = children.flat(Infinity).filter((c) => c !== null && c !== undefined && c !== false);
+    el.drawerBody.replaceChildren(...present);
   }
   function idChips(ids) {
     if (!Array.isArray(ids) || ids.length === 0) return h('span', { class: 'chip-none', text: '—' });
@@ -1350,11 +1445,12 @@ textarea.input.comment-input { min-height: 72px; }
     el.drawerTitle.textContent = 'Таска #' + t.id;
     el.drawerEdit.hidden = false;
     const prio = priorityInfo(t);
-    el.drawerBody.replaceChildren(
+    replaceDrawerChildren(
       h('div', { class: 'drawer-meta' },
         h('span', { class: 'mono', text: '#' + t.id }),
         h('span', { class: 'drawer-status' }, h('span', { class: 'dot ' + statusDot(t), 'aria-hidden': 'true' }), statusLabel(t)),
-        h('span', { class: 'card-priority' + (prio.key === 'critical' ? ' is-critical' : ''), text: prio.key })),
+        h('span', { class: 'card-priority' + (prio.key === 'critical' ? ' is-critical' : ''), text: prio.key }),
+        t.claimed_by ? h('span', { class: 'drawer-claim mono', text: 'claim: ' + t.claimed_by }) : null),
       h('h3', { class: 'drawer-subject', text: t.subject }),
       field('Исполнитель', t.owner ? h('span', { text: t.owner }) : h('span', { class: 'chip-none', text: 'не назначен' })),
       statusField(t),
@@ -1552,13 +1648,14 @@ textarea.input.comment-input { min-height: 72px; }
     const meta = h('div', { class: 'drawer-meta' },
       h('span', { class: 'mono', text: '#' + t.id }),
       h('span', { class: 'drawer-status' }, h('span', { class: 'dot ' + statusDot(t), 'aria-hidden': 'true' }), statusLabel(t)),
-      h('span', { class: 'card-priority' + (prio.key === 'critical' ? ' is-critical' : ''), text: prio.key }));
+      h('span', { class: 'card-priority' + (prio.key === 'critical' ? ' is-critical' : ''), text: prio.key }),
+      t.claimed_by ? h('span', { class: 'drawer-claim mono', text: 'claim: ' + t.claimed_by }) : null);
     if (editingTaskId === t.id) {
-      el.drawerBody.replaceChildren(meta, editForm(t, editSessionGeneration));
+      replaceDrawerChildren(meta, editForm(t, editSessionGeneration));
       drawerSnap = drawerSnapshot(t.id);
       return;
     }
-    el.drawerBody.replaceChildren(
+    replaceDrawerChildren(
       meta,
       h('h3', { class: 'drawer-subject', text: t.subject }),
       field('Исполнитель', t.owner ? h('span', { text: t.owner }) : h('span', { class: 'chip-none', text: 'не назначен' })),
@@ -1811,6 +1908,75 @@ textarea.input.comment-input { min-height: 72px; }
     }
   }
 
+  // ---------- project create (#75) ----------
+  function syncProjectCreateSubmit() {
+    const empty = el.projectCreateName.value.trim() === '';
+    const busy = el.projectCreateSubmit.getAttribute('aria-busy') === 'true';
+    el.projectCreateSubmit.disabled = busy || empty;
+    el.projectCreateSubmit.title = empty ? 'Заполните название' : '';
+  }
+
+  function openProjectCreate(origin) {
+    projectCreateGeneration += 1;
+    projectCreateReturnFocus = origin || el.newProjectBtn;
+    closeSelector();
+    closeDrawer();
+    closeForm();
+    for (const control of el.projectCreateForm.querySelectorAll('input, button')) control.disabled = false;
+    el.projectCreateSubmit.removeAttribute('aria-busy');
+    el.projectCreateName.value = '';
+    hideFieldError(el.projectCreateError);
+    syncProjectCreateSubmit();
+    el.projectCreateRoot.hidden = false;
+    el.projectCreateName.focus();
+  }
+
+  function closeProjectCreate(restoreFocus = true) {
+    if (el.projectCreateRoot.hidden) return;
+    const returnTo = projectCreateReturnFocus;
+    el.projectCreateRoot.hidden = true;
+    projectCreateGeneration += 1;
+    projectCreateReturnFocus = null;
+    el.projectCreateSubmit.removeAttribute('aria-busy');
+    if (!restoreFocus) return;
+    if (returnTo && returnTo.isConnected) returnTo.focus();
+    else el.newProjectBtn.focus();
+  }
+
+  async function submitProjectCreate(event) {
+    event.preventDefault();
+    const name = el.projectCreateName.value.trim();
+    if (!name || el.projectCreateSubmit.disabled) return;
+    const session = projectCreateGeneration;
+    hideFieldError(el.projectCreateError);
+    el.projectCreateSubmit.setAttribute('aria-busy', 'true');
+    for (const control of el.projectCreateForm.querySelectorAll('input, button')) control.disabled = true;
+    el.projectCreateClose.focus();
+    try {
+      const created = await postJson('/api/projects', { name });
+      if (session !== projectCreateGeneration) return;
+      projectsRequestSequence += 1;
+      state.projects = state.projects
+        .filter((project) => project.name !== created.name)
+        .concat({ name: created.name, created_at: created.created_at, task_count: 0 })
+        .sort((a, b) => (String(a.name) < String(b.name) ? -1 : String(a.name) > String(b.name) ? 1 : 0));
+      state.started = true;
+      closeProjectCreate(false);
+      chooseProject(created.name);
+      el.newTaskBtn.focus();
+    } catch (e) {
+      if (session !== projectCreateGeneration) return;
+      showFieldError(el.projectCreateError, e);
+    } finally {
+      if (session === projectCreateGeneration && !el.projectCreateRoot.hidden) {
+        el.projectCreateSubmit.removeAttribute('aria-busy');
+        for (const control of el.projectCreateForm.querySelectorAll('input, button')) control.disabled = false;
+        syncProjectCreateSubmit();
+        el.projectCreateName.focus();
+      }
+    }
+  }
+
   // ---------- create form (§8.2) ----------
   function syncSubmitState() {
     const empty = el.formSubject.value.trim() === '';
@@ -1829,6 +1995,7 @@ textarea.input.comment-input { min-height: 72px; }
   function openForm() {
     if (!state.project) return;
     // Форма и drawer взаимоисключающи (§8.2); черновик не сохраняем.
+    closeProjectCreate(false);
     closeDrawer();
     el.formProject.textContent = state.project;
     el.formSubject.value = '';
@@ -1916,6 +2083,23 @@ textarea.input.comment-input { min-height: 72px; }
     if (e.key !== 'Escape') return;
     e.preventDefault();
     if (!el.projectForm.hidden) cancelProjectEdit(); else closeProjectPage();
+  });
+
+  el.newProjectBtn.addEventListener('click', (event) => openProjectCreate(event.currentTarget));
+  el.projectCreateForm.addEventListener('submit', submitProjectCreate);
+  el.projectCreateName.addEventListener('input', syncProjectCreateSubmit);
+  el.projectCreateClose.addEventListener('click', () => closeProjectCreate());
+  el.projectCreateCancel.addEventListener('click', () => closeProjectCreate());
+  el.projectCreateBackdrop.addEventListener('click', () => closeProjectCreate());
+  el.projectCreateRoot.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') { e.preventDefault(); closeProjectCreate(); return; }
+    if (e.key !== 'Tab') return;
+    const focusables = el.projectCreateRoot.querySelectorAll('button:not([disabled]):not([hidden]), input:not([disabled])');
+    if (!focusables.length) return;
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+    else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
   });
 
   el.newTaskBtn.addEventListener('click', openForm);

@@ -3,6 +3,7 @@
 //! Binds 127.0.0.1 only, serves one embedded HTML page (no external assets),
 //! JSON read endpoints per docs/storage-and-tools-spec.md §4/§17 and human write routes:
 //!   GET  /api/projects                         -> [{"name","created_at","task_count"}]
+//!   POST /api/projects                         -> create {name} through Store::project_create
 //!   GET  /api/project?project=<name>           -> editable metadata + ABOUT.md
 //!   POST /api/project/edit?project=<name>      -> human edit {author, description?, links?, about?}
 //!   GET  /api/tasks?project=<name>             -> {"project","tasks":[Task]} (deleted hidden)
@@ -216,6 +217,7 @@ fn error_body(msg: &str) -> Vec<u8> {
 fn json_response(status: u16, body: &[u8]) -> Vec<u8> {
     let reason = match status {
         200 => "OK",
+        201 => "Created",
         400 => "Bad Request",
         403 => "Forbidden",
         404 => "Not Found",
@@ -265,6 +267,12 @@ fn method_not_allowed_response(allow: &str, msg: &str) -> Vec<u8> {
     let mut out = head.into_bytes();
     out.extend_from_slice(&body);
     out
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProjectCreatePayload {
+    name: String,
 }
 
 /// Strict v0.4 write payloads (§11): unknown keys are rejected by serde.
@@ -344,6 +352,7 @@ struct ProjectEditPayload {
 
 enum WriteRoute<'a> {
     Create,
+    ProjectCreate,
     ProjectEdit,
     Transfer(&'a str),
     Accept(&'a str),
@@ -355,6 +364,9 @@ enum WriteRoute<'a> {
 
 /// Human write routes (§11, §5.3, #2); anything else is not a write route.
 fn write_route_for(path: &str) -> Option<WriteRoute<'_>> {
+    if path == "/api/projects" {
+        return Some(WriteRoute::ProjectCreate);
+    }
     if path == "/api/project/edit" {
         return Some(WriteRoute::ProjectEdit);
     }
@@ -432,6 +444,27 @@ fn write_security(req: &Request) -> Option<Vec<u8>> {
 
 fn task_json_response(v: &TaskView) -> Vec<u8> {
     json_response(200, &serde_json::to_vec(v).expect("serialize task"))
+}
+
+fn handle_project_create(req: &Request, store: &Store) -> Vec<u8> {
+    let payload: ProjectCreatePayload = match serde_json::from_slice(&req.body) {
+        Ok(p) => p,
+        Err(e) => return json_response(400, &error_body(&e.to_string())),
+    };
+    match store.project_create(&payload.name) {
+        Ok(project) => json_response(
+            201,
+            &serde_json::to_vec(&project).expect("serialize created project"),
+        ),
+        Err(e) => {
+            let status = match e {
+                StoreError::ProjectExists(_) => 409,
+                StoreError::InvalidProjectName(_) => 400,
+                _ => error_status(&e),
+            };
+            json_response(status, &error_body(&e.to_string()))
+        }
+    }
 }
 
 fn handle_create(req: &Request, store: &Store) -> Vec<u8> {
@@ -677,6 +710,7 @@ fn route(req: &Request, store: &Store) -> Vec<u8> {
             }
             return match wr {
                 WriteRoute::Create => handle_create(req, store),
+                WriteRoute::ProjectCreate => handle_project_create(req, store),
                 WriteRoute::ProjectEdit => handle_project_edit(req, store),
                 WriteRoute::Transfer(id) => match id.parse::<u64>() {
                     Ok(n) => handle_transfer(req, store, n),
@@ -902,7 +936,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let store = Store::new(dir.path());
         let s = String::from_utf8(route(&req("POST", "/api/projects", ""), &store)).unwrap();
-        assert!(s.starts_with("HTTP/1.1 405"));
+        assert!(s.starts_with("HTTP/1.1 415"));
         // POST /api/tasks is a write route since v0.4: no Content-Type -> 415
         let s = String::from_utf8(route(&req("POST", "/api/tasks", ""), &store)).unwrap();
         assert!(s.starts_with("HTTP/1.1 415"));
@@ -985,6 +1019,182 @@ mod tests {
         assert!(arr[0]["created_at"].is_string());
         assert_eq!(arr[1]["name"], "broken");
         assert_eq!(arr[1]["task_count"], 0);
+    }
+
+    #[test]
+    fn write_project_create_persists_and_lists_empty_project() {
+        let dir = TempDir::new().unwrap();
+        let store = Store::new(dir.path());
+        let r = post_json(
+            "/api/projects",
+            "",
+            serde_json::json!({"name": "новый-проект"}),
+        );
+        let (status, _, created) = resp_parts(&route(&r, &store));
+        assert_eq!(status, 201, "{created}");
+        assert_eq!(created["name"], "новый-проект");
+        assert!(created["created_at"].is_string());
+        assert_eq!(created.as_object().unwrap().len(), 2);
+        assert!(dir.path().join("новый-проект/project.json").is_file());
+        assert!(dir.path().join("новый-проект/tasks.json").is_file());
+        assert!(
+            store
+                .task_list("новый-проект", None, None, None)
+                .unwrap()
+                .is_empty()
+        );
+
+        let projects: serde_json::Value =
+            serde_json::from_slice(&projects_payload(&store).unwrap()).unwrap();
+        assert_eq!(
+            projects,
+            serde_json::json!([{
+                "name": "новый-проект",
+                "created_at": created["created_at"],
+                "task_count": 0,
+            }])
+        );
+    }
+
+    #[test]
+    fn write_project_create_rejects_duplicate_invalid_and_non_strict_payloads() {
+        let dir = TempDir::new().unwrap();
+        let store = Store::new(dir.path());
+        store.project_create("existing").unwrap();
+        let before = std::fs::read(dir.path().join("existing/project.json")).unwrap();
+
+        let r = post_json("/api/projects", "", serde_json::json!({"name": "existing"}));
+        let (status, _, error) = resp_parts(&route(&r, &store));
+        assert_eq!(
+            (status, error["error"].as_str()),
+            (409, Some("project already exists: 'existing'"))
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join("existing/project.json")).unwrap(),
+            before
+        );
+
+        for (name, reason) in [
+            ("", "must not be empty"),
+            (
+                "../escape",
+                "must not contain \\ / : * ? \" < > | or control characters",
+            ),
+            ("name.", "must not end with a dot or space"),
+        ] {
+            let r = post_json("/api/projects", "", serde_json::json!({"name": name}));
+            let (status, _, error) = resp_parts(&route(&r, &store));
+            assert_eq!(status, 400, "{error}");
+            assert_eq!(
+                error["error"].as_str(),
+                Some(format!("invalid project name: {reason}").as_str())
+            );
+            assert_eq!(store.project_list().unwrap().len(), 1);
+        }
+        for body in [
+            serde_json::json!({}),
+            serde_json::json!({"name": "new", "description": "not accepted"}),
+            serde_json::json!({"name": 42}),
+        ] {
+            let (status, _, error) =
+                resp_parts(&route(&post_json("/api/projects", "", body), &store));
+            assert_eq!(status, 400, "{error}");
+        }
+        let malformed = write_req("/api/projects", "", OK_HEADERS, b"{ nope");
+        assert_eq!(resp_parts(&route(&malformed, &store)).0, 400);
+        assert_eq!(store.project_list().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn write_project_create_uses_security_before_store() {
+        let dir = TempDir::new().unwrap();
+        let store = Store::new(dir.path());
+        let body = serde_json::to_vec(&serde_json::json!({"name": "refused"})).unwrap();
+        for (headers, expected_status, expected_error) in [
+            (
+                vec![("host", "127.0.0.1:7878")],
+                415,
+                ERR_MEDIA_TYPE.to_string(),
+            ),
+            (
+                vec![
+                    ("content-type", "application/json"),
+                    ("host", "127.0.0.1:7878"),
+                    ("origin", "http://evil.example"),
+                ],
+                403,
+                err_origin(TEST_PORT),
+            ),
+            (
+                vec![
+                    ("content-type", "application/json"),
+                    ("host", "evil.example:7878"),
+                ],
+                403,
+                err_host(TEST_PORT),
+            ),
+        ] {
+            let r = write_req("/api/projects", "", &headers, &body);
+            let (status, _, error) = resp_parts(&route(&r, &store));
+            assert_eq!(status, expected_status);
+            assert_eq!(error["error"], expected_error);
+            assert!(!dir.path().join("refused").exists());
+        }
+        let r = write_req(
+            "/api/projects",
+            "",
+            &[
+                ("content-type", "application/json; charset=utf-8"),
+                ("host", "localhost:7878"),
+                ("origin", "http://localhost:7878"),
+            ],
+            &body,
+        );
+        assert_eq!(resp_parts(&route(&r, &store)).0, 201);
+        assert!(dir.path().join("refused/project.json").is_file());
+    }
+
+    #[test]
+    fn index_html_has_project_create_contract() {
+        for id in [
+            "new-project-btn",
+            "project-create-root",
+            "project-create-form",
+            "project-create-name",
+            "project-create-submit",
+            "project-create-cancel",
+            "project-create-close",
+            "project-create-error",
+        ] {
+            assert!(
+                INDEX_HTML.contains(&format!("id=\"{id}\"")),
+                "missing #{id}"
+            );
+        }
+        assert!(INDEX_HTML.contains("postJson('/api/projects', { name })"));
+        assert!(INDEX_HTML.contains("Создать первую задачу"));
+        assert!(INDEX_HTML.contains("function openProjectCreate("));
+        assert!(INDEX_HTML.contains("function closeProjectCreate("));
+        assert!(INDEX_HTML.contains("projectCreateReturnFocus"));
+        assert!(INDEX_HTML.contains("projectCreateGeneration"));
+        assert!(INDEX_HTML.contains("el.projectCreateRoot.addEventListener('keydown'"));
+        assert!(INDEX_HTML.contains("el.projectCreateClose.focus();"));
+        assert!(INDEX_HTML.contains("if (e.key === 'Escape')"));
+        assert!(!INDEX_HTML.contains("method: 'DELETE'"));
+    }
+
+    #[test]
+    fn index_html_sequences_and_polls_project_list() {
+        assert!(INDEX_HTML.contains("let projectsRequestSequence = 0;"));
+        assert!(INDEX_HTML.contains("const sequence = ++projectsRequestSequence;"));
+        assert!(INDEX_HTML.contains("if (sequence !== projectsRequestSequence) return;"));
+        assert!(INDEX_HTML.contains("projectsRequestSequence += 1;"));
+        let tick = INDEX_HTML
+            .split("async function tick()")
+            .nth(1)
+            .and_then(|tail| tail.split("// ---------- drawer ----------").next())
+            .expect("tick body");
+        assert!(tick.contains("await loadProjects(!state.started || state.projects.length === 0)"));
     }
 
     #[test]
@@ -1590,6 +1800,7 @@ mod tests {
         for m in ["PUT", "DELETE", "PATCH"] {
             for p in [
                 "/api/tasks",
+                "/api/projects",
                 "/api/tasks/1/transfer",
                 "/api/tasks/1/accept",
                 "/api/tasks/1/edit",
@@ -1605,7 +1816,7 @@ mod tests {
             }
         }
         // POST on non-write paths -> 405 Allow: GET exactly as before
-        for p in ["/api/projects", "/nope", "/api/tasks/5/other", "/"] {
+        for p in ["/nope", "/api/tasks/5/other", "/"] {
             let s = String::from_utf8(route(&req("POST", p, ""), &store)).unwrap();
             assert!(s.starts_with("HTTP/1.1 405"), "POST {p}: {s}");
             assert!(s.contains("Allow: GET\r\n"), "POST {p}: {s}");
@@ -1671,12 +1882,12 @@ mod tests {
         );
         // §8.2 CSS verbatim
         assert!(INDEX_HTML.contains(
-            ".input { width: 100%; height: 32px; padding: 0 12px; background: var(--surface); \
+            ".input { width: 100%; height: 36px; padding: 0 12px; background: var(--surface); \
              border: 1px solid var(--border); border-radius: 6px; font: 400 14px/1.4 var(--font); \
-             color: var(--text); }"
+             color: var(--text); transition: border-color 120ms ease, background-color 120ms ease; }"
         ));
         assert!(INDEX_HTML.contains(
-            ".form-error { margin-top: 8px; font-size: 13px; line-height: 1.4; color: var(--err); }"
+            ".form-error { margin-top: 8px; font-size: 13px; line-height: 1.5; color: var(--err); overflow-wrap: anywhere; }"
         ));
         assert!(
             INDEX_HTML.contains(
@@ -1988,6 +2199,18 @@ mod tests {
     }
 
     #[test]
+    fn drawer_filters_absent_optional_sections() {
+        assert!(INDEX_HTML.contains("function replaceDrawerChildren(...children)"));
+        assert!(INDEX_HTML.contains(
+            "children.flat(Infinity).filter((c) => c !== null && c !== undefined && c !== false)"
+        ));
+        assert_eq!(
+            INDEX_HTML.matches("el.drawerBody.replaceChildren(").count(),
+            1
+        );
+    }
+
+    #[test]
     fn index_html_has_human_actions_and_keyboard_contract() {
         // §8.3 «Передать в разработку»: тихая кнопка на backlog-карточке + блок в drawer
         assert!(
@@ -2014,7 +2237,7 @@ mod tests {
             ".card-action:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }"
         ));
         assert!(
-            INDEX_HTML.contains(".transfer { margin-top: 24px; }"),
+            INDEX_HTML.contains(".transfer { margin-top: 24px; padding-top: 20px; border-top: 1px solid var(--border); }"),
             "transfer block spacing (§8.3) missing"
         );
         // §8.4 чекбокс «Подтверждено человеком» (только completed) + бейдж на карточке
@@ -2028,7 +2251,7 @@ mod tests {
             "accept POST missing"
         );
         assert!(INDEX_HTML.contains(
-            ".accept-label { display: flex; align-items: center; gap: 8px; cursor: pointer; }"
+            ".accept-label { display: flex; align-items: center; gap: 8px; min-height: 32px; cursor: pointer; }"
         ));
         assert!(INDEX_HTML.contains(
             ".accept-box { display: inline-flex; width: 18px; height: 18px; \
@@ -2099,5 +2322,19 @@ mod tests {
             INDEX_HTML.contains("querySelector('.card-subject')"),
             "focus origin/return must target the subject button"
         );
+    }
+
+    #[test]
+    fn index_html_has_design_polish_contract() {
+        assert!(INDEX_HTML.contains("--text-3: #65707A;"));
+        assert!(INDEX_HTML.contains("width: 440px;"));
+        assert!(INDEX_HTML.contains("grid-template-columns: auto minmax(0, 1fr) auto;"));
+        assert!(INDEX_HTML.contains("class: 'card-claim'"));
+        assert!(INDEX_HTML.contains("text: 'взято агентом'"));
+        assert!(INDEX_HTML.contains("text: 'claim: ' + t.claimed_by"));
+        assert!(INDEX_HTML.contains("class=\"drawer-time project-meta\""));
+        assert!(INDEX_HTML.contains(".drawer-time.project-meta"));
+        assert!(INDEX_HTML.contains(".card:focus-within"));
+        assert!(INDEX_HTML.contains("@media (prefers-reduced-motion: reduce)"));
     }
 }

@@ -102,6 +102,10 @@ pub struct TaskCreateArgs {
     /// (default pending; deleted is not allowed on create).
     #[serde(default)]
     pub status: Option<String>,
+    /// Current work type: general|analysis|design|development|testing|coordination|acceptance
+    /// (default general). Typed owners must have a compatible role in agents.json.
+    #[serde(default)]
+    pub work_type: Option<String>,
     /// Priority: low|medium|high|critical (default medium).
     #[serde(default)]
     pub priority: Option<String>,
@@ -131,6 +135,9 @@ pub struct TaskUpdateArgs {
     /// New status (any of the 8, including deleted).
     #[serde(default)]
     pub status: Option<String>,
+    /// New work type (absent = unchanged); the final work_type + owner pair is validated.
+    #[serde(default)]
+    pub work_type: Option<String>,
     /// New priority: low|medium|high|critical (absent = unchanged).
     #[serde(default)]
     pub priority: Option<String>,
@@ -203,6 +210,10 @@ pub struct TaskClaimArgs {
     /// Lease length in seconds, 60..86400 (default 600 = 10 minutes).
     #[serde(default)]
     pub lease_ttl: Option<u64>,
+    /// Registered session id. Typed work requires an active compatible session; when supplied,
+    /// it must match the current session for agent. Legacy general work does not require it.
+    #[serde(default)]
+    pub session_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -238,6 +249,10 @@ pub struct TaskNextArgs {
     /// Only tasks with no owner or owned by this agent (default false).
     #[serde(default)]
     pub require_owner: Option<bool>,
+    /// Optional exact registration session; typed work is visible only to an active session
+    /// with a compatible role. role remains an informational hint for compatibility.
+    #[serde(default)]
+    pub session_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -252,6 +267,9 @@ pub struct TaskWaitArgs {
     /// Poll interval in milliseconds (50..5000, default 200).
     #[serde(default)]
     pub poll_ms: Option<u64>,
+    /// Optional exact registration session used for typed-work eligibility on every poll.
+    #[serde(default)]
+    pub session_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -391,9 +409,11 @@ impl TaskCraftServer {
         }
     }
 
-    #[tool(description = "Create a task. Returns the task with its new id and computed blocks.")]
+    #[tool(
+        description = "Create a task. work_type defaults to general; a typed owner must exist in agents.json with a compatible role. Returns the task with its new id and computed blocks."
+    )]
     fn task_create(&self, Parameters(args): Parameters<TaskCreateArgs>) -> CallToolResult {
-        match self.store.task_create(
+        match self.store.task_create_with_work_type(
             &args.project,
             &args.subject,
             args.description.as_deref().unwrap_or(""),
@@ -401,6 +421,7 @@ impl TaskCraftServer {
             args.priority.as_deref(),
             args.owner,
             args.blocked_by,
+            args.work_type.as_deref(),
         ) {
             Ok(v) => ok(v),
             Err(e) => err(e),
@@ -408,7 +429,7 @@ impl TaskCraftServer {
     }
 
     #[tool(
-        description = "Update a task: subject, description, result (executor's final answer; \"\" clears), status (8 values incl. deleted), priority (low/medium/high/critical), owner (null unassigns), blocked_by (full replacement). Absent fields are unchanged."
+        description = "Update a task: subject, description, result (executor's final answer; \"\" clears), status (8 values incl. deleted), work_type, priority (low/medium/high/critical), owner (null unassigns), blocked_by (full replacement). Absent fields are unchanged. The final work_type + owner pair is validated; typed assignment cannot change during a live claim."
     )]
     fn task_update(&self, Parameters(args): Parameters<TaskUpdateArgs>) -> CallToolResult {
         // §11: the field is explicit in the schema so an agent gets a refusal
@@ -418,7 +439,7 @@ impl TaskCraftServer {
                 "human_accepted can only be set by human via UI",
             )]);
         }
-        match self.store.task_update(
+        match self.store.task_update_with_work_type(
             &args.project,
             args.id,
             args.subject.as_deref(),
@@ -428,6 +449,7 @@ impl TaskCraftServer {
             args.priority.as_deref(),
             args.owner,
             args.blocked_by,
+            args.work_type.as_deref(),
         ) {
             Ok(v) => ok(v),
             Err(e) => err(e),
@@ -477,15 +499,16 @@ impl TaskCraftServer {
     }
 
     #[tool(
-        description = "Claim a pending task for this agent (atomic; bus-spec 3.1). Sets status=in_progress plus claimed_by/claimed_at/lease_until (now + lease_ttl, default 600 s, allowed 60..86400). Only pending tasks can be claimed, plus an in_progress task whose lease expired (re-claim, #50: the previous holder is recorded in a role=system comment and the task data is kept); claiming your own live claim is a no-op (updated_at unchanged). require_owner=true refuses a task owned by another agent. Errors: \"invalid status for claim: '<st>' (allowed: pending)\", \"task #N already claimed by '<agent>'\", \"task #N is assigned to '<owner>', not '<agent>'\", \"invalid agent: '<v>' (allowed: 1..64 chars of A-Za-z0-9._-)\", \"invalid lease_ttl: <n> (allowed: 60..86400)\"."
+        description = "Claim a pending task for this agent (atomic; bus-spec 3.1). Sets status=in_progress plus claimed_by/claimed_at/lease_until (now + lease_ttl, default 600 s, allowed 60..86400). Only pending tasks can be claimed, plus an in_progress task whose lease expired (re-claim, #50: the previous holder is recorded in a role=system comment and the task data is kept); claiming your own live claim is a no-op (updated_at unchanged). require_owner=true refuses a task owned by another agent. Typed work additionally requires an active, non-draining registration with a role compatible with work_type; optional session_id must match the current session. General work keeps legacy unregistered claim. Errors include invalid status/agent/lease_ttl, already claimed, assigned to another agent, not registered, expired/draining/stale session and role mismatch."
     )]
     fn task_claim(&self, Parameters(args): Parameters<TaskClaimArgs>) -> CallToolResult {
-        match self.store.task_claim(
+        match self.store.task_claim_with_session(
             &args.project,
             args.id,
             &args.agent,
             args.require_owner.unwrap_or(false),
             args.lease_ttl,
+            args.session_id.as_deref(),
         ) {
             Ok(v) => ok(v),
             Err(e) => err(e),
@@ -519,14 +542,15 @@ impl TaskCraftServer {
     }
 
     #[tool(
-        description = "Next work item for this agent (bus-spec 3.3): claim free (never claimed or its lease expired, #50), status pending or an abandoned in_progress, every blocked_by task completed or deleted, and (when require_owner) owner is null or this agent. Ordered by priority (critical>high>medium>low) then ascending id. Returns null when there is no work - that is NOT an error. role is an informational hint, not a filter."
+        description = "Next work item for this agent (bus-spec 3.3): claim free (never claimed or its lease expired, #50), status pending or an abandoned in_progress, every blocked_by task completed or deleted, and (when require_owner) owner is null or this agent. Typed work also requires an active compatible registration; optional session_id must match. General work remains available to unregistered legacy agents. Ordered by priority (critical>high>medium>low) then ascending id. Returns null when there is no work - that is NOT an error. role is an informational hint, not a filter."
     )]
     fn task_next(&self, Parameters(args): Parameters<TaskNextArgs>) -> CallToolResult {
-        match self.store.task_next(
+        match self.store.task_next_with_session(
             &args.project,
             &args.agent,
             args.role.as_deref(),
             args.require_owner.unwrap_or(false),
+            args.session_id.as_deref(),
         ) {
             Ok(Some(v)) => ok(v),
             Ok(None) => ok(serde_json::Value::Null),
@@ -535,15 +559,18 @@ impl TaskCraftServer {
     }
 
     #[tool(
-        description = "Long-poll wait for the next available task for an agent (bus-spec 4.1). Returns the first available task (same filter as task_next with require_owner=true) or null on timeout with waited_ms. Does not hold the lock; reads snapshots with poll_ms interval. Does not mutate files. timeout_ms (1..300000, default 30000), poll_ms (50..5000, default 200). Returns {task: Task|null, waited_ms: u64}."
+        description = "Long-poll wait for the next available task for an agent (bus-spec 4.1). Returns the first available task (same filter as task_next with require_owner=true, including active-session role eligibility for typed work) or null on timeout with waited_ms. Does not hold the lock; reads tasks and registration snapshots with poll_ms interval. Does not mutate files. timeout_ms (1..300000, default 30000), poll_ms (50..5000, default 200). Returns {task: Task|null, waited_ms: u64}."
     )]
     fn task_wait(&self, Parameters(args): Parameters<TaskWaitArgs>) -> CallToolResult {
         let timeout_ms = args.timeout_ms.unwrap_or(30000);
         let poll_ms = args.poll_ms.unwrap_or(200);
-        match self
-            .store
-            .task_wait(&args.project, &args.agent, timeout_ms, poll_ms)
-        {
+        match self.store.task_wait_with_session(
+            &args.project,
+            &args.agent,
+            timeout_ms,
+            poll_ms,
+            args.session_id.as_deref(),
+        ) {
             Ok((Some(v), waited_ms)) => {
                 ok(serde_json::json!({ "task": v, "waited_ms": waited_ms }))
             }
@@ -642,7 +669,7 @@ impl TaskCraftServer {
     }
 
     #[tool(
-        description = "Mark the matching live session draining (#73). This does not change tasks or existing claims and is idempotent without rewriting agents.json. Routing/draining enforcement is a later stage; legacy task operations are unchanged."
+        description = "Mark the matching live session draining (#73). This does not change tasks or existing claims and is idempotent without rewriting agents.json. Draining sessions receive no new typed work; general legacy task operations are unchanged."
     )]
     fn agent_drain(&self, Parameters(args): Parameters<AgentSessionArgs>) -> CallToolResult {
         let result = self
@@ -711,13 +738,15 @@ impl ServerHandler for TaskCraftServer {
              task_next (next claimable, unblocked task; null means no work), \
              task_wait (long-poll for work). \
              Identity is additive: agent_register/agent_heartbeat/agent_drain/\
-             agent_deregister/agent_list manage per-project registration sessions; legacy task \
-             calls do not require registration. \
+             agent_deregister/agent_list manage per-project registration sessions. General task \
+             calls do not require registration; typed work uses registry roles for owner and \
+             active-session claim/next/wait eligibility. \
              Discuss work with append-only comments carrying the author role \
              (task_comment_add/task_comments_read). \
              Statuses: backlog, refinement, \
-             pending, in_progress, testing, blocked, completed, deleted. Priorities: low, medium, \
-             high, critical (default medium). Data is human-readable \
+             pending, in_progress, testing, blocked, completed, deleted. Work types: general, \
+             analysis, design, development, testing, coordination, acceptance (default general). \
+             Priorities: low, medium, high, critical (default medium). Data is human-readable \
              under <data-root>/<project>/."
                 .into(),
         );
@@ -946,6 +975,7 @@ mod tests {
             subject: "Кириллица".into(),
             description: Some("описание".into()),
             status: Some("in_progress".into()),
+            work_type: None,
             priority: None,
             owner: Some("dev".into()),
             blocked_by: None,
@@ -960,6 +990,7 @@ mod tests {
             subject: " ".into(),
             description: None,
             status: None,
+            work_type: None,
             priority: None,
             owner: None,
             blocked_by: None,
@@ -975,6 +1006,7 @@ mod tests {
             subject: "t".into(),
             description: None,
             status: None,
+            work_type: None,
             priority: None,
             owner: Some("dev".into()),
             blocked_by: None,
@@ -1006,6 +1038,7 @@ mod tests {
             subject: "t".into(),
             description: None,
             status: None,
+            work_type: None,
             priority: None,
             owner: None,
             blocked_by: None,
@@ -1068,6 +1101,7 @@ mod tests {
             subject: "a".into(),
             description: None,
             status: None,
+            work_type: None,
             priority: None,
             owner: None,
             blocked_by: None,
@@ -1161,6 +1195,7 @@ mod tests {
             subject: "d".into(),
             description: None,
             status: None,
+            work_type: None,
             priority: None,
             owner: None,
             blocked_by: None,
@@ -1187,6 +1222,7 @@ mod tests {
             subject: "a".into(),
             description: None,
             status: None,
+            work_type: None,
             priority: None,
             owner: None,
             blocked_by: None,
@@ -1241,6 +1277,7 @@ mod tests {
             subject: "t".into(),
             description: None,
             status: Some("completed".into()),
+            work_type: None,
             priority: None,
             owner: None,
             blocked_by: None,
@@ -1289,5 +1326,169 @@ mod tests {
                 .unwrap();
         let v = structured(&s.task_create(Parameters(args)));
         assert_eq!(v["human_accepted"], json!(false));
+    }
+
+    #[test]
+    fn tool_work_type_defaults_and_validates_typed_owner() {
+        let (_dir, s) = server();
+        let registered = structured(&s.agent_register(Parameters(AgentRegisterArgs {
+            project: "p".into(),
+            agent_id: "dev-a".into(),
+            session_id: Some("session-dev".into()),
+            roles: vec!["developer".into()],
+            capabilities: vec![],
+            lease_ttl: None,
+        })));
+        assert_eq!(registered["state"], "active");
+
+        let legacy = structured(
+            &s.task_create(Parameters(
+                serde_json::from_value(json!({
+                    "project": "p", "subject": "legacy", "owner": "unregistered-human"
+                }))
+                .unwrap(),
+            )),
+        );
+        assert_eq!(legacy["work_type"], "general");
+        assert_eq!(legacy["owner"], "unregistered-human");
+
+        let typed = structured(
+            &s.task_create(Parameters(
+                serde_json::from_value(json!({
+                    "project": "p", "subject": "code", "work_type": "development",
+                    "owner": "dev-a"
+                }))
+                .unwrap(),
+            )),
+        );
+        assert_eq!(typed["work_type"], "development");
+
+        for (subject, work_type, owner, expected) in [
+            (
+                "unknown owner",
+                "development",
+                "developer2",
+                "not registered",
+            ),
+            ("wrong role", "testing", "dev-a", "not compatible"),
+            ("unknown type", "research", "dev-a", "invalid work_type"),
+        ] {
+            let result = s.task_create(Parameters(
+                serde_json::from_value(json!({
+                    "project": "p", "subject": subject, "work_type": work_type,
+                    "owner": owner
+                }))
+                .unwrap(),
+            ));
+            assert!(error_text(&result).contains(expected), "{result:?}");
+        }
+    }
+
+    #[test]
+    fn tool_typed_claim_rejects_generic_agent_without_mutation() {
+        let (dir, s) = server();
+        s.task_create(Parameters(
+            serde_json::from_value(json!({"project": "p", "subject": "typed"})).unwrap(),
+        ));
+        s.task_create(Parameters(
+            serde_json::from_value(json!({"project": "p", "subject": "legacy"})).unwrap(),
+        ));
+        let path = dir.path().join("p/tasks.json");
+        let mut data: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        data["tasks"][0]["work_type"] = json!("development");
+        std::fs::write(&path, serde_json::to_vec_pretty(&data).unwrap()).unwrap();
+        let before = std::fs::read(&path).unwrap();
+
+        let generic = s.task_claim(Parameters(TaskClaimArgs {
+            project: "p".into(),
+            id: 1,
+            agent: "generic".into(),
+            require_owner: None,
+            lease_ttl: None,
+            session_id: None,
+        }));
+        assert!(error_text(&generic).contains("not registered"));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+
+        let legacy = structured(&s.task_claim(Parameters(TaskClaimArgs {
+            project: "p".into(),
+            id: 2,
+            agent: "generic".into(),
+            require_owner: None,
+            lease_ttl: None,
+            session_id: None,
+        })));
+        assert_eq!(legacy["status"], "in_progress");
+    }
+
+    #[test]
+    fn tool_typed_update_and_routing_arguments() {
+        let (_dir, s) = server();
+        for (agent, role) in [("dev-a", "developer"), ("qa-a", "tester")] {
+            structured(&s.agent_register(Parameters(AgentRegisterArgs {
+                project: "p".into(),
+                agent_id: agent.into(),
+                session_id: Some(format!("session-{agent}")),
+                roles: vec![role.into()],
+                capabilities: vec![],
+                lease_ttl: None,
+            })));
+        }
+        structured(&s.task_create(Parameters(
+            serde_json::from_value(json!({"project": "p", "subject": "task"})).unwrap(),
+        )));
+        let updated = structured(
+            &s.task_update(Parameters(
+                serde_json::from_value(json!({
+                    "project": "p", "id": 1, "work_type": "development", "owner": "dev-a"
+                }))
+                .unwrap(),
+            )),
+        );
+        assert_eq!(updated["work_type"], "development");
+        let mismatch = s.task_update(Parameters(
+            serde_json::from_value(json!({"project": "p", "id": 1, "work_type": "testing"}))
+                .unwrap(),
+        ));
+        assert!(error_text(&mismatch).contains("not compatible"));
+
+        let next = structured(
+            &s.task_next(Parameters(
+                serde_json::from_value(json!({
+                    "project": "p", "agent": "dev-a", "session_id": "session-dev-a"
+                }))
+                .unwrap(),
+            )),
+        );
+        assert_eq!(next["id"], 1);
+        let waited = structured(
+            &s.task_wait(Parameters(
+                serde_json::from_value(json!({
+                    "project": "p", "agent": "dev-a", "session_id": "session-dev-a",
+                    "timeout_ms": 1000, "poll_ms": 50
+                }))
+                .unwrap(),
+            )),
+        );
+        assert_eq!(waited["task"]["id"], 1);
+        let claimed = structured(
+            &s.task_claim(Parameters(
+                serde_json::from_value(json!({
+                    "project": "p", "id": 1, "agent": "dev-a", "session_id": "session-dev-a"
+                }))
+                .unwrap(),
+            )),
+        );
+        assert_eq!(claimed["claimed_by"], "dev-a");
+
+        let switched = structured(
+            &s.task_update(Parameters(
+                serde_json::from_value(json!({
+                    "project": "p", "id": 1, "status": "completed"
+                }))
+                .unwrap(),
+            )),
+        );
+        assert_eq!(switched["human_accepted"], false);
     }
 }

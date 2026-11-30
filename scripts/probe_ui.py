@@ -3,8 +3,8 @@
 
 Запускает `taskcraft-cli ui` с временным каталогом данных (через --data-dir),
 готовит данные обычным CLI и проверяет HTTP-API доски, привязку к 127.0.0.1
-и остановку сервера. Проверяет human write-маршруты project/create/transfer/accept/status/comments
-и strict edit пяти полей (#2), security-отказы 415/403 с точными текстами и транспорт:
+и остановку сервера. Проверяет human write-маршруты project-create/task-create/transfer/accept/status/comments,
+strict edit пяти полей (#2), создание проекта из header/empty state (#75), security-отказы 415/403 и транспорт:
 тела >1 КБ (кириллица), Expect: 100-continue, второй запрос на том же соединении,
 "visyashchiy" klient ne blokiruet ostalnykh. S fazy D4 dopolnitelno: UI-kontrakt
 v served HTML (deystvie "Peredat v razrabotku", chekboks "Podtverzhdeno chelovekom",
@@ -36,7 +36,7 @@ ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_EXE = ROOT / "target" / "release" / "taskcraft-cli.exe"
 LABELS = ["Бэклог", "В проработке", "Очередь", "В разработке", "На тестировании", "Заблокированы", "Готово"]
 TASK_KEYS = {
-    "id", "project", "subject", "description", "result", "status", "priority",
+    "id", "project", "subject", "description", "result", "status", "work_type", "priority",
     "human_accepted", "owner", "blocked_by", "created_at", "updated_at", "blocks",
     # v0.5 шина (#46, §12.6): отдаются аддитивно, у незахваченной задачи = null
     "claimed_by", "claimed_at", "lease_until",
@@ -318,6 +318,13 @@ def main():
               and "http://" not in html.replace("http://www.w3.org/2000/svg", "")
               and "https://" not in html)
         check("7 колонок-статусов в HTML", all(label in html for label in LABELS))
+        check("HTML #76: graphite contrast, responsive shell и claim отдельно от owner",
+              "--text-3: #65707A;" in html and "width: 440px;" in html
+              and "grid-template-columns: auto minmax(0, 1fr) auto;" in html
+              and "class: 'card-claim'" in html and "text: 'взято агентом'" in html
+              and "text: 'claim: ' + t.claimed_by" in html
+              and 'class="drawer-time project-meta"' in html
+              and ".card:focus-within" in html)
         check("HTML: «Ответ исполнителя» ровно один раз (drawer, не карточка)",
               html.count("Ответ исполнителя") == 1)
         check("HTML: кнопка «Новая таска» и метка «запись: человек» (§8.1)",
@@ -344,6 +351,10 @@ def main():
               and "const activeEdit = editSessionGeneration === session" in html
               and "syncTasks(state.tasks.map((task) => task.id === t.id ? updated : task), true, !activeEdit)" in html
               and "renderDrawer(updated);" in html)
+        check("HTML: drawer не превращает отсутствующие секции в текст null",
+              "function replaceDrawerChildren(...children)" in html
+              and "children.flat(Infinity).filter((c) => c !== null && c !== undefined && c !== false)" in html
+              and html.count("el.drawerBody.replaceChildren(") == 1)
         check("HTML #72: страница проекта, форма и безопасные ссылки",
               all(x in html for x in (
                   'id="project-page-btn"', 'id="project-page"', 'id="project-back"',
@@ -358,6 +369,20 @@ def main():
                   "const generation = projectEditGeneration"))
               and html.count("generation !== projectEditGeneration") >= 2
               and "method: 'DELETE'" not in html)
+        check("HTML #75: создание проекта в header/empty state, strict POST и keyboard/focus",
+              all(x in html for x in (
+                  'id="new-project-btn"', "id: 'empty-project-create'", "id: 'empty-task-create'",
+                  'id="project-create-root"', 'id="project-create-form"',
+                  'id="project-create-name"', 'id="project-create-submit"',
+                  'id="project-create-cancel"', 'id="project-create-error"',
+                  "postJson('/api/projects', { name })", "Создать первую задачу",
+                  "projectCreateReturnFocus", "projectCreateGeneration",
+                  "let projectsRequestSequence = 0;", "const sequence = ++projectsRequestSequence;",
+                  "if (sequence !== projectsRequestSequence) return;", "projectsRequestSequence += 1;",
+                  "await loadProjects(!state.started || state.projects.length === 0)",
+                  "el.projectCreateClose.focus();",
+                  "el.projectCreateRoot.addEventListener('keydown'"))
+              and "method: 'DELETE'" not in html)
 
         # --- §11 D4: UI-контракт v0.4 в served HTML (transfer / accept / бейдж / клавиатура) ---
         check("HTML: действие «Передать в разработку» на карточке + тихая кнопка (§8.3)",
@@ -368,13 +393,14 @@ def main():
               and ".card-action:focus-visible { outline: 2px solid var(--accent); "
               "outline-offset: 2px; }" in html)
         check("HTML: блок передачи в drawer — .transfer margin-top 24 + POST /transfer (§8.3)",
-              ".transfer { margin-top: 24px; }" in html and "/transfer?project=" in html
+              ".transfer { margin-top: 24px; padding-top: 20px; border-top: 1px solid var(--border); }" in html
+              and "/transfer?project=" in html
               and "transfer-owner" in html)
         check("HTML: чекбокс «Подтверждено человеком» + POST /accept (§8.4)",
               "accept-label" in html and "Подтверждено человеком" in html
               and "/accept?project=" in html
               and ".accept-label { display: flex; align-items: center; gap: 8px; "
-              "cursor: pointer; }" in html
+              "min-height: 32px; cursor: pointer; }" in html
               and ".accept-box { display: inline-flex; width: 18px; height: 18px; "
               "flex-shrink: 0; align-items: center; justify-content: center; "
               "border-radius: var(--radius-chip); border: 1.5px solid var(--border); "
@@ -447,6 +473,66 @@ def main():
               and all(set(p) == {"name", "created_at", "task_count"} for p in projects),
               body.decode("utf-8", "replace"))
 
+        # --- #75: создание проекта через strict localhost write API ---
+        created_name = "ui-created"
+        st, created, _ = post_json(port, "/api/projects", {"name": created_name},
+                                   extra_headers=[f"Origin: http://localhost:{port}"],
+                                   host=f"localhost:{port}")
+        check("POST /api/projects -> 201 ProjectMeta через Store::project_create",
+              st == 201 and set(created or {}) == {"name", "created_at"}
+              and created.get("name") == created_name and bool(created.get("created_at")), (st, created))
+        created_meta = data_dir / created_name / "project.json"
+        created_tasks = data_dir / created_name / "tasks.json"
+        check("созданный проект имеет project.json и пустой tasks.json",
+              created_meta.is_file() and created_tasks.is_file()
+              and json.loads(created_tasks.read_text(encoding="utf-8"))["tasks"] == [])
+        st, _, body = http("GET", "/api/projects", port)
+        listed = {p["name"]: p for p in json_body(body)}
+        check("GET /api/projects содержит новый проект с task_count=0 и прежними 3 полями",
+              st == 200 and listed.get(created_name, {}).get("task_count") == 0
+              and set(listed.get(created_name, {})) == {"name", "created_at", "task_count"}, listed.get(created_name))
+        st, _, body = http("GET", f"/api/tasks?project={created_name}", port)
+        check("GET /api/tasks нового проекта -> пустая доска",
+              st == 200 and json_body(body) == {"project": created_name, "tasks": []}, body)
+
+        meta_sha = hashlib.sha256(created_meta.read_bytes()).hexdigest()
+        tasks_sha = hashlib.sha256(created_tasks.read_bytes()).hexdigest()
+        st, rejected, _ = post_json(port, "/api/projects", {"name": created_name})
+        check("project create дубль -> 409 точная ошибка, файлы не изменены",
+              st == 409 and rejected == {"error": f"project already exists: '{created_name}'"}
+              and hashlib.sha256(created_meta.read_bytes()).hexdigest() == meta_sha
+              and hashlib.sha256(created_tasks.read_bytes()).hexdigest() == tasks_sha, (st, rejected))
+        for payload, expected in (
+            ({"name": ""}, "invalid project name: must not be empty"),
+            ({"name": "bad/name"}, "invalid project name: must not contain"),
+            ({"name": "strict", "description": "x"}, "unknown field `description`"),
+            ({}, "missing field `name`"),
+        ):
+            st, rejected, _ = post_json(port, "/api/projects", payload)
+            check(f"project create rejection: {expected}",
+                  st == 400 and expected in (rejected or {}).get("error", ""), (st, rejected))
+        check("invalid project create не создал каталоги", not (data_dir / "bad").exists()
+              and not (data_dir / "strict").exists())
+        payload = json.dumps({"name": "refused"}).encode("utf-8")
+        no_ct = (b"POST /api/projects HTTP/1.1\r\nHost: " + ALLOWED_HOST.encode()
+                 + b"\r\nContent-Length: " + str(len(payload)).encode()
+                 + b"\r\nConnection: close\r\n\r\n" + payload)
+        st, _, rb = parse_response(raw_request(port, no_ct))
+        check("project create без Content-Type -> 415 точная ошибка",
+              st == 415 and json.loads(rb.decode("utf-8")) == {"error": ERR_MEDIA_TYPE}, rb[:120])
+        st, rejected, _ = post_json(port, "/api/projects", {"name": "refused"},
+                                    extra_headers=["Origin: http://evil.example"])
+        check("project create чужой Origin -> 403 точная ошибка",
+              st == 403 and rejected == {"error": ERR_ORIGIN}, (st, rejected))
+        st, rejected, _ = post_json(port, "/api/projects", {"name": "refused"},
+                                    host="evil.example:7878")
+        check("project create чужой Host -> 403 точная ошибка; отказов на диске нет",
+              st == 403 and rejected == {"error": ERR_HOST}
+              and not (data_dir / "refused").exists(), (st, rejected))
+        st, hd, _ = http("DELETE", "/api/projects", port)
+        check("DELETE /api/projects -> 405; удаление проекта не добавлено",
+              st == 405 and hd.get("Allow") == "GET, POST" and created_meta.is_file(), (st, hd))
+
         st, _, body = http("GET", "/api/tasks?project=alpha", port)
         doc = json_body(body)
         tasks = {t["id"]: t for t in doc.get("tasks", [])}
@@ -478,8 +564,9 @@ def main():
 
         st, _, body = http("GET", "/api/tasks?project=legacy", port)
         lt = json_body(body).get("tasks", [])
-        check('legacy файл без result -> API result=""',
-              st == 200 and len(lt) == 1 and lt[0].get("result") == "", body)
+        check('legacy файл без result/work_type -> API result="", work_type=general',
+              st == 200 and len(lt) == 1 and lt[0].get("result") == ""
+              and lt[0].get("work_type") == "general", body)
 
         # --- #72: read/edit страницы проекта, strict/security/no-op, tasks.json не меняется ---
         page_meta = data_dir / "alpha" / "project.json"
@@ -580,8 +667,8 @@ def main():
             check(f"{m} /api/tasks -> 405, Allow: GET, POST, {{error}}",
                   st == 405 and hd.get("Allow") == "GET, POST" and "error" in json_body(body), (st, hd))
         st, hd, body = http("POST", "/api/projects", port)
-        check("POST /api/projects (не write-путь) -> 405, Allow: GET, {error}",
-              st == 405 and hd.get("Allow") == "GET" and "error" in json_body(body), (st, hd))
+        check("POST /api/projects без Content-Type -> 415, {error}",
+              st == 415 and json_body(body) == {"error": ERR_MEDIA_TYPE}, (st, hd, body))
         st, hd, body = http("POST", "/nope", port)
         check("POST /nope -> 405, Allow: GET (как раньше)",
               st == 405 and hd.get("Allow") == "GET" and "error" in json_body(body), (st, hd))
@@ -612,8 +699,9 @@ def main():
 
         st, t, _ = post_json(port, "/api/tasks",
                              {"project": "w", "subject": "из UI", "description": "d"})
-        check("POST /api/tasks -> 200: backlog, owner null, human_accepted false, priority medium",
+        check("POST /api/tasks -> 200: backlog/general, owner null, human_accepted false, priority medium",
               st == 200 and t.get("status") == "backlog" and t.get("owner") is None
+              and t.get("work_type") == "general"
               and t.get("human_accepted") is False and t.get("priority") == "medium"
               and t.get("id") == 1, (st, t))
 
@@ -768,7 +856,7 @@ def main():
               and "commentsField(t)" in html,
               "commentsField/лента/empty/скелеты")
         check("HTML §10.1: лента — блоки (не карточки), meta = role-чип + mono author + mono time",
-              ".comment-list { display: flex; flex-direction: column; gap: 12px; }" in html
+              ".comment-list { display: flex; flex-direction: column; gap: 16px; }" in html
               and ".comment-meta { display: flex; flex-wrap: wrap; align-items: baseline; "
                   "gap: 8px; margin-bottom: 4px; }" in html
               and ".comment-author { font-family: var(--mono); font-size: 12px; "
@@ -783,7 +871,8 @@ def main():
               ".comment-text { margin: 0; font-size: 14px; font-weight: 400; line-height: 1.5; "
               "color: var(--text); white-space: pre-wrap; overflow-wrap: anywhere; }" in html)
         check("HTML §10.2: changed-сигнал 600 мс (--changed) и погашен при prefers-reduced-motion",
-              ".comment { border-radius: 6px; transition: background-color 600ms ease; }" in html
+              ".comment { padding-left: 12px; border-left: 1px solid var(--border); border-radius: 0; "
+              "transition: background-color 600ms ease; }" in html
               and ".comment.is-changed { background: var(--changed); transition: none; }" in html
               and ".comment.is-changed { background: transparent; }" in html
               and "node.classList.add('is-changed')" in html)
@@ -795,8 +884,9 @@ def main():
               and ".comment-input { min-height: 72px; resize: vertical; line-height: 1.5; }" in html
               and "class: 'input comment-input'" in html
               and "class: 'btn btn-primary', text: 'Отправить'" in html
-              and ".comment-form-footer { display: flex; gap: 8px; margin-top: 12px; }" in html
-              and ".comment-form { margin-top: 16px; }" in html)
+              and ".comment-form-footer { display: flex; justify-content: flex-end; gap: 8px; "
+                  "margin-top: 12px; }" in html
+              and ".comment-form { margin-top: 20px; }" in html)
         check("HTML §10.3: disabled + aria-busy, пока текст пуст после trim или запрос в полёте",
               "send.disabled = send.getAttribute('aria-busy') === 'true' "
               "|| input.value.trim() === '';" in html
@@ -990,7 +1080,7 @@ def main():
               st == 400 and json.loads(rb.decode("utf-8")).get("error", "").startswith("unknown field `extra`")
               and hashlib.sha256(wfile.read_bytes()).hexdigest() == sha_before, (st, rb[:80]))
         # A10 + #2: известные write-маршруты; /edit добавлен отдельно, удаления нет
-        write_routes = ["/api/tasks", "/api/tasks/1/transfer", "/api/tasks/1/accept",
+        write_routes = ["/api/tasks", "/api/projects", "/api/tasks/1/transfer", "/api/tasks/1/accept",
                         "/api/tasks/1/status", "/api/tasks/1/edit", "/api/project/edit"]
         for r in write_routes:
             st, t, _ = post_json(port, r + "?project=w", {})

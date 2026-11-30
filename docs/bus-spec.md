@@ -187,3 +187,12 @@ As-built T6 (#50): `lease_ttl` — параметр claim/heartbeat (`--lease-tt
 - R4. Комментарии отдельными файлами: много задач × много комментариев = много мелких файлов; для v0.5 приемлемо (задача = один файл), отказ от ротации.
 - R5. Частичная миграция: файл, где часть задач с `claimed_*`, часть без — валиден; тест на это обязателен в #46.
 - R6. Живая доска 7878 и data/ с прогоном #34: все прогоны приёмки только на temp data-dir, порт демона (когда появится) 7881.
+## 8. Дельта #5: `work_type` и role-aware eligibility
+
+Д23 (после #70/#71/#73, перекрывает Д22 в части неизменности Task/routing). В Task добавлен `work_type` с default `general`; key order и полный машинный контракт — `docs/storage-and-tools-spec.md` §19. Независимых `required_role`/`required_capabilities` нет. Матрица — `docs/workflow-roles.md` §5; роль берётся только из `agents.json`, а не из имени или self-declared `role`.
+
+Claim сохраняет атомарность, статусы, lease, owner guard и priority. Для не-general работы claim и expired reclaim дополнительно требуют active non-draining registration с разрешённой ролью. `task_claim`, `task_next`, `task_wait` принимают optional `session_id` для точной сверки с текущей session; без него разрешается текущая active registration данного `agent_id`. Ошибки роли/session происходят до мутации и system recovery comment. Повторный no-op текущего живого держателя не отзывается изменением registration. Claim по-прежнему не меняет owner.
+
+`task_next` и каждый poll `task_wait` фильтруют typed задачи по текущей active session и её ролям. Параметр `role` остаётся информационной подсказкой, а не фильтром. Пустой результат/таймаут не являются ошибками. `general` сохраняет прежний unregistered путь. Изменение roles или drain влияет только на последующие выдачи; существующие task lease, heartbeat, release и completion не получают новых session-обязанностей в этом срезе.
+
+UI/manual status и edit используют ту же итоговую owner-проверку; UI create форсирует `general`. `human_accepted`, forced release и claim-статусы не изменены. MCP tool count остаётся **22**; меняются только additive input properties и поля Task.

@@ -392,6 +392,46 @@ Out of scope (deferred): полное UI-редактирование subject/de
 
 18.5. Валидация: agent_id — прежний 1..64 `A-Za-z0-9._-`; caller-supplied session_id — 1..128 `A-Za-z0-9._-`; roles непустой, только `leader, manager, analyst, designer, developer, tester, agent`; capability — 1..128 `A-Za-z0-9._:-`, неизвестные id разрешены; roles/capabilities сортируются и дедуплицируются. Registration lease_ttl = default 120, диапазон 1..86400; ошибка `invalid registration lease_ttl: <n> (allowed: 1..86400)`. Пустой roles → `agent roles must not be empty`; остальные ошибки — `invalid agent role`, `invalid capability`, `invalid session_id` с allowed-набором.
 
-18.6. Совместимость и граница: старые проекты не требуют agents.json; прежние 15 tools и все legacy task/claim вызовы сохраняют сигнатуры и поведение. Route-поля Task, role-aware eligibility, workflow-матрица #71, UI/API реестра, client info и labels не добавляются. MCP identity mutations пишут JSON-события в stderr с request_id и сокращённым session_id; stdout остаётся только JSON-RPC.
+18.6. Совместимость и граница этапа #73: старые проекты не требуют agents.json; прежние 15 tools и все legacy task/claim вызовы сохраняют поведение. На этом этапе route-поля Task и role-aware eligibility ещё не добавлялись; последующая дельта #5 описана в §19. UI/API реестра, client info и labels по-прежнему не добавляются. MCP identity mutations пишут JSON-события в stderr с request_id и сокращённым session_id; stdout остаётся только JSON-RPC.
 
 18.7. Проверки: store lifecycle/validation, гонка 8 register одного agent_id → ровно один успех, независимые agent_id, expiry→new session + stale fencing, byte-integrity tasks/claims и corrupt registry, legacy operations поверх corrupt registry; MCP exact-22 + handler lifecycle; CLI lifecycle на temp data-dir. `probe_mcp.py` проверяет exact-22, identity lifecycle, UTF-8/LF, cross-process persistence и сокращение session в событиях; `probe_bus_agent.py`/runner обновлены на exact-22. Все данные тестов/probes — TEMP.
+
+## 19. Дельта: production-валидация `work_type`, owner и ролевого claim (#5 после #70/#71/#73)
+
+19.1. В `Task` добавлено `work_type: general|analysis|design|development|testing|coordination|acceptance`, `#[serde(default)]` = `general`. Позиция — после `status`, до `priority`. Новый финальный key order:
+`id, project, subject, description, result, status, work_type, priority, human_accepted, owner, claimed_by, claimed_at, lease_until, blocked_by, created_at, updated_at`.
+Старый файл читается без записи; первая запись добавляет `work_type` всем задачам, сохраняя остальные поля. Независимого `required_role` нет: mapping вычисляется из `work_type` одной версией кода политики. Неизвестный тип отклоняется `invalid work_type: '<v>' (allowed: general, analysis, design, development, testing, coordination, acceptance)`.
+
+19.2. Единственный источник ролей — существующий `agents.json`, точное совпадение `owner == agent_id`; имя, префикс, comment role и параметр `role` ничего не доказывают. Для typed owner используются роли текущей записи даже если registration offline/expired: назначение не равно выдаче работы. Пустой/неизвестный набор ролей fail-closed. Матрица:
+
+| `work_type` | owner roles из registry | claimant roles |
+|---|---|---|
+| `general` | не проверяется (legacy, любая строка) | legacy: регистрация не нужна |
+| `analysis` | `analyst` | `analyst` |
+| `design` | `designer` | `designer` |
+| `development` | `developer` | `developer` |
+| `testing` | `tester` | `tester` |
+| `coordination` | `leader`, `manager` | `leader`, `manager` |
+| `acceptance` | `человек` в целевой матрице | никто |
+
+Текущий registry намеренно не регистрирует `человек`, поэтому assigned human-owned `coordination`/`acceptance` пока не представимы без отдельного participant directory. Такие задачи можно создать с `owner=null`; роль по имени не угадывается. Это явное ограничение среза, а не скрытый human bypass.
+
+19.3. `task_create`, `task_update` и `task_import` проверяют итоговую пару `work_type + owner` под существующим `tasks.json.lock` до записи. Update сначала применяет все поля к копии и проверяет именно итог; import (включая dry-run) проверяет каждую создаваемую запись и при любой ошибке не меняет ни `tasks.json`, ни `JOURNAL.md`. Ручной UI status/edit проходит ту же проверку. Смена owner либо типа typed-задачи при живом claim отклоняется `task #N owner/work_type cannot change while its claim is live`; после release разрешена. Для `general` прежнее поведение, включая смену owner при live claim, сохраняется. Ошибки не меняют файл и `updated_at`.
+
+19.4. Новые typed claim и перезахват expired lease требуют registration `active`, не expired и подходящую роль. `draining`, expired и отсутствующая registration не получают typed работу. Generic `agent` не wildcard; specialist сохраняет доступ к `general`. `acceptance` не выдаётся агентам. Повторный claim текущего держателя с живым task lease остаётся no-op и не отзывается из-за последующего drain/expiry регистрации. `require_owner`, owner guard, blocked_by, статусы, priority/id ordering и recovery-аудит не изменены.
+
+`task_claim`, `task_next`, `task_wait` получают optional `session_id`; если он задан для typed работы, должен совпасть с текущей session (`stale session for agent '<id>'`). Без него используется текущая активная запись данного `agent_id` (локальная self-declared модель, не authentication). Next/wait не выдают typed задачу при отсутствии подходящей active session; wait перечитывает tasks и registry на каждом poll. Legacy `general` без typed-кандидатов не читает registry и продолжает работать даже при его отсутствии/повреждении.
+
+19.5. MCP остаётся ровно **22 tools**. `task_create.work_type`, `task_update.work_type` optional; `task_claim/task_next/task_wait.session_id` optional. CLI: `--work-type` у create/update/import и `--session-id` у claim/next/wait. `task get` печатает `work_type` только для не-general, сохраняя прежний текст legacy-вывода. UI create не принимает тип и создаёт `general`; read API отдаёт `work_type` всегда. `human_accepted` остаётся UI-only, поведение accept/reopen не изменено.
+
+19.6. Markdown export metadata включает `"work_type"`; import принимает его рядом со status/priority/owner, а CLI `--work-type` задаёт default для строк без metadata. Roundtrip typed owner в другой проект требует такой же совместимой записи в destination `agents.json`. Ошибки metadata сохраняют `line N`: `taskcraft metadata: invalid work_type: ...` либо `taskcraft metadata: 'work_type' must be a string`.
+
+19.7. Основные доменные ошибки: `owner '<id>' is not registered for work_type '<type>'`; `owner '<id>' roles [...] are not compatible with work_type '<type>' (allowed owner roles: ...)`; `agent '<id>' roles [...] are not compatible with work_type '<type>' for claim (allowed claimant roles: ...)`; `agent session is draining: '<id>'`; плюс существующие not registered/expired/stale session. Для пустого claimant allowed-набора выводится `<none>`.
+
+## 20. Дельта: создание проекта через UI (таска #75)
+
+20.1. Добавляется `POST /api/projects` со strict payload `{name: string}` (`deny_unknown_fields`). Handler вызывает существующий `Store::project_create` без отдельной схемы хранения: атомарное создание каталога, прежняя валидация имени, пустой `tasks.json`, минимальный `project.json` сохраняются. Успех → `201 Created` + `{name, created_at}`; последующий `GET /api/projects` отдаёт прежние `{name, created_at, task_count}` с `task_count=0`.
+
+20.2. `ProjectExists` → `409 project already exists: '<name>'`; `InvalidProjectName` на этом write-маршруте → `400 invalid project name: …`. Missing/unknown/wrong-type key и malformed JSON → `400`. Это не меняет прежний `404 InvalidProjectName` на read-route задач. Общий `write_security` применяется до разбора payload и до обращения к Store: Content-Type `application/json` (415), Origin/Host фактического `127.0.0.1`/`localhost` порта (403). Методы кроме GET/POST на `/api/projects` → `405 Allow: GET, POST`; удаление проекта не добавляется.
+
+20.3. UI-контракт header/empty state, формы, ошибок, generation/focus и выбора нового проекта — `docs/ui-spec.md`, раздел «Дельта: создание проекта с доски (таска #75)». `loadProjects` применяет только ответ с последним `projectsRequestSequence`, успешный POST инвалидирует ранее начатые GET. Каждый polling-цикл обновляет и проекты, и задачи; при существующем списке используется `loadProjects(false)`, поэтому принятый после Esc POST обнаруживается без смены выбора/localStorage. Route/unit tests и `probe_ui.py` проверяют успех/persistence, дубль/invalid/strict отказы, security без создания каталога, отсутствие DELETE и статический sequence/polling контракт; delayed GET и late POST проверяются реальным browser flow на TEMP data-dir и отдельном порту.
