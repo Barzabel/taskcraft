@@ -353,3 +353,9 @@ Out of scope (deferred): полное UI-редактирование subject/de
 15.3. Полный UI/focus/reduced-motion контракт и B1–B6 — `docs/ui-spec.md` §11. Статические проверки добавлены в `scripts/probe_ui.py`; реальный drag/drop и откат проверяются браузерным прогоном на TEMP data-dir и отдельном порту.
 
 15.4. Проверка реализации: `cargo test` — 122 passed / 0 failed; `cargo build --release` — 0; `cargo fmt --all --check` и `git diff --check` — 0; clippy — 0 errors, 7 предсуществующих warnings. `probe_mcp` — PROBE OK (15 tools), `probe_parallel` — PARALLEL OK, `probe_ui` — UI PROBE OK (138 checks). Playwright на TEMP data-dir и порту 7951 — 14/14 сценариев: реальный POST и перенос, сохранение owner без claim, owner-guard и его submit из non-backlog через `/status`, rollback + точный текст 400, промежуточный polling при delayed POST, отсутствие захвата фокуса из drawer, игнорирование stale response после A→B→A, focus/Escape, 7 option в keyboard-drawer, reduced motion, неожиданных console/page errors нет. Временные браузер и сервер остановлены; живая доска 7878 не использовалась для прогонов.
+
+## 16. Дельта: абсолютный путь в ошибке повреждённого tasks.json (таска #6)
+
+16.1. Сообщение `corrupt file: <path> — <parse error>` всегда содержит абсолютный `<path>`, в том числе когда data-root задан относительным путём. Нормализация выполняется через `std::path::absolute` в `src/store.rs::corrupt`; при редкой ошибке нормализации сохраняется исходный путь. Поведение чтения, код ошибки UI 500 и правило «повреждённый файл не изменяется» не меняются.
+
+16.2. Регрессионный тест `corrupt_error_uses_absolute_path_for_relative_data_dir` вызывает формирование ошибки с относительным путём и сравнивает полный текст с абсолютным. Существующий тест `corrupt_tasks_json_error_and_file_untouched` продолжает проверять байтовую неизменность файла.
