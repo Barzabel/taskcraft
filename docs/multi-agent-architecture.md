@@ -157,6 +157,18 @@ Registration lease отделён от task lease: первый отвечает
 
 Изменение roles/capabilities влияет только на последующие claim. Оно не отзывает существующий lease и не меняет `claimed_by` задним числом. Принудительная остановка выполняется через существующие release/expiry правила; скрытого remote kill у шины нет.
 
+### 8.5. As-built этапа 1 (#73)
+
+Минимальный identity slice реализован в `src/store.rs`, `src/mcp.rs` и `src/main.rs`:
+
+- `data/<project>/agents.json` = `{ project, agents[] }`; запись — `agent_id`, `session_id`, `roles`, `capabilities`, `state`, `registered_at`, `last_seen_at`, `registration_expires_at`. Отсутствие файла = пустой реестр; записи с истёкшим lease остаются в `agent_list`, а expired вычисляется из timestamp без записи. Повреждённый JSON возвращает `corrupt file` и не перезаписывается.
+- Все mutations берут существующий `tasks.json.lock` и пишут `agents.json` через tmp+rename; `tasks.json` и claims не читаются и не меняются этими операциями. Реестр переживает перезапуск MCP и изолирован по проекту.
+- MCP: `agent_register`, `agent_heartbeat`, `agent_drain`, `agent_deregister`, `agent_list`; итоговый точный список — **20 tools**, прежние 15 сигнатур не изменены. CLI: `agent register|heartbeat|drain|deregister|list`. Для `agent_register` можно передать `session_id` для идемпотентного retry; без него создаётся UUID v4. Другая live session того же `agent_id` получает `agent '<id>' already has a live session`.
+- Registration `lease_ttl`: default **120 с**, диапазон **1..86400**, не связан с task lease 600/60..86400. Heartbeat принимает optional capabilities/TTL, сохраняет `registered_at` и `active|draining`; повтор drain не переписывает файл. Повтор register той же live session обновляет roles/capabilities/lease и не отменяет draining. Expired heartbeat/drain отклоняются; deregister своей expired session разрешён; register после expiry всегда создаёт новый random `session_id`, после чего прежний id получает `stale session for agent '<id>'`.
+- Worker roles: `leader`, `manager`, `analyst`, `designer`, `developer`, `tester`, `agent`; набор непустой. `человек`/`system` и неизвестные роли отклоняются. Capability — 1..128 символов `A-Za-z0-9._:-`; неизвестные идентификаторы разрешены. Оба списка сортируются и дедуплицируются.
+- MCP mutations пишут structured JSON в stderr: `event=agent_registry`, `request_id`, project/agent, operation/result и не более первых 8 символов session id. Это диагностика, не авторизация.
+- Routing и session-проверки task operations здесь намеренно отсутствуют: `Task`, claim/next/wait/release/task_heartbeat и workflow-матрица не изменены. Клиентские client info/labels и UI реестра остаются за пределами минимального среза.
+
 ## 9. Роли и возможности
 
 1. Существующий набор ролей остаётся исходным: `человек`, `leader`, `manager`, `analyst`, `designer`, `developer`, `tester`, `agent`, `system`. Расширение — только дельтой спецификации.

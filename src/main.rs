@@ -67,6 +67,11 @@ enum Command {
         #[command(subcommand)]
         cmd: TaskCmd,
     },
+    /// Register and inspect per-project agent sessions (#73).
+    Agent {
+        #[command(subcommand)]
+        cmd: AgentCmd,
+    },
     /// Append to / read the project journal (JOURNAL.md).
     Journal {
         #[command(subcommand)]
@@ -80,6 +85,61 @@ enum ProjectCmd {
     List,
     /// Create a project.
     Create { name: String },
+}
+
+#[derive(Subcommand)]
+enum AgentCmd {
+    /// Create or idempotently refresh a registration session.
+    Register {
+        project: Option<String>,
+        /// Stable logical worker id
+        #[arg(long)]
+        agent_id: String,
+        /// Existing session for retry; omitted = generate a random UUID
+        #[arg(long)]
+        session_id: Option<String>,
+        /// Worker role; repeat for multiple roles
+        #[arg(long = "role", required = true)]
+        roles: Vec<String>,
+        /// Capability id; repeat for multiple capabilities
+        #[arg(long = "capability")]
+        capabilities: Vec<String>,
+        /// Registration lease in seconds, 1..86400 (default 120)
+        #[arg(long)]
+        lease_ttl: Option<u64>,
+    },
+    /// Renew the matching registration session.
+    Heartbeat {
+        project: Option<String>,
+        #[arg(long)]
+        agent_id: String,
+        #[arg(long)]
+        session_id: String,
+        /// Replacement capability; repeat for multiple, absent = unchanged
+        #[arg(long = "capability")]
+        capabilities: Option<Vec<String>>,
+        /// New registration lease length; absent = current TTL
+        #[arg(long)]
+        lease_ttl: Option<u64>,
+    },
+    /// Mark the matching live session draining (does not change task claims).
+    Drain {
+        project: Option<String>,
+        #[arg(long)]
+        agent_id: String,
+        #[arg(long)]
+        session_id: String,
+    },
+    /// Remove the matching session (does not change task claims).
+    Deregister {
+        project: Option<String>,
+        #[arg(long)]
+        agent_id: String,
+        #[arg(long)]
+        session_id: String,
+    },
+    /// List live and expired registrations by agent id.
+    List { project: Option<String> },
 }
 
 #[derive(Subcommand)]
@@ -317,6 +377,16 @@ fn print_task_short(v: &TaskView) {
     );
 }
 
+fn print_agent(a: &store::AgentRegistration) {
+    println!("{} [{}] {}", a.agent_id, a.state.as_str(), a.session_id);
+    println!("  roles: {}", a.roles.join(","));
+    println!("  capabilities: {}", a.capabilities.join(","));
+    println!(
+        "  registered: {}  last_seen: {}  expires: {}",
+        a.registered_at, a.last_seen_at, a.registration_expires_at
+    );
+}
+
 /// Full task output (`task get`/create/update): line order is part of the CLI contract.
 fn format_task_full(v: &TaskView) -> String {
     use std::fmt::Write as _;
@@ -547,7 +617,9 @@ fn normalize_omitted_project_args(command: &mut Command) -> anyhow::Result<()> {
             }
             JournalCmd::Read { .. } => Ok(()),
         },
-        Command::Mcp | Command::Ui { .. } | Command::Project { .. } => Ok(()),
+        Command::Mcp | Command::Ui { .. } | Command::Project { .. } | Command::Agent { .. } => {
+            Ok(())
+        }
     }
 }
 
@@ -574,6 +646,13 @@ fn resolve_command_project(
             TaskCmd::Comment { cmd } => match cmd {
                 CommentCmd::Add { project, .. } | CommentCmd::List { project, .. } => project,
             },
+        },
+        Command::Agent { cmd } => match cmd {
+            AgentCmd::Register { project, .. }
+            | AgentCmd::Heartbeat { project, .. }
+            | AgentCmd::Drain { project, .. }
+            | AgentCmd::Deregister { project, .. }
+            | AgentCmd::List { project } => project,
         },
         Command::Journal { cmd } => match cmd {
             JournalCmd::Append { project, .. } | JournalCmd::Read { project, .. } => project,
@@ -899,6 +978,86 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
                 }
             },
         },
+        Command::Agent { cmd } => match cmd {
+            AgentCmd::Register {
+                project,
+                agent_id,
+                session_id,
+                roles,
+                capabilities,
+                lease_ttl,
+            } => {
+                let agent = store.agent_register(
+                    project
+                        .as_deref()
+                        .expect("project resolved before dispatch"),
+                    &agent_id,
+                    session_id.as_deref(),
+                    roles,
+                    capabilities,
+                    lease_ttl,
+                )?;
+                print_agent(&agent);
+            }
+            AgentCmd::Heartbeat {
+                project,
+                agent_id,
+                session_id,
+                capabilities,
+                lease_ttl,
+            } => {
+                let agent = store.agent_heartbeat(
+                    project
+                        .as_deref()
+                        .expect("project resolved before dispatch"),
+                    &agent_id,
+                    &session_id,
+                    capabilities,
+                    lease_ttl,
+                )?;
+                print_agent(&agent);
+            }
+            AgentCmd::Drain {
+                project,
+                agent_id,
+                session_id,
+            } => {
+                let agent = store.agent_drain(
+                    project
+                        .as_deref()
+                        .expect("project resolved before dispatch"),
+                    &agent_id,
+                    &session_id,
+                )?;
+                print_agent(&agent);
+            }
+            AgentCmd::Deregister {
+                project,
+                agent_id,
+                session_id,
+            } => {
+                let agent = store.agent_deregister(
+                    project
+                        .as_deref()
+                        .expect("project resolved before dispatch"),
+                    &agent_id,
+                    &session_id,
+                )?;
+                println!(
+                    "deregistered agent '{}' session {}",
+                    agent.agent_id, agent.session_id
+                );
+            }
+            AgentCmd::List { project } => {
+                for agent in store.agent_list(
+                    project
+                        .as_deref()
+                        .expect("project resolved before dispatch"),
+                )? {
+                    print_agent(&agent);
+                }
+            }
+        },
         Command::Journal { cmd } => match cmd {
             JournalCmd::Append {
                 project,
@@ -1019,7 +1178,7 @@ mod tests {
         use clap::CommandFactory;
         let mut cmd = Cli::command();
         let mut texts = vec![cmd.render_help().to_string()];
-        for sub in ["ui", "task", "project", "journal", "mcp"] {
+        for sub in ["ui", "task", "project", "journal", "mcp", "agent"] {
             if let Some(sc) = cmd.find_subcommand_mut(sub) {
                 texts.push(sc.render_help().to_string());
             }
@@ -1063,7 +1222,9 @@ mod tests {
                 JournalCmd::Append { project, text, .. } => (project.clone(), text.clone()),
                 JournalCmd::Read { project, .. } => (project.clone(), None),
             },
-            Command::Mcp | Command::Ui { .. } | Command::Project { .. } => unreachable!(),
+            Command::Mcp | Command::Ui { .. } | Command::Project { .. } | Command::Agent { .. } => {
+                unreachable!()
+            }
         }
     }
 
@@ -1471,5 +1632,103 @@ mod tests {
         assert_eq!(tasks.len(), 1);
         assert_eq!(tasks[0].task.subject, "from env");
         assert!(!root.join("data").exists());
+    }
+
+    #[tokio::test]
+    async fn cli_agent_identity_lifecycle_on_temp_data_dir() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let cwd = temp.path().join("repo");
+        let data = temp.path().join("identity-data");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let store = Store::new(&data);
+        store.project_create("repo").unwrap();
+        let run_agent = |args: &[&str]| {
+            let mut full = vec![
+                "taskcraft-cli",
+                "--data-dir",
+                data.to_str().unwrap(),
+                "agent",
+            ];
+            full.extend_from_slice(args);
+            Cli::try_parse_from(full).unwrap()
+        };
+
+        run_with_cwd(
+            run_agent(&[
+                "register",
+                "repo",
+                "--agent-id",
+                "dev-a",
+                "--session-id",
+                "session-a",
+                "--role",
+                "developer",
+                "--capability",
+                "rust.test",
+                "--lease-ttl",
+                "60",
+            ]),
+            &cwd,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            store.agent_list("repo").unwrap()[0].state,
+            store::AgentState::Active
+        );
+
+        run_with_cwd(
+            run_agent(&[
+                "heartbeat",
+                "repo",
+                "--agent-id",
+                "dev-a",
+                "--session-id",
+                "session-a",
+                "--capability",
+                "cli",
+            ]),
+            &cwd,
+        )
+        .await
+        .unwrap();
+        assert_eq!(store.agent_list("repo").unwrap()[0].capabilities, ["cli"]);
+
+        run_with_cwd(
+            run_agent(&[
+                "drain",
+                "repo",
+                "--agent-id",
+                "dev-a",
+                "--session-id",
+                "session-a",
+            ]),
+            &cwd,
+        )
+        .await
+        .unwrap();
+        run_with_cwd(run_agent(&["list", "repo"]), &cwd)
+            .await
+            .unwrap();
+        assert_eq!(
+            store.agent_list("repo").unwrap()[0].state,
+            store::AgentState::Draining
+        );
+
+        run_with_cwd(
+            run_agent(&[
+                "deregister",
+                "repo",
+                "--agent-id",
+                "dev-a",
+                "--session-id",
+                "session-a",
+            ]),
+            &cwd,
+        )
+        .await
+        .unwrap();
+        assert!(store.agent_list("repo").unwrap().is_empty());
+        assert!(!temp.path().join("data").exists());
     }
 }

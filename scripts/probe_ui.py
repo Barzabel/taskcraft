@@ -3,7 +3,7 @@
 
 Запускает `taskcraft-cli ui` с временным каталогом данных (через --data-dir),
 готовит данные обычным CLI и проверяет HTTP-API доски, привязку к 127.0.0.1
-и остановку сервера. Проверяет human write-маршруты create/transfer/accept/status/comments
+и остановку сервера. Проверяет human write-маршруты project/create/transfer/accept/status/comments
 и strict edit пяти полей (#2), security-отказы 415/403 с точными текстами и транспорт:
 тела >1 КБ (кириллица), Expect: 100-continue, второй запрос на том же соединении,
 "visyashchiy" klient ne blokiruet ostalnykh. S fazy D4 dopolnitelno: UI-kontrakt
@@ -344,6 +344,20 @@ def main():
               and "const activeEdit = editSessionGeneration === session" in html
               and "syncTasks(state.tasks.map((task) => task.id === t.id ? updated : task), true, !activeEdit)" in html
               and "renderDrawer(updated);" in html)
+        check("HTML #72: страница проекта, форма и безопасные ссылки",
+              all(x in html for x in (
+                  'id="project-page-btn"', 'id="project-page"', 'id="project-back"',
+                  'id="project-edit"', 'id="project-form"', 'id="project-author"',
+                  'id="project-description-input"', 'id="project-links-input"',
+                  'id="project-about-input"', 'id="project-save"', 'id="project-cancel"',
+                  'id="project-form-error"', "'/api/project?project='",
+                  "'/api/project/edit?project='", "noreferrer noopener",
+                  "function safeProjectLink(value)", "new URL(value)",
+                  "url.protocol === 'http:'", "url.protocol === 'https:'",
+                  "url.hostname", ".map(safeProjectLink).filter(Boolean)",
+                  "const generation = projectEditGeneration"))
+              and html.count("generation !== projectEditGeneration") >= 2
+              and "method: 'DELETE'" not in html)
 
         # --- §11 D4: UI-контракт v0.4 в served HTML (transfer / accept / бейдж / клавиатура) ---
         check("HTML: действие «Передать в разработку» на карточке + тихая кнопка (§8.3)",
@@ -466,6 +480,81 @@ def main():
         lt = json_body(body).get("tasks", [])
         check('legacy файл без result -> API result=""',
               st == 200 and len(lt) == 1 and lt[0].get("result") == "", body)
+
+        # --- #72: read/edit страницы проекта, strict/security/no-op, tasks.json не меняется ---
+        page_meta = data_dir / "alpha" / "project.json"
+        page_about = data_dir / "alpha" / "ABOUT.md"
+        alpha_tasks = data_dir / "alpha" / "tasks.json"
+        tasks_sha = hashlib.sha256(alpha_tasks.read_bytes()).hexdigest()
+        legacy_meta_sha = hashlib.sha256(page_meta.read_bytes()).hexdigest()
+        st, _, body = http("GET", "/api/project?project=alpha", port)
+        page = json_body(body)
+        check("GET /api/project: legacy metadata + пустой ABOUT, чтение без записи",
+              st == 200 and page.get("name") == "alpha" and page.get("description") == ""
+              and page.get("links") == [] and page.get("about") == ""
+              and page.get("updated_at") is None and page.get("author") is None
+              and hashlib.sha256(page_meta.read_bytes()).hexdigest() == legacy_meta_sha
+              and not page_about.exists(), (st, page))
+        st, page, _ = post_json(port, "/api/project/edit?project=alpha", {
+            "author": "Андрей",
+            "description": "Контекст для человека и manager",
+            "links": ["https://example.com/docs"],
+            "about": "# Правила\n\n- сначала прочитать ABOUT.md",
+        })
+        check("POST /api/project/edit: человек сохраняет description/links/about + audit",
+              st == 200 and page.get("description") == "Контекст для человека и manager"
+              and page.get("links") == ["https://example.com/docs"]
+              and page.get("about") == "# Правила\n\n- сначала прочитать ABOUT.md\n"
+              and page.get("author") == "Андрей" and bool(page.get("updated_at")), (st, page))
+        check("project page: ABOUT.md UTF-8/LF, tasks.json не изменён",
+              "Правила".encode("utf-8") in page_about.read_bytes()
+              and b"\r" not in page_about.read_bytes()
+              and hashlib.sha256(alpha_tasks.read_bytes()).hexdigest() == tasks_sha)
+        st, _, body = http("GET", "/api/project?project=alpha", port)
+        check("GET /api/project возвращает сохранённую страницу",
+              st == 200 and json_body(body) == page, (st, body[:200]))
+        meta_sha = hashlib.sha256(page_meta.read_bytes()).hexdigest()
+        about_sha = hashlib.sha256(page_about.read_bytes()).hexdigest()
+        st, noop, _ = post_json(port, "/api/project/edit?project=alpha", {
+            "author": "другой", "description": "Контекст для человека и manager",
+            "links": ["https://example.com/docs"],
+            "about": "# Правила\n\n- сначала прочитать ABOUT.md\n",
+        })
+        check("project edit no-op: audit и sha256 обоих файлов неизменны",
+              st == 200 and noop.get("author") == "Андрей"
+              and noop.get("updated_at") == page.get("updated_at")
+              and hashlib.sha256(page_meta.read_bytes()).hexdigest() == meta_sha
+              and hashlib.sha256(page_about.read_bytes()).hexdigest() == about_sha, (st, noop))
+        for payload, expected in (
+            ({"author": "h", "path": "../tasks.json"}, "unknown field `path`"),
+            ({"author": "h", "links": ["file:///etc/passwd"]}, "invalid project link:"),
+            ({"author": " ", "description": "x"}, "project author must not be empty"),
+        ):
+            st, rejected, _ = post_json(port, "/api/project/edit?project=alpha", payload)
+            check(f"project edit rejection: {expected}",
+                  st == 400 and expected in (rejected or {}).get("error", "")
+                  and hashlib.sha256(page_meta.read_bytes()).hexdigest() == meta_sha
+                  and hashlib.sha256(page_about.read_bytes()).hexdigest() == about_sha,
+                  (st, rejected))
+        st, rejected, _ = post_json(port, "/api/project/edit?project=alpha",
+                                    {"author": "h", "description": "forbidden"},
+                                    extra_headers=["Origin: http://evil.example"])
+        check("project edit чужой Origin -> 403 без мутации",
+              st == 403 and rejected == {"error": ERR_ORIGIN}
+              and hashlib.sha256(page_meta.read_bytes()).hexdigest() == meta_sha, (st, rejected))
+        st, rejected, _ = post_json(port, "/api/project/edit?project=alpha",
+                                    {"author": "h", "description": "forbidden"},
+                                    host="evil.example:7878")
+        check("project edit чужой Host -> 403 без мутации",
+              st == 403 and rejected == {"error": ERR_HOST}
+              and hashlib.sha256(page_meta.read_bytes()).hexdigest() == meta_sha, (st, rejected))
+        st, hd, _ = http("DELETE", "/api/project/edit?project=alpha", port)
+        check("DELETE /api/project/edit -> 405, удаление проекта не добавлено",
+              st == 405 and hd.get("Allow") == "GET, POST", (st, hd))
+        st, _, body = http("GET", "/api/projects", port)
+        check("project_list/API сохраняет прежние ровно 3 поля после edit",
+              st == 200 and all(set(p) == {"name", "created_at", "task_count"}
+                                for p in json_body(body)), body[:200])
 
         # --- §4: ошибки и методы ---
         st, _, body = http("GET", "/api/tasks?project=ghost", port)
@@ -902,7 +991,7 @@ def main():
               and hashlib.sha256(wfile.read_bytes()).hexdigest() == sha_before, (st, rb[:80]))
         # A10 + #2: известные write-маршруты; /edit добавлен отдельно, удаления нет
         write_routes = ["/api/tasks", "/api/tasks/1/transfer", "/api/tasks/1/accept",
-                        "/api/tasks/1/status", "/api/tasks/1/edit"]
+                        "/api/tasks/1/status", "/api/tasks/1/edit", "/api/project/edit"]
         for r in write_routes:
             st, t, _ = post_json(port, r + "?project=w", {})
             check(f"A10: {r} принимает POST", st in (200, 400, 409), (r, st))
