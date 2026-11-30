@@ -167,12 +167,28 @@ POST /api/tasks/{id}/status?project=<name>      { status, owner? }
 ## Development
 
 ```sh
-cargo test                      # unit tests: storage + all 8 MCP handlers + ui
-python scripts/probe_mcp.py     # MCP stdio end-to-end probe → PROBE OK
-python scripts/probe_parallel.py# concurrent writers: 2 processes × 5 creates × 10 rounds → PARALLEL OK
-python scripts/probe_ui.py      # board HTTP contract + human write actions → UI PROBE OK
+cargo test                       # unit tests: storage + all 15 MCP handlers + ui
+python scripts/probe_mcp.py      # MCP stdio end-to-end probe → PROBE OK
+python scripts/probe_parallel.py # concurrent writers: 2 processes × 5 creates × 10 rounds → PARALLEL OK
+python scripts/probe_ui.py       # board HTTP contract + human write actions → UI PROBE OK
+python scripts/probe_bus_agent.py# bus agent POC: 2 agents × task_wait/claim/complete → BUS AGENT POC OK
 ```
 
 Probes are Python 3.10+ stdlib-only, use temporary data dirs, and never touch your real data. All pipe IO is explicit UTF-8 bytes.
 
-Design docs: [storage & tools spec](docs/storage-and-tools-spec.md) · [UI spec](docs/ui-spec.md).
+### Bus agent (POC)
+
+```sh
+# Start a temp data dir and create a project with pending tasks
+taskcraft-cli --data-dir /tmp/probe project create myproject
+taskcraft-cli --data-dir /tmp/probe task create myproject "Task for agent-a" --status pending --owner agent-a
+taskcraft-cli --data-dir /tmp/probe task create myproject "Task for agent-b" --status pending --owner agent-b
+
+# Run two independent agents (each in its own terminal)
+python tasks/bus_agent.py --data-dir /tmp/probe --project myproject --agent agent-a --role agent --once
+python tasks/bus_agent.py --data-dir /tmp/probe --project myproject --agent agent-b --role agent --once
+```
+
+Each agent connects via stdio MCP to the same data directory, picks up its owned task via `task_wait`, claims it, adds a comment with `role=agent`, sets `result`, and completes the task. All runs use temporary data directories; the live `data/` is never touched. Logs go to stderr; clean shutdown on stdin EOF.
+
+Design docs: [storage & tools spec](docs/storage-and-tools-spec.md) · [UI spec](docs/ui-spec.md) · [bus spec](docs/bus-spec.md).
