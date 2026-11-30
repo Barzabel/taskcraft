@@ -14,6 +14,7 @@
 - Д18. Границы: одна машина, localhost, один data-dir. Сеть между машинами, авторизация агентов, квоты — вне скоупа v0.5.
 - Д19. Тул-сюрфейс растёт поэтапно: **8 → 11 → 13 → 14 → 15**. Каждая фаза обновляет probe_mcp.py (точный список, не «≥») и README в той же таске.
 - Д20. Все три claim-поля (`claimed_by`, `claimed_at`, `lease_until`) вводятся одной миграцией в T2 (#46); в T6 (#50) добавляется только логика истечения и heartbeat. Формат файла меняется один раз.
+- Д21. Брошенную задачу подхватывают `task_next`/`task_wait`: критерий = статус ∈ {pending, in_progress} И захват свободен (`claimed_by` null либо `lease_until` < now, RFC3339 UTC); claim-контракт §3.1 не расширяется — `in_progress` с живым lease по-прежнему не claim-статус.
 
 ## 1. Транспорт
 
@@ -78,7 +79,7 @@
 | задачи нет | без изменений | `task not found: #<id> in project '<name>'` |
 | agent невалиден | без изменений | `invalid agent: '<v>' (allowed: 1..64 chars of A-Za-z0-9._-)` |
 
-Примечание: claim только из `pending` — подтверждаю формулировку #46 (в моём раннем предложении был ещё `refinement`, отказываюсь: перевод refinement→pending остаётся решением человека/менеджера, иначе агент выдёргивает недопроработанные задачи).
+Примечание: claim выполняется из `pending`; `in_progress` не является claim-статусом — перезахват возможен лишь по истечении lease (решение #46 не меняется).
 
 3.2. `task_release { project, id, agent, force? }`
 | До | После | Результат |
@@ -91,7 +92,7 @@
 `force` доступен только CLI (`task release <project> <id> --agent <a> --force`), в MCP-схеме отсутствует.
 
 3.3. `task_next { project, agent, role?, require_owner? }` → Task | null
-Критерии выбора: `status == pending` **либо `status == in_progress` с истёкшим lease** (дельта T6/#50: иначе брошенную агентом задачу никто не подхватит); все `blocked_by` в `completed` (или `deleted`); захват свободен либо lease истёк; при `require_owner=true` — owner null или == agent; если задан `role` — учитывается как подсказка (фильтр по совпадению с subject-префиксом не делаем, роль только для логов/сортировки). Порядок: priority (critical > high > medium > low), затем id по возрастанию. Пустой результат — `null`, isError=false (это не ошибка, а «нет работы»).
+Критерии выбора: `status == pending` **либо** (`status == in_progress` **и** lease истёк, т.е. `lease_until` < now); «истёк» вычисляется сравнением `lease_until` (RFC3339, UTC) с текущим временем при каждом снапшоте — включая каждый тик `poll_ms` внутри long-poll `task_wait` (§4.1), а не один раз на входе в вызов; все `blocked_by` в `completed` (или `deleted`); захват свободен либо lease истёк; при `require_owner=true` — owner null или == agent; если задан `role` — учитывается как подсказка (фильтр по совпадению с subject-префиксом не делаем, роль только для логов/сортировки). Порядок: priority (critical > high > medium > low), затем id по возрастанию. Пустой результат — `null`, isError=false (это не ошибка, а «нет работы»).
 
 3.4. `task_heartbeat { project, id, agent }` (T6, #50)
 | До | После | Результат |
