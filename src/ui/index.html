@@ -111,6 +111,9 @@ code { font-size: 12px; color: var(--text); }
 .card.is-done .card-subject { color: var(--text-2); }
 .card.is-done .card-priority { color: var(--text-3); font-weight: 400; }
 .card.is-done .card-block { opacity: .7; }
+.card.is-dragging { opacity: .55; }
+.col.is-drop-target .lane { outline: 2px solid var(--accent); outline-offset: 4px; }
+.card-error { margin: 8px 0 0; }
 
 /* ---------- full-area states ---------- */
 .state { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; padding: 24px; text-align: center; }
@@ -228,7 +231,7 @@ textarea.input.comment-input { min-height: 72px; }
       <span class="dot sync-dot" aria-hidden="true"></span>
       <span class="mono" id="sync-text" aria-live="polite">обновление</span>
     </button>
-    <span class="mode" title="Через доску пишет человек: создание таски, передача в разработку, подтверждение приёмки. Агенты редактируют через CLI/MCP">запись: человек</span>
+    <span class="mode" title="Через доску пишет человек: создание таски, смена статуса выбором или перетаскиванием, передача в разработку, подтверждение приёмки. Агенты редактируют через CLI/MCP">запись: человек</span>
   </header>
   <div class="banner" id="banner" role="status" hidden></div>
   <main class="content">
@@ -344,6 +347,9 @@ textarea.input.comment-input { min-height: 72px; }
 
   const cards = new Map();   // task id -> { el, snapshot, waiting }
   const columns = new Map(); // status key -> { cards, skel, empty, hint, count }
+  const pendingMoves = new Map();
+  let dragged = null;
+  let boardGeneration = 0;
   let pollTimer = null;
   let skeletonTimer = null;
   let inflight = false;
@@ -454,9 +460,42 @@ textarea.input.comment-input { min-height: 72px; }
           h('h2', { class: 'col-title', id: 'col-' + s.key, text: s.label }),
           count),
         h('div', { class: 'lane' }, skel, cardsBox, empty, hint));
+      installDropTarget(col, s.key);
       el.board.append(col);
       columns.set(s.key, { cards: cardsBox, skel, empty, hint, count });
     }
+  }
+
+  function moveKey(project, id) {
+    return project + ':' + id;
+  }
+
+  function resetDrag() {
+    if (dragged) {
+      const entry = cards.get(dragged.id);
+      if (entry) entry.el.classList.remove('is-dragging');
+    }
+    dragged = null;
+    for (const col of el.board.querySelectorAll('.col')) col.classList.remove('is-drop-target');
+  }
+
+  function installDropTarget(col, status) {
+    col.addEventListener('dragover', (e) => {
+      if (!dragged || dragged.project !== state.project) return;
+      e.preventDefault();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
+      col.classList.add('is-drop-target');
+    });
+    col.addEventListener('dragleave', (e) => {
+      if (!col.contains(e.relatedTarget)) col.classList.remove('is-drop-target');
+    });
+    col.addEventListener('drop', (e) => {
+      if (!dragged || dragged.project !== state.project) return;
+      e.preventDefault();
+      const id = dragged.id;
+      resetDrag();
+      moveTaskToStatus(id, status);
+    });
   }
 
   function showSkeletons() {
@@ -491,7 +530,8 @@ textarea.input.comment-input { min-height: 72px; }
     // v0.4 (§4.1): контейнер карточки — не кнопка; клавиатурная цель и aria-label — subject-кнопка.
     const subject = h('button', { type: 'button', class: 'card-subject', 'aria-haspopup': 'dialog' });
     const action = h('button', { type: 'button', class: 'card-action', text: 'Передать в разработку', hidden: true });
-    const card = h('div', { class: 'card', 'data-id': t.id },
+    const error = h('p', { class: 'form-error card-error', role: 'alert', hidden: true });
+    const card = h('div', { class: 'card', 'data-id': t.id, draggable: 'true' },
       h('div', { class: 'card-row' },
         h('span', { class: 'card-chip', text: '#' + t.id }),
         h('span', { class: 'card-priority' }),
@@ -499,9 +539,20 @@ textarea.input.comment-input { min-height: 72px; }
       subject,
       h('span', { class: 'card-chip card-accepted', text: 'подтверждено человеком', hidden: true }),
       h('span', { class: 'card-block', hidden: true }),
-      action);
+      action,
+      error);
     // Enter/Space на subject-кнопке дают нативный click — он всплывает до карточки.
     card.addEventListener('click', () => openDrawer(t.id, subject));
+    card.addEventListener('dragstart', (e) => {
+      if (pendingMoves.has(moveKey(state.project, t.id))) { e.preventDefault(); return; }
+      dragged = { id: t.id, project: state.project };
+      if (e.dataTransfer) {
+        e.dataTransfer.effectAllowed = 'move';
+        e.dataTransfer.setData('text/plain', String(t.id));
+      }
+      card.classList.add('is-dragging');
+    });
+    card.addEventListener('dragend', resetDrag);
     action.addEventListener('click', (e) => {
       // §8.3: действие открывает drawer этой таски и фокусирует поле исполнителя.
       e.stopPropagation();
@@ -538,6 +589,61 @@ textarea.input.comment-input { min-height: 72px; }
     // Действие «Передать в разработку» — только на backlog-карточке (§8.3).
     card.querySelector('.card-action').hidden = t.status !== 'backlog';
     card.classList.toggle('is-done', t.status === 'completed');
+    const pending = pendingMoves.has(moveKey(state.project, t.id));
+    card.draggable = !pending;
+    card.setAttribute('aria-busy', String(pending));
+    hideFieldError(card.querySelector('.card-error'));
+  }
+
+  async function moveTaskToStatus(id, status) {
+    const task = state.byId.get(id);
+    const entry = cards.get(id);
+    if (!task || !entry || pendingMoves.has(moveKey(state.project, id))) return;
+    const subject = entry.el.querySelector('.card-subject');
+    if (task.status === status) { subject.focus(); return; }
+    if (status === 'in_progress' && !task.owner) {
+      openDrawer(id, subject);
+      showTransferForStatusChange(id);
+      return;
+    }
+
+    const project = state.project;
+    const generation = boardGeneration;
+    const previousStatus = task.status;
+    const key = moveKey(project, id);
+    pendingMoves.set(key, generation);
+    hideFieldError(entry.el.querySelector('.card-error'));
+    const optimistic = state.tasks.map((t) => t.id === id ? { ...t, status } : t);
+    syncTasks(optimistic, true);
+    subject.focus();
+
+    try {
+      const updated = await postJson('/api/tasks/' + id + '/status?project=' + encodeURIComponent(project),
+        { status, owner: task.owner || undefined });
+      if (generation !== boardGeneration || project !== state.project) return;
+      syncTasks(state.tasks.map((t) => t.id === id ? updated : t), true);
+      schedule(0);
+    } catch (e) {
+      if (generation !== boardGeneration || project !== state.project) return;
+      const rolledBack = state.tasks.map((t) => t.id === id ? { ...t, status: previousStatus } : t);
+      syncTasks(rolledBack, false);
+      await refreshTasks(false);
+      if (generation !== boardGeneration || project !== state.project) return;
+      const currentEntry = cards.get(id);
+      if (currentEntry) showFieldError(currentEntry.el.querySelector('.card-error'), e);
+    } finally {
+      if (pendingMoves.get(key) === generation) pendingMoves.delete(key);
+      const currentEntry = cards.get(id);
+      if (currentEntry && generation === boardGeneration && project === state.project) {
+        currentEntry.el.draggable = !pendingMoves.has(key);
+        currentEntry.el.setAttribute('aria-busy', String(pendingMoves.has(key)));
+        const currentSubject = currentEntry.el.querySelector('.card-subject');
+        const active = document.activeElement;
+        const focusStayedOnMove = !active || active === document.body
+          || active === document.documentElement || active === currentSubject;
+        if (el.drawerRoot.hidden && el.formRoot.hidden && focusStayedOnMove) currentSubject.focus();
+      }
+    }
   }
 
   function flash(card) {
@@ -600,8 +706,11 @@ textarea.input.comment-input { min-height: 72px; }
   }
 
   function resetBoard() {
+    boardGeneration += 1;
     closeDrawer();
     closeForm();
+    resetDrag();
+    pendingMoves.clear();
     cards.clear();
     state.tasks = [];
     state.byId = new Map();
@@ -803,7 +912,7 @@ textarea.input.comment-input { min-height: 72px; }
   }
 
   // ---------- tasks / polling ----------
-  async function refreshTasks() {
+  async function refreshTasks(preserveMoves = true) {
     const project = state.project;
     state.loading = true;
     if (!state.loaded) {
@@ -816,12 +925,17 @@ textarea.input.comment-input { min-height: 72px; }
       clearTimeout(skeletonTimer);
       hideSkeletons();
       const tasks = Array.isArray(body && body.tasks) ? body.tasks : [];
+      const visibleTasks = preserveMoves ? tasks.map((t) => {
+        if (!pendingMoves.has(moveKey(project, t.id))) return t;
+        const optimistic = state.byId.get(t.id);
+        return optimistic ? { ...t, status: optimistic.status } : t;
+      }) : tasks;
       const withFlash = state.loaded;
       state.readError = null;
       state.netError = false;
       state.loaded = true;
       setSync('ok', 'обновлено ' + fmtTime(new Date()));
-      syncTasks(tasks, withFlash);
+      syncTasks(visibleTasks, withFlash);
     } catch (e) {
       if (project !== state.project) return;
       clearTimeout(skeletonTimer);
@@ -1051,8 +1165,13 @@ textarea.input.comment-input { min-height: 72px; }
     hideFieldError(err);
     let ok = false;
     try {
-      await postJson('/api/tasks/' + id + '/transfer?project=' + encodeURIComponent(state.project),
-        { owner });
+      if (pendingTransferForStatus === id) {
+        await postJson('/api/tasks/' + id + '/status?project=' + encodeURIComponent(state.project),
+          { status: 'in_progress', owner });
+      } else {
+        await postJson('/api/tasks/' + id + '/transfer?project=' + encodeURIComponent(state.project),
+          { owner });
+      }
       ok = true;
       // Успех: refetch, drawer перерисован (статус/owner), блок передачи исчезает (§8.3).
       schedule(0);
