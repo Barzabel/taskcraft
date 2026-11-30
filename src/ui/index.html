@@ -158,6 +158,23 @@ textarea.input { height: auto; min-height: 96px; padding: 8px 12px; line-height:
 .form-footer { display: flex; gap: 8px; margin-top: 16px; }
 .form-footer .btn-primary { margin-top: 0; }
 .form-error { margin-top: 8px; font-size: 13px; line-height: 1.4; color: var(--err); }
+/* §10/#48: лента комментариев в drawer + форма ввода. Новый CSS — только .comment-*;
+   токены §2, .input, .btn-primary, .form-error переиспользуются, семантических цветов нет
+   (роль автора — нейтральный чип в graphite-системе, копия id-чипа). */
+.comment-list { display: flex; flex-direction: column; gap: 12px; }
+.comment { border-radius: 6px; transition: background-color 600ms ease; }
+.comment.is-changed { background: var(--changed); transition: none; }
+.comment-meta { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px; margin-bottom: 4px; }
+.comment-role { flex: none; padding: 2px 6px; border-radius: var(--radius-chip); background: var(--bg); font-family: var(--mono); font-size: 12px; font-weight: 400; color: var(--text-2); }
+.comment-author { font-family: var(--mono); font-size: 12px; color: var(--text-3); overflow-wrap: anywhere; }
+.comment-time { font-family: var(--mono); font-size: 12px; color: var(--text-3); font-variant-numeric: tabular-nums; }
+.comment-text { margin: 0; font-size: 14px; font-weight: 400; line-height: 1.5; color: var(--text); white-space: pre-wrap; overflow-wrap: anywhere; }
+.comment-empty { margin: 0; font-size: 13px; line-height: 1.4; color: var(--text-3); }
+.comment-skel { height: 32px; border-radius: 6px; background: var(--bg); }
+.comment-skel + .comment-skel { margin-top: 8px; }
+.comment-form { margin-top: 16px; }
+.comment-input { min-height: 72px; resize: vertical; line-height: 1.5; }
+.comment-form-footer { display: flex; gap: 8px; margin-top: 12px; }
 
 /* ---------- human actions in drawer (§8.3, §8.4) ---------- */
 .transfer { margin-top: 24px; }
@@ -183,6 +200,8 @@ textarea.input { height: auto; min-height: 96px; padding: 8px 12px; line-height:
 @media (prefers-reduced-motion: reduce) {
   .card, .selector-btn .icon { transition: none; }
   .card.is-changed { background: var(--surface); }
+  .comment { transition: none; }
+  .comment.is-changed { background: transparent; }
 }
 </style>
 </head>
@@ -1045,6 +1064,126 @@ textarea.input { height: auto; min-height: 96px; padding: 8px 12px; line-height:
     if (ok) el.drawerClose.focus();
     else if (btn.isConnected) btn.focus();
   }
+  // ---------- §10/#48: комментарии в drawer (лента + форма ввода человека) ----------
+  // Роль в UI не выбирается: человек пишет от «человек» (§10.3, набор ролей — bus-spec §2.4).
+  const COMMENT_HUMAN = 'человек';
+
+  function commentItem(c) {
+    return h('div', { class: 'comment' },
+      h('div', { class: 'comment-meta' },
+        h('span', { class: 'comment-role', text: c.role || COMMENT_HUMAN }),
+        h('span', { class: 'comment-author', text: c.author || '' }),
+        h('span', { class: 'comment-time', text: fmtDateTime(c.created_at) })),
+      h('p', { class: 'comment-text', text: c.text || '' }));
+  }
+
+  function renderCommentList(list, empty, items) {
+    list.replaceChildren(...items.map(commentItem));
+    list.hidden = items.length === 0;
+    empty.hidden = items.length !== 0;
+  }
+
+  // §10.2: скелеты — только если первый GET длится дольше 200 мс (без shimmer);
+  // ошибка чтения ленты → .form-error под лентой, drawer остаётся живым (не banner §4.5).
+  async function loadComments(id, list, empty, errEl) {
+    const skeleton = setTimeout(() => {
+      if (list.childElementCount === 0) {
+        list.replaceChildren(
+          h('div', { class: 'comment-skel' }),
+          h('div', { class: 'comment-skel' }),
+          h('div', { class: 'comment-skel' }));
+        list.hidden = false;
+        empty.hidden = true;
+      }
+    }, 200);
+    try {
+      const doc = await getJson('/api/tasks/' + id + '/comments?project='
+        + encodeURIComponent(state.project));
+      renderCommentList(list, empty, (doc && Array.isArray(doc.comments)) ? doc.comments : []);
+    } catch (e) {
+      list.replaceChildren();
+      list.hidden = true;
+      empty.hidden = true;
+      showFieldError(errEl, e);
+    } finally {
+      clearTimeout(skeleton);
+    }
+  }
+
+  function commentsField(t) {
+    const list = h('div', { class: 'comment-list', hidden: true });
+    const empty = h('p', { class: 'comment-empty', text: 'Комментариев пока нет', hidden: true });
+    const listErr = h('p', { class: 'form-error', role: 'alert', hidden: true });
+    const inputId = 'comment-input-' + t.id;
+    const input = h('textarea', {
+      class: 'input comment-input', id: inputId, rows: '3',
+      'aria-label': 'Комментарий к задаче #' + t.id,
+    });
+    const send = h('button', { type: 'button', class: 'btn btn-primary', text: 'Отправить' });
+    const formErr = h('p', { class: 'form-error', role: 'alert', hidden: true });
+
+    function syncSend() {
+      // §10.3: кнопка недоступна, пока текст пуст после trim или запрос в полёте.
+      send.disabled = send.getAttribute('aria-busy') === 'true' || input.value.trim() === '';
+    }
+    // §10.2 changed-сигнал: тот же паттерн, что у карточки (мгновенный фон --changed,
+    // затем переход обратно 600 мс; prefers-reduced-motion гасит его в CSS).
+    function flash(node) {
+      node.classList.add('is-changed');
+      requestAnimationFrame(() => requestAnimationFrame(() => node.classList.remove('is-changed')));
+    }
+    async function submitComment() {
+      const text = input.value.trim();
+      if (text === '' || send.disabled) return;
+      send.setAttribute('aria-busy', 'true');
+      syncSend();
+      hideFieldError(formErr);
+      try {
+        const created = await postJson('/api/tasks/' + t.id + '/comments?project='
+          + encodeURIComponent(state.project), { author: COMMENT_HUMAN, role: COMMENT_HUMAN, text });
+        const c = (created && typeof created === 'object')
+          ? created
+          : { author: COMMENT_HUMAN, role: COMMENT_HUMAN, text, created_at: new Date().toISOString() };
+        // append без refetch: updated_at задачи не меняется (bus-spec §2.5), поэтому
+        // карточка не подсвечивается и polling не форсируется.
+        const node = commentItem(c);
+        list.append(node);
+        list.hidden = false;
+        empty.hidden = true;
+        hideFieldError(listErr);
+        input.value = '';
+        input.focus();
+        flash(node);
+      } catch (e) {
+        // 400/404/415/403/5xx: дословный текст store под формой, текст пользователя сохраняется.
+        showFieldError(formErr, e);
+        if (input.isConnected) input.focus();
+      } finally {
+        send.removeAttribute('aria-busy');
+        syncSend();
+      }
+    }
+    input.addEventListener('input', syncSend);
+    input.addEventListener('keydown', (ev) => {
+      // Ctrl/Cmd+Enter — отправка; Esc и focus-trap v0.4 не трогаем (§10.3).
+      if ((ev.ctrlKey || ev.metaKey) && ev.key === 'Enter') {
+        ev.preventDefault();
+        submitComment();
+      }
+    });
+    send.addEventListener('click', submitComment);
+    syncSend();
+    loadComments(t.id, list, empty, listErr);
+    return h('div', { class: 'field' },
+      h('div', { class: 'field-label', text: 'Комментарии' }),
+      list, empty, listErr,
+      h('div', { class: 'field comment-form' },
+        h('label', { class: 'field-label', for: inputId, text: 'Комментарий' }),
+        input,
+        h('div', { class: 'comment-form-footer' }, send),
+        formErr));
+  }
+
   // Снимок данных drawer: сама таска + показанные в ней связи (чипы «Ждёт»/«Блокирует»).
   function drawerSnapshot(id) {
     const t = state.byId.get(id);
@@ -1067,6 +1206,7 @@ textarea.input { height: auto; min-height: 96px; padding: 8px 12px; line-height:
       statusField(t),
       t.description ? field('Описание', h('p', { class: 'drawer-desc', text: t.description })) : null,
       t.result ? field('Ответ исполнителя', h('p', { class: 'drawer-desc', text: t.result })) : null,
+      commentsField(t),
       t.status === 'completed' ? acceptField(t) : null,
       field('Ждёт', idChips(t.blocked_by)),
       field('Блокирует', idChips(t.blocks)),

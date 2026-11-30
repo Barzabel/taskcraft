@@ -540,6 +540,62 @@ def main():
               st == 400 and (t or {}).get("error", "").startswith("unknown field `x`")
               and hashlib.sha256(wfile.read_bytes()).hexdigest() == sha_before, (st, t))
 
+        # --- §10.4/#48: лента комментариев и форма ввода в served HTML ---
+        check("HTML §10.1: секция «Комментарии» в drawer (лента + empty + скелеты)",
+              "text: 'Комментарии'" in html and "comment-list" in html
+              and "Комментариев пока нет" in html and "comment-skel" in html
+              and "commentsField(t)" in html,
+              "commentsField/лента/empty/скелеты")
+        check("HTML §10.1: лента — блоки (не карточки), meta = role-чип + mono author + mono time",
+              ".comment-list { display: flex; flex-direction: column; gap: 12px; }" in html
+              and ".comment-meta { display: flex; flex-wrap: wrap; align-items: baseline; "
+                  "gap: 8px; margin-bottom: 4px; }" in html
+              and ".comment-author { font-family: var(--mono); font-size: 12px; "
+                  "color: var(--text-3); overflow-wrap: anywhere; }" in html
+              and ".comment-time { font-family: var(--mono); font-size: 12px; "
+                  "color: var(--text-3); font-variant-numeric: tabular-nums; }" in html)
+        check("HTML §10.1: role-чип нейтральный (копия id-чипа, без семанческого цвета)",
+              ".comment-role { flex: none; padding: 2px 6px; border-radius: var(--radius-chip); "
+              "background: var(--bg); font-family: var(--mono); font-size: 12px; "
+              "font-weight: 400; color: var(--text-2); }" in html)
+        check("HTML §10.1: текст комментария 14/400, pre-wrap, overflow-wrap anywhere",
+              ".comment-text { margin: 0; font-size: 14px; font-weight: 400; line-height: 1.5; "
+              "color: var(--text); white-space: pre-wrap; overflow-wrap: anywhere; }" in html)
+        check("HTML §10.2: changed-сигнал 600 мс (--changed) и погашен при prefers-reduced-motion",
+              ".comment { border-radius: 6px; transition: background-color 600ms ease; }" in html
+              and ".comment.is-changed { background: var(--changed); transition: none; }" in html
+              and ".comment.is-changed { background: transparent; }" in html
+              and "node.classList.add('is-changed')" in html)
+        check("HTML §10.2: ошибка чтения ленты — .form-error под лентой (drawer жив)",
+              "showFieldError(errEl, e)" in html and "list.hidden = true" in html)
+        check("HTML §10.3: форма — label «Комментарий», textarea.input.comment-input (72/vertical), "
+              "кнопка «Отправить» (.btn.btn-primary) в футере gap 8 mt 12",
+              "text: 'Комментарий'" in html
+              and ".comment-input { min-height: 72px; resize: vertical; line-height: 1.5; }" in html
+              and "class: 'input comment-input'" in html
+              and "class: 'btn btn-primary', text: 'Отправить'" in html
+              and ".comment-form-footer { display: flex; gap: 8px; margin-top: 12px; }" in html
+              and ".comment-form { margin-top: 16px; }" in html)
+        check("HTML §10.3: disabled + aria-busy, пока текст пуст после trim или запрос в полёте",
+              "send.disabled = send.getAttribute('aria-busy') === 'true' "
+              "|| input.value.trim() === '';" in html
+              and "send.setAttribute('aria-busy', 'true')" in html
+              and "send.removeAttribute('aria-busy')" in html)
+        check("HTML §10.3: payload строго {author, role, text} с ролью «человек» (роль не выбирается)",
+              "const COMMENT_HUMAN = 'человек';" in html
+              and "{ author: COMMENT_HUMAN, role: COMMENT_HUMAN, text }" in html
+              and "'/api/tasks/' + t.id + '/comments?project='" in html
+              and "comment-role-select" not in html
+              and "comment-form" in html,
+              "роль захардкожена «человек», селектора роли в форме нет")
+        check("HTML §10.3: Ctrl/Cmd+Enter отправляет, Esc/focus-trap не сломаны; PUT/DELETE/PATCH в коде нет",
+              "if ((ev.ctrlKey || ev.metaKey) && ev.key === 'Enter')" in html
+              and "Escape" in html
+              and "method: 'PUT'" not in html and "method: 'DELETE'" not in html
+              and "method: 'PATCH'" not in html)
+        check("HTML §10.1: комментариев нет на карточке (лента только в drawer)",
+              "card-comment" not in html and ".card .comment" not in html)
+
         # --- v0.5 #47: комментарии — GET/POST /api/tasks/{id}/comments (§5.3) ---
         run_cli(exe, data_dir, "task", "create", "w", "для комментариев", "--status", "pending")
         cid = 3
