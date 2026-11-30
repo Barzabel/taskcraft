@@ -1094,10 +1094,8 @@ impl Store {
             return Ok(Self::view(&data, &original));
         }
         // §3.1 row 5: somebody else's live claim is still off-limits.
-        if let Some(h) = holder.as_deref() {
-            if h != agent && !expired {
-                return Err(StoreError::AlreadyClaimed(id, h.to_string()));
-            }
+        if let Some(h) = holder.as_deref().filter(|h| *h != agent && !expired) {
+            return Err(StoreError::AlreadyClaimed(id, h.to_string()));
         }
         // Status rules: a free claim exists only on `pending`; `in_progress` is claimable only
         // when its own lease expired — the abandoned task T6/#50 returns to the pool (row 6).
@@ -1136,23 +1134,21 @@ impl Store {
         write_json_atomic(&dir, "tasks.json", &data)?;
         // §3.1 row 6: the abandoned claim is never lost silently — the previous holder goes into
         // a system comment; task fields, result and existing comments stay untouched.
-        if reclaim {
-            if let Some(old) = holder.as_deref() {
-                self.comment_add_locked(
-                    &dir,
-                    id,
-                    agent,
-                    "system",
-                    &format!("lease expired, re-claimed from '{old}'"),
-                )?;
-            }
+        if let Some(old) = holder.as_deref().filter(|_| reclaim) {
+            self.comment_add_locked(
+                &dir,
+                id,
+                agent,
+                "system",
+                &format!("lease expired, re-claimed from '{old}'"),
+            )?;
         }
         Ok(Self::view(&data, &updated))
     }
 
     /// bus-spec §3.2: release a claim — back to `pending`, all three claim fields cleared.
     /// `force` (CLI only; absent from the MCP schema) releases somebody else's claim once
-    /// its `lease_until` has passed. Full expiry/heartbeat logic is T6 (#50).
+    /// its `lease_until` has passed, and records that in a `role=system` comment (#50).
     pub fn task_release(
         &self,
         project: &str,
@@ -1173,11 +1169,15 @@ impl Store {
         if original.status != Status::InProgress {
             return Err(StoreError::NotInProgress(id));
         }
+        // Forced release of somebody else's claim is an audited action (#50): the previous
+        // holder goes into a system comment, exactly like an expired re-claim in task_claim.
+        let mut forced_from: Option<String> = None;
         if original.claimed_by.as_deref() != Some(agent) {
             let expired = lease_expired(&original, &now());
             if !(force && expired) {
                 return Err(StoreError::NotClaimedBy(id, agent.to_string()));
             }
+            forced_from = original.claimed_by.clone();
         }
         let mut updated = original;
         updated.status = Status::Pending;
@@ -1187,6 +1187,15 @@ impl Store {
         updated.updated_at = now();
         data.tasks[idx] = updated.clone();
         write_json_atomic(&dir, "tasks.json", &data)?;
+        if let Some(old) = forced_from {
+            self.comment_add_locked(
+                &dir,
+                id,
+                agent,
+                "system",
+                &format!("released by force from '{old}' (lease expired)"),
+            )?;
+        }
         Ok(Self::view(&data, &updated))
     }
 
@@ -2683,6 +2692,19 @@ mod tests {
         let v2 = store.task_release("p", 1, "dev-b", true).unwrap();
         assert_eq!(v2.task.status, Status::Pending);
         assert!(v2.task.claimed_by.is_none() && v2.task.lease_until.is_none());
+        // forced release is audited (#50): прежний держатель зафиксирован
+        let comments = store.comments_read("p", 1, None).unwrap();
+        assert_eq!(comments.comments.len(), 1);
+        assert_eq!(comments.comments[0].role, "system");
+        assert_eq!(
+            comments.comments[0].text,
+            "released by force from 'dev-a' (lease expired)"
+        );
+        // обычный release своего claim комментариев не пишет
+        create_task(&store, "p", "вторая");
+        store.task_claim("p", 2, "dev-a", false, None).unwrap();
+        store.task_release("p", 2, "dev-a", false).unwrap();
+        assert!(store.comments_read("p", 2, None).unwrap().comments.is_empty());
     }
 
     #[test]
@@ -2908,7 +2930,7 @@ mod tests {
         create_task(&store, "p", "работа");
         store.task_claim("p", 1, "dev-a", false, None).unwrap();
         store
-            .task_update("p", 1, None, None, Some("результат dev-a".into()), None, None, None, None)
+            .task_update("p", 1, None, None, Some("результат dev-a"), None, None, None, None)
             .unwrap();
         store.comment_add("p", 1, "dev-a", "developer", "взял в работу").unwrap();
         expire_claim(&dir, 1);
