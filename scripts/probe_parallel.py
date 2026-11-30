@@ -188,7 +188,8 @@ def run_ui_round(exe: str, round_no: int, port: int) -> None:
             raise ProbeError(f"ui+mcp round {round_no}: task_list ids mismatch")
         ui_tasks = [t for t in listed if t["subject"].startswith("ui ")]
         if len(ui_tasks) != 5 or not all(
-            t["status"] == "backlog" and t["human_accepted"] is False for t in ui_tasks
+            t["status"] == "backlog" and t["work_type"] == "general"
+            and t["human_accepted"] is False for t in ui_tasks
         ):
             raise ProbeError(f"ui+mcp round {round_no}: forced fields wrong: {ui_tasks}")
         with open(os.path.join(data_dir, "p", "tasks.json"), "rb") as f:

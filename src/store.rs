@@ -67,6 +67,55 @@ impl fmt::Display for Status {
     }
 }
 
+pub const ALLOWED_WORK_TYPES: &str =
+    "general, analysis, design, development, testing, coordination, acceptance";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkType {
+    #[default]
+    General,
+    Analysis,
+    Design,
+    Development,
+    Testing,
+    Coordination,
+    Acceptance,
+}
+
+impl WorkType {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            WorkType::General => "general",
+            WorkType::Analysis => "analysis",
+            WorkType::Design => "design",
+            WorkType::Development => "development",
+            WorkType::Testing => "testing",
+            WorkType::Coordination => "coordination",
+            WorkType::Acceptance => "acceptance",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<WorkType> {
+        match s {
+            "general" => Ok(WorkType::General),
+            "analysis" => Ok(WorkType::Analysis),
+            "design" => Ok(WorkType::Design),
+            "development" => Ok(WorkType::Development),
+            "testing" => Ok(WorkType::Testing),
+            "coordination" => Ok(WorkType::Coordination),
+            "acceptance" => Ok(WorkType::Acceptance),
+            _ => Err(StoreError::InvalidWorkType(s.to_string())),
+        }
+    }
+}
+
+impl fmt::Display for WorkType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 pub const ALLOWED_PRIORITIES: &str = "low, medium, high, critical";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -183,6 +232,9 @@ pub struct Task {
     #[serde(default)]
     pub result: String,
     pub status: Status,
+    /// Current kind of work. Absent in pre-workflow files — serde(default) reads general.
+    #[serde(default)]
+    pub work_type: WorkType,
     /// Absent in v0.1 files — serde(default) reads them as medium.
     #[serde(default)]
     pub priority: Priority,
@@ -271,6 +323,7 @@ pub enum StoreError {
     TaskNotFound(u64, String),
     EmptySubject,
     InvalidStatus(String),
+    InvalidWorkType(String),
     InvalidPriority(String),
     DeletedOnCreate,
     BlockedByNotFound(u64, String),
@@ -299,6 +352,19 @@ pub enum StoreError {
     AgentNotRegistered(String),
     AgentSessionMismatch(String),
     AgentSessionExpired(String),
+    AgentSessionDraining(String),
+    OwnerNotRegistered(String, WorkType),
+    OwnerRoleMismatch {
+        owner: String,
+        roles: Vec<String>,
+        work_type: WorkType,
+    },
+    ClaimRoleMismatch {
+        agent: String,
+        roles: Vec<String>,
+        work_type: WorkType,
+    },
+    ClaimedTaskAssignmentLocked(u64),
     /// bus-spec §3.1: claim is allowed only from pending.
     InvalidStatusForClaim(String),
     /// Task id + the agent that currently holds the claim.
@@ -336,6 +402,12 @@ impl fmt::Display for StoreError {
             StoreError::EmptySubject => write!(f, "task subject must not be empty"),
             StoreError::InvalidStatus(v) => {
                 write!(f, "invalid status: '{v}' (allowed: {ALLOWED_STATUSES})")
+            }
+            StoreError::InvalidWorkType(v) => {
+                write!(
+                    f,
+                    "invalid work_type: '{v}' (allowed: {ALLOWED_WORK_TYPES})"
+                )
             }
             StoreError::InvalidPriority(v) => {
                 write!(f, "invalid priority: '{v}' (allowed: {ALLOWED_PRIORITIES})")
@@ -401,6 +473,45 @@ impl fmt::Display for StoreError {
             }
             StoreError::AgentSessionExpired(agent) => {
                 write!(f, "agent session expired: '{agent}'")
+            }
+            StoreError::AgentSessionDraining(agent) => {
+                write!(f, "agent session is draining: '{agent}'")
+            }
+            StoreError::OwnerNotRegistered(owner, work_type) => {
+                write!(
+                    f,
+                    "owner '{owner}' is not registered for work_type '{work_type}'"
+                )
+            }
+            StoreError::OwnerRoleMismatch {
+                owner,
+                roles,
+                work_type,
+            } => {
+                write!(
+                    f,
+                    "owner '{owner}' roles [{}] are not compatible with work_type '{work_type}' (allowed owner roles: {})",
+                    roles.join(","),
+                    format_role_list(allowed_owner_roles(*work_type))
+                )
+            }
+            StoreError::ClaimRoleMismatch {
+                agent,
+                roles,
+                work_type,
+            } => {
+                write!(
+                    f,
+                    "agent '{agent}' roles [{}] are not compatible with work_type '{work_type}' for claim (allowed claimant roles: {})",
+                    roles.join(","),
+                    format_role_list(allowed_claimant_roles(*work_type))
+                )
+            }
+            StoreError::ClaimedTaskAssignmentLocked(id) => {
+                write!(
+                    f,
+                    "task #{id} owner/work_type cannot change while its claim is live"
+                )
             }
             StoreError::InvalidStatusForClaim(st) => {
                 write!(f, "invalid status for claim: '{st}' (allowed: pending)")
@@ -503,6 +614,15 @@ pub const DEFAULT_REGISTRATION_TTL_SECS: u64 = 120;
 pub const MAX_REGISTRATION_TTL_SECS: u64 = 86400;
 pub const ALLOWED_AGENT_ROLES: &str =
     "leader, manager, analyst, designer, developer, tester, agent";
+const AGENT_ROLES: [&str; 7] = [
+    "leader",
+    "manager",
+    "analyst",
+    "designer",
+    "developer",
+    "tester",
+    "agent",
+];
 
 fn validate_session_id(session_id: &str) -> Result<()> {
     let ok = !session_id.is_empty()
@@ -522,10 +642,7 @@ fn normalize_agent_roles(mut roles: Vec<String>) -> Result<Vec<String>> {
         return Err(StoreError::EmptyAgentRoles);
     }
     for role in &roles {
-        if !matches!(
-            role.as_str(),
-            "leader" | "manager" | "analyst" | "designer" | "developer" | "tester" | "agent"
-        ) {
+        if !AGENT_ROLES.contains(&role.as_str()) {
             return Err(StoreError::InvalidAgentRole(role.clone()));
         }
     }
@@ -632,36 +749,178 @@ fn priority_rank(p: Priority) -> u8 {
     }
 }
 
+fn format_role_list(roles: &[&str]) -> String {
+    if roles.is_empty() {
+        "<none>".to_string()
+    } else {
+        roles.join(", ")
+    }
+}
+
+fn allowed_owner_roles(work_type: WorkType) -> &'static [&'static str] {
+    match work_type {
+        WorkType::General => &AGENT_ROLES,
+        WorkType::Analysis => &["analyst"],
+        WorkType::Design => &["designer"],
+        WorkType::Development => &["developer"],
+        WorkType::Testing => &["tester"],
+        WorkType::Coordination => &["leader", "manager"],
+        WorkType::Acceptance => &["человек"],
+    }
+}
+
+fn allowed_claimant_roles(work_type: WorkType) -> &'static [&'static str] {
+    match work_type {
+        WorkType::General => &AGENT_ROLES,
+        WorkType::Analysis => &["analyst"],
+        WorkType::Design => &["designer"],
+        WorkType::Development => &["developer"],
+        WorkType::Testing => &["tester"],
+        WorkType::Coordination => &["leader", "manager"],
+        WorkType::Acceptance => &[],
+    }
+}
+
+fn validate_typed_owner(task: &Task, agents: &AgentsFile) -> Result<()> {
+    if task.work_type == WorkType::General {
+        return Ok(());
+    }
+    let Some(owner) = task.owner.as_deref() else {
+        return Ok(());
+    };
+    let registration = agents
+        .agents
+        .iter()
+        .find(|a| a.agent_id == owner)
+        .ok_or_else(|| StoreError::OwnerNotRegistered(owner.to_string(), task.work_type))?;
+    let roles = normalize_agent_roles(registration.roles.clone())?;
+    if roles
+        .iter()
+        .any(|role| allowed_owner_roles(task.work_type).contains(&role.as_str()))
+    {
+        Ok(())
+    } else {
+        Err(StoreError::OwnerRoleMismatch {
+            owner: owner.to_string(),
+            roles,
+            work_type: task.work_type,
+        })
+    }
+}
+
+fn active_claimant<'a>(
+    agents: &'a AgentsFile,
+    agent: &str,
+    session_id: Option<&str>,
+    now_ts: &str,
+) -> Result<Option<&'a AgentRegistration>> {
+    let Some(registration) = agents.agents.iter().find(|a| a.agent_id == agent) else {
+        return Ok(None);
+    };
+    if session_id.is_some_and(|session| session != registration.session_id) {
+        return Err(StoreError::AgentSessionMismatch(agent.to_string()));
+    }
+    if registration_expired(registration, now_ts) || registration.state == AgentState::Draining {
+        return Ok(None);
+    }
+    normalize_agent_roles(registration.roles.clone())?;
+    Ok(Some(registration))
+}
+
+fn validate_typed_claimant(
+    task: &Task,
+    agents: &AgentsFile,
+    agent: &str,
+    session_id: Option<&str>,
+    now_ts: &str,
+) -> Result<()> {
+    if task.work_type == WorkType::General {
+        return Ok(());
+    }
+    let registration = active_claimant(agents, agent, session_id, now_ts)?.ok_or_else(|| {
+        match agents.agents.iter().find(|a| a.agent_id == agent) {
+            None => StoreError::AgentNotRegistered(agent.to_string()),
+            Some(registration) if registration_expired(registration, now_ts) => {
+                StoreError::AgentSessionExpired(agent.to_string())
+            }
+            Some(_) => StoreError::AgentSessionDraining(agent.to_string()),
+        }
+    })?;
+    let roles = registration.roles.clone();
+    if roles
+        .iter()
+        .any(|role| allowed_claimant_roles(task.work_type).contains(&role.as_str()))
+    {
+        Ok(())
+    } else {
+        Err(StoreError::ClaimRoleMismatch {
+            agent: agent.to_string(),
+            roles,
+            work_type: task.work_type,
+        })
+    }
+}
+
+fn eligible_without_role(
+    data: &TasksFile,
+    task: &Task,
+    agent: &str,
+    require_owner: bool,
+    now_ts: &str,
+) -> bool {
+    let claim_free = match &task.claimed_by {
+        None => true,
+        Some(_) => lease_expired(task, now_ts),
+    };
+    let blockers_done = task.blocked_by.iter().all(|blocked| {
+        data.tasks.iter().any(|other| {
+            other.id == *blocked
+                && (other.status == Status::Completed || other.status == Status::Deleted)
+        })
+    });
+    claim_free
+        && matches!(task.status, Status::Pending | Status::InProgress)
+        && blockers_done
+        && (!require_owner || task.owner.is_none() || task.owner.as_deref() == Some(agent))
+}
+
+fn has_eligible_typed_work(
+    data: &TasksFile,
+    agent: &str,
+    require_owner: bool,
+    now_ts: &str,
+) -> bool {
+    data.tasks.iter().any(|task| {
+        task.work_type != WorkType::General
+            && eligible_without_role(data, task, agent, require_owner, now_ts)
+    })
+}
+
 /// §3.3 selection shared by `task_next` and `task_wait`. A task is available when its claim
 /// is free — never claimed, or the claim's lease has expired (T6/#50: the abandoned-task case,
 /// which must be handed out again, #50 AC2) — its status allows work (pending, or in_progress
 /// whose lease expired), every `blocked_by` task is completed/deleted, and (with
-/// `require_owner`) the owner is null or the calling agent. Order: priority, then id ascending.
+/// `require_owner`) the owner is null or the calling agent. Typed work additionally requires an
+/// active claimant with a compatible registered role; general work has no registry requirement.
+/// Order: priority, then id ascending.
 fn select_next<'a>(
     data: &'a TasksFile,
     agent: &str,
+    claimant: Option<&AgentRegistration>,
     require_owner: bool,
     now_ts: &str,
 ) -> Option<&'a Task> {
-    let blockers_done = |t: &Task| {
-        t.blocked_by.iter().all(|b| {
-            data.tasks.iter().any(|o| {
-                o.id == *b && (o.status == Status::Completed || o.status == Status::Deleted)
-            })
-        })
-    };
-    let claim_free = |t: &Task| match &t.claimed_by {
-        None => true,
-        Some(_) => lease_expired(t, now_ts),
-    };
     let mut candidates: Vec<&Task> = data
         .tasks
         .iter()
-        .filter(|t| {
-            claim_free(t)
-                && (t.status == Status::Pending || t.status == Status::InProgress)
-                && blockers_done(t)
-                && (!require_owner || t.owner.is_none() || t.owner.as_deref() == Some(agent))
+        .filter(|task| {
+            eligible_without_role(data, task, agent, require_owner, now_ts)
+                && (task.work_type == WorkType::General
+                    || claimant.is_some_and(|registration| {
+                        registration.roles.iter().any(|role| {
+                            allowed_claimant_roles(task.work_type).contains(&role.as_str())
+                        })
+                    }))
         })
         .collect();
     candidates.sort_by(|a, b| {
@@ -1151,6 +1410,49 @@ impl Store {
         Ok(data)
     }
 
+    fn validate_task_owner(&self, dir: &Path, project: &str, task: &Task) -> Result<()> {
+        if task.work_type == WorkType::General || task.owner.is_none() {
+            return Ok(());
+        }
+        let agents = self.load_agents(dir, project)?;
+        validate_typed_owner(task, &agents)
+    }
+
+    fn claimant_for_selection(
+        &self,
+        dir: &Path,
+        project: &str,
+        agent: &str,
+        session_id: Option<&str>,
+        now_ts: &str,
+        typed_work: bool,
+    ) -> Result<Option<AgentRegistration>> {
+        if !typed_work {
+            return Ok(None);
+        }
+        let agents = match self.load_agents(dir, project) {
+            Ok(agents) => agents,
+            Err(StoreError::Corrupt(_)) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        Ok(active_claimant(&agents, agent, session_id, now_ts)?.cloned())
+    }
+
+    fn validate_assignment_change(original: &Task, updated: &Task, now_ts: &str) -> Result<()> {
+        let assignment_changed =
+            original.owner != updated.owner || original.work_type != updated.work_type;
+        let typed =
+            original.work_type != WorkType::General || updated.work_type != WorkType::General;
+        if typed
+            && assignment_changed
+            && original.claimed_by.is_some()
+            && !lease_expired(original, now_ts)
+        {
+            return Err(StoreError::ClaimedTaskAssignmentLocked(original.id));
+        }
+        Ok(())
+    }
+
     fn validate_blocked_by(
         &self,
         data: &TasksFile,
@@ -1198,6 +1500,30 @@ impl Store {
         owner: Option<String>,
         blocked_by: Option<Vec<u64>>,
     ) -> Result<TaskView> {
+        self.task_create_with_work_type(
+            project,
+            subject,
+            description,
+            status,
+            priority,
+            owner,
+            blocked_by,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn task_create_with_work_type(
+        &self,
+        project: &str,
+        subject: &str,
+        description: &str,
+        status: Option<&str>,
+        priority: Option<&str>,
+        owner: Option<String>,
+        blocked_by: Option<Vec<u64>>,
+        work_type: Option<&str>,
+    ) -> Result<TaskView> {
         if subject.trim().is_empty() {
             return Err(StoreError::EmptySubject);
         }
@@ -1212,6 +1538,10 @@ impl Store {
             None => Priority::default(),
             Some(p) => Priority::parse(p)?,
         };
+        let work_type = match work_type {
+            None => WorkType::default(),
+            Some(w) => WorkType::parse(w)?,
+        };
         let dir = self.project_dir(project)?;
         let _lock = acquire_lock(&dir)?;
         let mut data = self.load_tasks(&dir, project)?;
@@ -1225,6 +1555,7 @@ impl Store {
             description: description.to_string(),
             result: String::new(),
             status,
+            work_type,
             priority,
             human_accepted: false,
             owner,
@@ -1236,6 +1567,7 @@ impl Store {
             created_at: ts.clone(),
             updated_at: ts,
         };
+        self.validate_task_owner(&dir, project, &task)?;
         data.next_id += 1;
         data.tasks.push(task.clone());
         write_json_atomic(&dir, "tasks.json", &data)?;
@@ -1249,6 +1581,7 @@ impl Store {
     /// flags are validated, the project must already exist (§8.1 п.5), then ONE lock, ONE
     /// read of tasks.json, consecutive ids, ONE atomic write, and ONE journal entry.
     /// `dry_run` runs the whole path without writing anything (§8.1: P5, P13).
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn task_import(
         &self,
@@ -1260,6 +1593,30 @@ impl Store {
         skip_duplicates: bool,
         dry_run: bool,
     ) -> Result<ImportReport> {
+        self.task_import_with_work_type(
+            project,
+            items,
+            status,
+            owner,
+            author,
+            skip_duplicates,
+            dry_run,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn task_import_with_work_type(
+        &self,
+        project: &str,
+        items: &[ImportItem],
+        status: Option<&str>,
+        owner: Option<String>,
+        author: Option<&str>,
+        skip_duplicates: bool,
+        dry_run: bool,
+        work_type: Option<&str>,
+    ) -> Result<ImportReport> {
         // Import seeds the backlog by default (§8 decision в); a per-task metadata comment
         // (§8.2 as-built, #57) overrides the flags for that task only.
         let default_status = match status {
@@ -1269,6 +1626,10 @@ impl Store {
         if default_status == Status::Deleted {
             return Err(StoreError::DeletedOnCreate);
         }
+        let default_work_type = match work_type {
+            None => WorkType::default(),
+            Some(w) => WorkType::parse(w)?,
+        };
         // Per-task statuses come from the export metadata: same rejection, before the lock.
         for item in items {
             if item.meta.status == Some(Status::Deleted) {
@@ -1280,6 +1641,7 @@ impl Store {
         let report = {
             let _lock = acquire_lock(&dir)?;
             let mut data = self.load_tasks(&dir, project)?;
+            let mut agents_snapshot = None;
             let ts = now();
             let mut report = ImportReport {
                 created: Vec::new(),
@@ -1318,6 +1680,7 @@ impl Store {
                     }
                 }
                 let status = item.meta.status.unwrap_or(default_status);
+                let work_type = item.meta.work_type.unwrap_or(default_work_type);
                 let priority = item.meta.priority.unwrap_or_default();
                 let owner = match &item.meta.owner {
                     Some(o) => o.clone(),
@@ -1330,6 +1693,7 @@ impl Store {
                     description: item.description.clone(),
                     result: String::new(),
                     status,
+                    work_type,
                     priority,
                     human_accepted: false,
                     owner,
@@ -1341,6 +1705,15 @@ impl Store {
                     created_at: ts.clone(),
                     updated_at: ts.clone(),
                 };
+                if task.work_type != WorkType::General && task.owner.is_some() {
+                    if agents_snapshot.is_none() {
+                        agents_snapshot = Some(self.load_agents(&dir, project)?);
+                    }
+                    validate_typed_owner(
+                        &task,
+                        agents_snapshot.as_ref().expect("registry snapshot loaded"),
+                    )?;
+                }
                 data.next_id += 1;
                 data.tasks.push(task.clone());
                 in_file.push((item.subject.clone(), item.line, Some(task.id)));
@@ -1380,6 +1753,34 @@ impl Store {
         owner: Option<Option<String>>,
         blocked_by: Option<Vec<u64>>,
     ) -> Result<TaskView> {
+        self.task_update_with_work_type(
+            project,
+            id,
+            subject,
+            description,
+            result,
+            status,
+            priority,
+            owner,
+            blocked_by,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn task_update_with_work_type(
+        &self,
+        project: &str,
+        id: u64,
+        subject: Option<&str>,
+        description: Option<&str>,
+        result: Option<&str>,
+        status: Option<&str>,
+        priority: Option<&str>,
+        owner: Option<Option<String>>,
+        blocked_by: Option<Vec<u64>>,
+        work_type: Option<&str>,
+    ) -> Result<TaskView> {
         if let Some(s) = subject {
             if s.trim().is_empty() {
                 return Err(StoreError::EmptySubject);
@@ -1392,6 +1793,10 @@ impl Store {
         let new_priority = match priority {
             None => None,
             Some(p) => Some(Priority::parse(p)?),
+        };
+        let new_work_type = match work_type {
+            None => None,
+            Some(w) => Some(WorkType::parse(w)?),
         };
         let dir = self.project_dir(project)?;
         let _lock = acquire_lock(&dir)?;
@@ -1419,6 +1824,9 @@ impl Store {
         if let Some(s) = new_status {
             updated.status = s;
         }
+        if let Some(w) = new_work_type {
+            updated.work_type = w;
+        }
         if let Some(p) = new_priority {
             updated.priority = p;
         }
@@ -1428,6 +1836,8 @@ impl Store {
         if let Some(ids) = new_blocked_by {
             updated.blocked_by = ids;
         }
+        Self::validate_assignment_change(&original, &updated, &now())?;
+        self.validate_task_owner(&dir, project, &updated)?;
         // §11: leaving completed revokes the human confirmation automatically
         // (a no-op update never reaches here with a status change).
         if original.status == Status::Completed && updated.status != Status::Completed {
@@ -1514,6 +1924,8 @@ impl Store {
         if let Some(o) = owner {
             updated.owner = Some(o);
         }
+        Self::validate_assignment_change(&original, &updated, &now())?;
+        self.validate_task_owner(&dir, project, &updated)?;
         // §11: leaving completed revokes human confirmation automatically
         if original.status == Status::Completed && updated.status != Status::Completed {
             updated.human_accepted = false;
@@ -1574,6 +1986,7 @@ impl Store {
     /// status=in_progress + claimed_by/claimed_at/lease_until (now + lease_ttl, default
     /// 600 s) under the directory lock. §13's "owner is required for in_progress" does NOT
     /// apply here: claim never requires an owner unless `require_owner` is set.
+    #[cfg(test)]
     pub fn task_claim(
         &self,
         project: &str,
@@ -1582,7 +1995,22 @@ impl Store {
         require_owner: bool,
         lease_ttl: Option<u64>,
     ) -> Result<TaskView> {
+        self.task_claim_with_session(project, id, agent, require_owner, lease_ttl, None)
+    }
+
+    pub fn task_claim_with_session(
+        &self,
+        project: &str,
+        id: u64,
+        agent: &str,
+        require_owner: bool,
+        lease_ttl: Option<u64>,
+        session_id: Option<&str>,
+    ) -> Result<TaskView> {
         validate_agent(agent)?;
+        if let Some(session_id) = session_id {
+            validate_session_id(session_id)?;
+        }
         let ttl = match lease_ttl {
             Some(n) => validate_lease_ttl(n)?,
             None => DEFAULT_LEASE_TTL_SECS,
@@ -1634,6 +2062,10 @@ impl Store {
                     agent.to_string(),
                 ));
             }
+        }
+        if original.work_type != WorkType::General {
+            let agents = self.load_agents(&dir, project)?;
+            validate_typed_claimant(&original, &agents, agent, session_id, &ts)?;
         }
 
         let mut updated = original;
@@ -1746,8 +2178,10 @@ impl Store {
     /// NOT an error. Read-only: readers never take the lock (§1.4).
     /// Selection is `select_next`: free claim (never claimed or lease expired), pending or
     /// abandoned in_progress, every `blocked_by` task completed or deleted, and (when
-    /// `require_owner`) owner null or the agent. `role` is a hint only — no subject-prefix
-    /// filtering in v0.5. Order: priority (critical>high>medium>low), id asc.
+    /// `require_owner`) owner null or the agent. Typed work also requires active compatible
+    /// registration; `role` remains a hint and is never an identity source. General work keeps
+    /// legacy unregistered access. Order: priority (critical>high>medium>low), id asc.
+    #[cfg(test)]
     pub fn task_next(
         &self,
         project: &str,
@@ -1755,11 +2189,32 @@ impl Store {
         role: Option<&str>,
         require_owner: bool,
     ) -> Result<Option<TaskView>> {
+        self.task_next_with_session(project, agent, role, require_owner, None)
+    }
+
+    pub fn task_next_with_session(
+        &self,
+        project: &str,
+        agent: &str,
+        role: Option<&str>,
+        require_owner: bool,
+        session_id: Option<&str>,
+    ) -> Result<Option<TaskView>> {
         validate_agent(agent)?;
+        if let Some(session_id) = session_id {
+            validate_session_id(session_id)?;
+        }
         let _ = role; // hint only in v0.5 (§3.3): logged by callers, never a filter
         let dir = self.project_dir(project)?;
         let data = self.load_tasks(&dir, project)?;
-        Ok(select_next(&data, agent, require_owner, &now()).map(|t| Self::view(&data, t)))
+        let ts = now();
+        let typed_work = has_eligible_typed_work(&data, agent, require_owner, &ts);
+        let claimant =
+            self.claimant_for_selection(&dir, project, agent, session_id, &ts, typed_work)?;
+        Ok(
+            select_next(&data, agent, claimant.as_ref(), require_owner, &ts)
+                .map(|t| Self::view(&data, t)),
+        )
     }
 
     /// bus-spec §4.1: long-poll wait for the next available task for an agent.
@@ -1767,6 +2222,7 @@ impl Store {
     /// or None on timeout. Does NOT hold the lock during wait; reads snapshots with `poll_ms` interval.
     /// Does NOT mutate any files; timeout is not an error (returns None with waited_ms).
     /// Poll interval: 50..5000 ms; timeout: 1..300000 ms.
+    #[allow(dead_code)]
     pub fn task_wait(
         &self,
         project: &str,
@@ -1774,7 +2230,21 @@ impl Store {
         timeout_ms: u64,
         poll_ms: u64,
     ) -> Result<(Option<TaskView>, u64)> {
+        self.task_wait_with_session(project, agent, timeout_ms, poll_ms, None)
+    }
+
+    pub fn task_wait_with_session(
+        &self,
+        project: &str,
+        agent: &str,
+        timeout_ms: u64,
+        poll_ms: u64,
+        session_id: Option<&str>,
+    ) -> Result<(Option<TaskView>, u64)> {
         validate_agent(agent)?;
+        if let Some(session_id) = session_id {
+            validate_session_id(session_id)?;
+        }
         if poll_ms < 50 || poll_ms > 5000 {
             return Err(StoreError::InvalidPollMs);
         }
@@ -1796,9 +2266,13 @@ impl Store {
             let dir = self.project_dir(project)?;
             let data = self.load_tasks(&dir, project)?;
 
-            // Same selection logic as task_next with require_owner=true. `now()` is taken per
-            // snapshot: a lease may expire while we wait, which turns the task into work (#50).
-            if let Some(task) = select_next(&data, agent, true, &now()) {
+            // Same selection logic as task_next with require_owner=true. Time and active
+            // registration are recomputed on every snapshot, including during role/lease changes.
+            let ts = now();
+            let typed_work = has_eligible_typed_work(&data, agent, true, &ts);
+            let claimant =
+                self.claimant_for_selection(&dir, project, agent, session_id, &ts, typed_work)?;
+            if let Some(task) = select_next(&data, agent, claimant.as_ref(), true, &ts) {
                 let waited = start.elapsed().as_millis() as u64;
                 return Ok((Some(Self::view(&data, task)), waited));
             }
@@ -3413,6 +3887,7 @@ mod tests {
             description: String::new(),
             result: String::new(),
             status: Status::InProgress,
+            work_type: WorkType::General,
             priority: Priority::default(),
             human_accepted: false,
             owner: None,
@@ -4674,5 +5149,580 @@ mod tests {
             );
         }
         assert!(!dir.path().join("p/agents.json").exists());
+    }
+
+    fn register_worker(store: &Store, agent: &str, role: &str) -> AgentRegistration {
+        store
+            .agent_register(
+                "p",
+                agent,
+                Some(&format!("session-{agent}")),
+                vec![role.to_string()],
+                vec![],
+                Some(600),
+            )
+            .unwrap()
+    }
+
+    fn create_typed(
+        store: &Store,
+        subject: &str,
+        work_type: &str,
+        owner: Option<&str>,
+    ) -> Result<TaskView> {
+        store.task_create_with_work_type(
+            "p",
+            subject,
+            "",
+            Some("pending"),
+            None,
+            owner.map(str::to_string),
+            None,
+            Some(work_type),
+        )
+    }
+
+    #[test]
+    fn work_type_legacy_default_read_is_lazy_and_write_preserves_key_order() {
+        let (dir, store) = setup();
+        store.project_create("p").unwrap();
+        create_task(&store, "p", "legacy");
+        let path = dir.path().join("p/tasks.json");
+        let mut data: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        data["tasks"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("work_type");
+        fs::write(&path, serde_json::to_vec_pretty(&data).unwrap()).unwrap();
+        let before = fs::read(&path).unwrap();
+
+        let legacy = store.task_get("p", 1).unwrap();
+        assert_eq!(legacy.task.work_type, WorkType::General);
+        assert_eq!(fs::read(&path).unwrap(), before);
+
+        create_task(&store, "p", "second");
+        let text = fs::read_to_string(&path).unwrap();
+        let first = text.split("        },").next().unwrap();
+        let status = first.find("\"status\"").unwrap();
+        let work_type = first.find("\"work_type\"").unwrap();
+        let priority = first.find("\"priority\"").unwrap();
+        assert!(status < work_type && work_type < priority, "{first}");
+        let data: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert!(
+            data["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|task| { task["work_type"] == "general" })
+        );
+    }
+
+    #[test]
+    fn typed_owner_matrix_is_enforced_without_mutation() {
+        let (dir, store) = setup();
+        store.project_create("p").unwrap();
+        let workers = [
+            "leader",
+            "manager",
+            "analyst",
+            "designer",
+            "developer",
+            "tester",
+            "agent",
+        ];
+        for role in workers {
+            register_worker(&store, role, role);
+        }
+        let matrix: [(&str, &[&str]); 7] = [
+            ("general", &workers),
+            ("analysis", &["analyst"]),
+            ("design", &["designer"]),
+            ("development", &["developer"]),
+            ("testing", &["tester"]),
+            ("coordination", &["leader", "manager"]),
+            ("acceptance", &[]),
+        ];
+        for (work_type, allowed) in matrix {
+            for role in workers {
+                let path = dir.path().join("p/tasks.json");
+                let before = fs::read(&path).unwrap();
+                let result = create_typed(
+                    &store,
+                    &format!("{work_type}-{role}"),
+                    work_type,
+                    Some(role),
+                );
+                if allowed.contains(&role) {
+                    assert_eq!(result.unwrap().task.work_type.as_str(), work_type);
+                } else {
+                    assert!(matches!(result, Err(StoreError::OwnerRoleMismatch { .. })));
+                    assert_eq!(fs::read(&path).unwrap(), before);
+                }
+            }
+        }
+
+        let legacy = create_typed(&store, "legacy names", "general", Some("system")).unwrap();
+        assert_eq!(legacy.task.owner.as_deref(), Some("system"));
+        for work_type in ["analysis", "coordination", "acceptance"] {
+            let before = tasks_bytes(&dir, "p");
+            let err = create_typed(&store, "unknown", work_type, Some("developer2")).unwrap_err();
+            assert!(matches!(err, StoreError::OwnerNotRegistered(_, _)), "{err}");
+            assert_eq!(tasks_bytes(&dir, "p"), before);
+        }
+        let err = create_typed(&store, "bad type", "research", Some("developer")).unwrap_err();
+        assert!(matches!(err, StoreError::InvalidWorkType(_)), "{err}");
+    }
+
+    #[test]
+    fn update_checks_final_work_type_owner_pair_atomically() {
+        let (dir, store) = setup();
+        store.project_create("p").unwrap();
+        register_worker(&store, "dev-a", "developer");
+        register_worker(&store, "qa-a", "tester");
+        create_task(&store, "p", "change discipline");
+
+        let updated = store
+            .task_update_with_work_type(
+                "p",
+                1,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(Some("dev-a".into())),
+                None,
+                Some("development"),
+            )
+            .unwrap();
+        assert_eq!(updated.task.work_type, WorkType::Development);
+        assert_eq!(updated.task.owner.as_deref(), Some("dev-a"));
+
+        let before = tasks_bytes(&dir, "p");
+        let err = store
+            .task_update_with_work_type(
+                "p",
+                1,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some("testing"),
+            )
+            .unwrap_err();
+        assert!(matches!(err, StoreError::OwnerRoleMismatch { .. }), "{err}");
+        assert_eq!(tasks_bytes(&dir, "p"), before);
+
+        let updated = store
+            .task_update_with_work_type(
+                "p",
+                1,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(Some("qa-a".into())),
+                None,
+                Some("testing"),
+            )
+            .unwrap();
+        assert_eq!(updated.task.work_type, WorkType::Testing);
+        assert_eq!(updated.task.owner.as_deref(), Some("qa-a"));
+
+        let unassigned = store
+            .task_update_with_work_type(
+                "p",
+                1,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(None),
+                None,
+                Some("analysis"),
+            )
+            .unwrap();
+        assert_eq!(unassigned.task.work_type, WorkType::Analysis);
+        assert_eq!(unassigned.task.owner, None);
+    }
+
+    #[test]
+    fn claimant_matrix_requires_compatible_active_worker_and_preserves_general() {
+        let (dir, store) = setup();
+        store.project_create("p").unwrap();
+        let workers = [
+            "leader",
+            "manager",
+            "analyst",
+            "designer",
+            "developer",
+            "tester",
+            "agent",
+        ];
+        for role in workers {
+            register_worker(&store, role, role);
+        }
+        let matrix: [(&str, &[&str]); 7] = [
+            ("general", &workers),
+            ("analysis", &["analyst"]),
+            ("design", &["designer"]),
+            ("development", &["developer"]),
+            ("testing", &["tester"]),
+            ("coordination", &["leader", "manager"]),
+            ("acceptance", &[]),
+        ];
+        for (work_type, allowed) in matrix {
+            for role in workers {
+                let task = create_typed(
+                    &store,
+                    &format!("claim-{work_type}-{role}"),
+                    work_type,
+                    None,
+                )
+                .unwrap();
+                let before = tasks_bytes(&dir, "p");
+                let result = store.task_claim_with_session(
+                    "p",
+                    task.task.id,
+                    role,
+                    false,
+                    None,
+                    Some(&format!("session-{role}")),
+                );
+                if allowed.contains(&role) {
+                    assert_eq!(result.unwrap().task.claimed_by.as_deref(), Some(role));
+                } else {
+                    assert!(matches!(result, Err(StoreError::ClaimRoleMismatch { .. })));
+                    assert_eq!(tasks_bytes(&dir, "p"), before);
+                }
+            }
+        }
+        let legacy = create_task(&store, "p", "unregistered legacy");
+        assert_eq!(
+            store
+                .task_claim("p", legacy.task.id, "developer2", false, None)
+                .unwrap()
+                .task
+                .work_type,
+            WorkType::General
+        );
+    }
+
+    #[test]
+    fn typed_claim_checks_session_state_and_live_noop_survives_deregistration() {
+        let (dir, store) = setup();
+        store.project_create("p").unwrap();
+        create_typed(&store, "development", "development", None).unwrap();
+        let before = tasks_bytes(&dir, "p");
+        let err = store
+            .task_claim_with_session("p", 1, "dev-a", false, None, Some("session-dev-a"))
+            .unwrap_err();
+        assert!(matches!(err, StoreError::AgentNotRegistered(_)), "{err}");
+        assert_eq!(tasks_bytes(&dir, "p"), before);
+
+        register_worker(&store, "dev-a", "developer");
+        let err = store
+            .task_claim_with_session("p", 1, "dev-a", false, None, Some("old-session"))
+            .unwrap_err();
+        assert!(matches!(err, StoreError::AgentSessionMismatch(_)), "{err}");
+        assert_eq!(tasks_bytes(&dir, "p"), before);
+        store
+            .task_claim_with_session("p", 1, "dev-a", false, None, None)
+            .unwrap();
+
+        store
+            .agent_deregister("p", "dev-a", "session-dev-a")
+            .unwrap();
+        let before = tasks_bytes(&dir, "p");
+        let own = store
+            .task_claim_with_session("p", 1, "dev-a", false, None, Some("session-dev-a"))
+            .unwrap();
+        assert_eq!(own.task.status, Status::InProgress);
+        assert_eq!(tasks_bytes(&dir, "p"), before);
+
+        create_typed(&store, "draining", "development", None).unwrap();
+        register_worker(&store, "dev-a", "developer");
+        store.agent_drain("p", "dev-a", "session-dev-a").unwrap();
+        let before = tasks_bytes(&dir, "p");
+        let err = store.task_claim("p", 2, "dev-a", false, None).unwrap_err();
+        assert!(matches!(err, StoreError::AgentSessionDraining(_)), "{err}");
+        assert_eq!(tasks_bytes(&dir, "p"), before);
+
+        store
+            .agent_deregister("p", "dev-a", "session-dev-a")
+            .unwrap();
+        register_worker(&store, "dev-a", "developer");
+        create_typed(&store, "expired", "development", None).unwrap();
+        let path = dir.path().join("p/agents.json");
+        let mut registry: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        registry["agents"][0]["registration_expires_at"] =
+            serde_json::json!("2000-01-01T00:00:00Z");
+        fs::write(&path, serde_json::to_vec_pretty(&registry).unwrap()).unwrap();
+        let before = tasks_bytes(&dir, "p");
+        let err = store.task_claim("p", 3, "dev-a", false, None).unwrap_err();
+        assert!(matches!(err, StoreError::AgentSessionExpired(_)), "{err}");
+        assert_eq!(tasks_bytes(&dir, "p"), before);
+    }
+
+    #[test]
+    fn next_and_wait_share_role_and_session_eligibility() {
+        let (_dir, store) = setup();
+        store.project_create("p").unwrap();
+        create_typed(&store, "code", "development", None).unwrap();
+        create_typed(&store, "verify", "testing", None).unwrap();
+        create_task(&store, "p", "legacy");
+        register_worker(&store, "dev-a", "developer");
+        register_worker(&store, "qa-a", "tester");
+        register_worker(&store, "generic", "agent");
+
+        for (agent, expected) in [("dev-a", 1), ("qa-a", 2), ("generic", 3), ("unknown", 3)] {
+            let task = store.task_next("p", agent, None, false).unwrap().unwrap();
+            assert_eq!(task.task.id, expected, "agent {agent}");
+        }
+        let (task, _) = store
+            .task_wait_with_session("p", "qa-a", 1000, 50, Some("session-qa-a"))
+            .unwrap();
+        assert_eq!(task.unwrap().task.id, 2);
+        let (task, _) = store.task_wait("p", "generic", 1000, 50).unwrap();
+        assert_eq!(task.unwrap().task.id, 3);
+
+        let err = store
+            .task_next_with_session("p", "dev-a", None, false, Some("stale"))
+            .unwrap_err();
+        assert!(matches!(err, StoreError::AgentSessionMismatch(_)), "{err}");
+        create_typed(&store, "human acceptance", "acceptance", None).unwrap();
+        store.task_claim("p", 1, "dev-a", false, None).unwrap();
+        store.task_claim("p", 2, "qa-a", false, None).unwrap();
+        store.task_claim("p", 3, "generic", false, None).unwrap();
+        let (task, _) = store.task_wait("p", "dev-a", 60, 50).unwrap();
+        assert!(task.is_none());
+    }
+
+    #[test]
+    fn corrupt_registry_fails_typed_closed_but_preserves_general_next_and_wait() {
+        let (dir, store) = setup();
+        store.project_create("p").unwrap();
+        create_typed(&store, "typed", "development", None).unwrap();
+        create_task(&store, "p", "general");
+        register_worker(&store, "dev-a", "developer");
+        store.task_claim("p", 1, "dev-a", false, None).unwrap();
+
+        let registry_path = dir.path().join("p/agents.json");
+        let broken = b"{ not json".to_vec();
+        fs::write(&registry_path, &broken).unwrap();
+        for _ in 0..2 {
+            let tasks_before = tasks_bytes(&dir, "p");
+            let next = store
+                .task_next("p", "generic", None, false)
+                .unwrap()
+                .unwrap();
+            assert_eq!(next.task.id, 2);
+            assert_eq!(next.task.work_type, WorkType::General);
+            let (waited, _) = store.task_wait("p", "generic", 1000, 50).unwrap();
+            assert_eq!(waited.unwrap().task.id, 2);
+            assert_eq!(tasks_bytes(&dir, "p"), tasks_before);
+            assert_eq!(fs::read(&registry_path).unwrap(), broken);
+
+            if store.task_get("p", 1).unwrap().task.status == Status::InProgress {
+                store.task_release("p", 1, "dev-a", false).unwrap();
+            }
+        }
+        assert_eq!(store.task_get("p", 1).unwrap().task.status, Status::Pending);
+
+        store
+            .task_update(
+                "p",
+                2,
+                None,
+                None,
+                None,
+                Some("completed"),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        assert!(
+            store
+                .task_next("p", "generic", None, false)
+                .unwrap()
+                .is_none()
+        );
+        let (waited, _) = store.task_wait("p", "generic", 60, 50).unwrap();
+        assert!(waited.is_none());
+        assert_eq!(fs::read(&registry_path).unwrap(), broken);
+    }
+
+    #[test]
+    fn expired_typed_claim_rejects_incompatible_reclaim_without_audit() {
+        let (dir, store) = setup();
+        store.project_create("p").unwrap();
+        create_typed(&store, "recover", "development", None).unwrap();
+        register_worker(&store, "dev-a", "developer");
+        register_worker(&store, "dev-b", "developer");
+        register_worker(&store, "analyst-a", "analyst");
+        store.task_claim("p", 1, "dev-a", false, None).unwrap();
+        let path = dir.path().join("p/tasks.json");
+        let mut data: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        data["tasks"][0]["lease_until"] = serde_json::json!("2000-01-01T00:00:00Z");
+        fs::write(&path, serde_json::to_vec_pretty(&data).unwrap()).unwrap();
+        assert!(
+            store
+                .task_next("p", "analyst-a", None, false)
+                .unwrap()
+                .is_none()
+        );
+
+        let before = tasks_bytes(&dir, "p");
+        let err = store
+            .task_claim("p", 1, "analyst-a", false, None)
+            .unwrap_err();
+        assert!(matches!(err, StoreError::ClaimRoleMismatch { .. }), "{err}");
+        assert_eq!(tasks_bytes(&dir, "p"), before);
+        assert_eq!(store.comments_read("p", 1, None).unwrap().comments.len(), 0);
+
+        assert_eq!(
+            store
+                .task_next("p", "dev-b", None, false)
+                .unwrap()
+                .unwrap()
+                .task
+                .id,
+            1
+        );
+        store.task_claim("p", 1, "dev-b", false, None).unwrap();
+        let comments = store.comments_read("p", 1, None).unwrap().comments;
+        assert_eq!(comments.len(), 1);
+        assert_eq!(comments[0].role, "system");
+    }
+
+    #[test]
+    fn typed_assignment_is_locked_during_live_claim_but_general_is_legacy() {
+        let (dir, store) = setup();
+        store.project_create("p").unwrap();
+        register_worker(&store, "dev-a", "developer");
+        register_worker(&store, "qa-a", "tester");
+        create_typed(&store, "locked", "development", Some("dev-a")).unwrap();
+        store.task_claim("p", 1, "dev-a", false, None).unwrap();
+        let before = tasks_bytes(&dir, "p");
+        for (owner, work_type) in [(Some(Some("qa-a".into())), None), (None, Some("testing"))] {
+            let err = store
+                .task_update_with_work_type(
+                    "p", 1, None, None, None, None, None, owner, None, work_type,
+                )
+                .unwrap_err();
+            assert!(
+                matches!(err, StoreError::ClaimedTaskAssignmentLocked(1)),
+                "{err}"
+            );
+            assert_eq!(tasks_bytes(&dir, "p"), before);
+        }
+
+        create_task(&store, "p", "general");
+        store.task_claim("p", 2, "dev-a", false, None).unwrap();
+        store
+            .task_update(
+                "p",
+                2,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(Some("anyone".into())),
+                None,
+            )
+            .unwrap();
+        store.task_release("p", 1, "dev-a", false).unwrap();
+        let handed_off = store
+            .task_update_with_work_type(
+                "p",
+                1,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(Some("qa-a".into())),
+                None,
+                Some("testing"),
+            )
+            .unwrap();
+        assert_eq!(handed_off.task.work_type, WorkType::Testing);
+        assert_eq!(handed_off.task.owner.as_deref(), Some("qa-a"));
+    }
+
+    #[test]
+    fn typed_import_is_all_or_nothing_and_export_roundtrips_work_type() {
+        let (dir, store) = setup();
+        store.project_create("p").unwrap();
+        register_worker(&store, "dev-a", "developer");
+        let items = crate::import::parse_checklist(
+            "<!-- taskcraft: {\"work_type\":\"development\",\"owner\":\"dev-a\"} -->\n- typed\n",
+        )
+        .unwrap();
+        let report = store
+            .task_import("p", &items, None, None, None, true, false)
+            .unwrap();
+        assert_eq!(report.created[0].task.work_type, WorkType::Development);
+
+        let invalid = crate::import::parse_checklist(
+            "<!-- taskcraft: {\"work_type\":\"testing\",\"owner\":\"dev-a\"} -->\n- invalid\n- later\n",
+        )
+        .unwrap();
+        let before = tasks_bytes(&dir, "p");
+        let journal = dir.path().join("p/JOURNAL.md");
+        let journal_before = fs::read(&journal).ok();
+        let err = store
+            .task_import("p", &invalid, None, None, None, true, false)
+            .unwrap_err();
+        assert!(matches!(err, StoreError::OwnerRoleMismatch { .. }), "{err}");
+        assert_eq!(tasks_bytes(&dir, "p"), before);
+        assert_eq!(fs::read(&journal).ok(), journal_before);
+
+        let defaults = crate::import::parse_checklist("- default typed\n").unwrap();
+        store
+            .task_import_with_work_type(
+                "p",
+                &defaults,
+                None,
+                Some("dev-a".into()),
+                None,
+                true,
+                false,
+                Some("development"),
+            )
+            .unwrap();
+        let exported = crate::export::render_checklist("p", &store.task_export("p", &[]).unwrap());
+        assert!(exported.contains("\"work_type\":\"development\""));
+
+        let destination_dir = TempDir::new().unwrap();
+        let destination = Store::new(destination_dir.path());
+        destination.project_create("p").unwrap();
+        register_worker(&destination, "dev-a", "developer");
+        let imported = destination
+            .task_import(
+                "p",
+                &crate::import::parse_checklist(&exported).unwrap(),
+                None,
+                None,
+                None,
+                true,
+                false,
+            )
+            .unwrap();
+        assert_eq!(imported.created.len(), 2);
+        assert!(imported.created.iter().all(|view| {
+            view.task.work_type == WorkType::Development
+                && view.task.owner.as_deref() == Some("dev-a")
+        }));
     }
 }

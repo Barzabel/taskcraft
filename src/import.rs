@@ -22,9 +22,9 @@
 //!   with the byte position.
 //!
 //! Export metadata (§8.2 as-built, #57): a single-line HTML comment
-//! `<!-- taskcraft: {"status":"pending","priority":"high","owner":"dev","id":12} -->` right
-//! above a task line overrides `--status` / `--owner` for THAT task, so `task export
-//! --markdown` → `task import` keeps subject/status/priority/owner/description. Other HTML
+//! `<!-- taskcraft: {"status":"pending","work_type":"development","priority":"high","owner":"dev","id":12} -->`
+//! right above a task line overrides `--status` / `--work-type` / `--owner` for THAT task, so
+//! `task export --markdown` → `task import` keeps subject/status/work_type/priority/owner/description. Other HTML
 //! comments are Markdown no-ops and are ignored; unknown JSON keys (e.g. `id`) are ignored.
 //!
 //! Storage side (project lookup, duplicate skipping, ids, atomic write, journal) lives in
@@ -32,7 +32,7 @@
 
 use std::fmt;
 
-use crate::store::{Priority, Status};
+use crate::store::{Priority, Status, WorkType};
 
 /// Per-task metadata from an export comment (§8.2 as-built, #57).
 ///
@@ -41,6 +41,7 @@ use crate::store::{Priority, Status};
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ImportMeta {
     pub status: Option<Status>,
+    pub work_type: Option<WorkType>,
     pub priority: Option<Priority>,
     pub owner: Option<Option<String>>,
 }
@@ -183,6 +184,12 @@ fn parse_meta_json(json: &str) -> Result<ImportMeta, String> {
             .as_str()
             .ok_or_else(|| "taskcraft metadata: 'status' must be a string".to_string())?;
         meta.status = Some(Status::parse(s).map_err(|e| format!("taskcraft metadata: {e}"))?);
+    }
+    if let Some(v) = obj.get("work_type") {
+        let s = v
+            .as_str()
+            .ok_or_else(|| "taskcraft metadata: 'work_type' must be a string".to_string())?;
+        meta.work_type = Some(WorkType::parse(s).map_err(|e| format!("taskcraft metadata: {e}"))?);
     }
     if let Some(v) = obj.get("priority") {
         let s = v
@@ -515,5 +522,23 @@ mod tests {
         let got = items(text);
         assert_eq!(got[0].meta.priority, Some(Priority::Low));
         assert_eq!(got[0].description, "d");
+    }
+
+    #[test]
+    fn metadata_work_type_roundtrip_and_validation() {
+        let got = items("<!-- taskcraft: {\"work_type\":\"development\"} -->\n- t\n");
+        assert_eq!(got[0].meta.work_type, Some(WorkType::Development));
+        let err =
+            parse_checklist("<!-- taskcraft: {\"work_type\":\"research\"} -->\n- t\n").unwrap_err();
+        assert_eq!(err.line, 1);
+        assert_eq!(
+            err.reason,
+            "taskcraft metadata: invalid work_type: 'research' (allowed: general, analysis, design, development, testing, coordination, acceptance)"
+        );
+        let err = parse_checklist("<!-- taskcraft: {\"work_type\":null} -->\n- t\n").unwrap_err();
+        assert_eq!(
+            err.reason,
+            "taskcraft metadata: 'work_type' must be a string"
+        );
     }
 }

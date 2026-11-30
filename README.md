@@ -41,7 +41,7 @@ data/<project>/
 
 The project page is available through **О проекте** in the board. A human edits its description, absolute HTTP(S) links and `ABOUT.md` through the UI; an agent reads it with `project_get` and can edit it with `project_update` only when `role="manager"`. Actual changes record `author` and server-side `updated_at`; legacy projects need no migration. This editable state is separate from the append-only journal.
 
-**Task fields (key order is part of the file format):** `id`, `project`, `subject`, `description`, `result`, `status`, `priority` (`low|medium|high|critical`, default `medium`), `human_accepted` (bool, default `false`), `owner` (nullable), `claimed_by`, `claimed_at`, `lease_until`, `blocked_by` (stored), `created_at`, `updated_at`. Responses add computed `blocks`. Fields introduced in later versions carry `#[serde(default)]`, so older files keep reading cleanly. The identity slice does not add routing fields to `Task`.
+**Task fields (key order is part of the file format):** `id`, `project`, `subject`, `description`, `result`, `status`, `work_type` (`general|analysis|design|development|testing|coordination|acceptance`, default `general`), `priority` (`low|medium|high|critical`, default `medium`), `human_accepted` (bool, default `false`), `owner` (nullable), `claimed_by`, `claimed_at`, `lease_until`, `blocked_by` (stored), `created_at`, `updated_at`. Responses add computed `blocks`. Fields introduced in later versions carry `#[serde(default)]`, so older files keep reading cleanly. There is no separately editable `required_role`: the role mapping is derived from `work_type`.
 
 **Statuses:** `backlog → refinement → pending → in_progress → testing → blocked → completed`, plus hidden `deleted` (visible via `task_get` or explicit filter). Ids are sequential per project and never reused.
 
@@ -52,17 +52,17 @@ The project page is available through **О проекте** in the board. A huma
 ```sh
 taskcraft-cli project list
 taskcraft-cli project create <name>
-taskcraft-cli task create [<project>] <subject> [--status <st>] [--priority <p>] [--description <text>] [--owner <name>] [--blocked-by <id,id>]
-taskcraft-cli task update [<project>] <id> [--subject ...] [--description ...] [--status ...] [--priority ...] [--owner ...] [--blocked-by ...]
+taskcraft-cli task create [<project>] <subject> [--status <st>] [--work-type <type>] [--priority <p>] [--description <text>] [--owner <name>] [--blocked-by <id,id>]
+taskcraft-cli task update [<project>] <id> [--subject ...] [--description ...] [--status ...] [--work-type <type>] [--priority ...] [--owner ...] [--blocked-by ...]
 taskcraft-cli task list [<project>] [--status <st>] [--priority <p>] [--owner <name>] [--markdown]
 taskcraft-cli task get [<project>] <id>
 taskcraft-cli task export [<project>] --markdown [--status <st> ...]
-taskcraft-cli task import [<project>] <file|-> [--status <st>] [--owner <name>] [--author <name>] [--dry-run] [--no-skip-duplicates]
-taskcraft-cli task claim [<project>] <id> --agent <a> [--require-owner] [--lease-ttl <sec>]
+taskcraft-cli task import [<project>] <file|-> [--status <st>] [--work-type <type>] [--owner <name>] [--author <name>] [--dry-run] [--no-skip-duplicates]
+taskcraft-cli task claim [<project>] <id> --agent <a> [--require-owner] [--lease-ttl <sec>] [--session-id <id>]
 taskcraft-cli task release [<project>] <id> --agent <a> [--force]
 taskcraft-cli task heartbeat [<project>] <id> --agent <a>
-taskcraft-cli task next [<project>] --agent <a> [--role <r>] [--require-owner]
-taskcraft-cli task wait [<project>] --agent <a> [--timeout-ms <ms>] [--poll-ms <ms>]
+taskcraft-cli task next [<project>] --agent <a> [--role <r>] [--require-owner] [--session-id <id>]
+taskcraft-cli task wait [<project>] --agent <a> [--timeout-ms <ms>] [--poll-ms <ms>] [--session-id <id>]
 taskcraft-cli task comment add [<project>] <id> --author <a> --role <r> --text <text>
 taskcraft-cli task comment list [<project>] <id> [--limit <n>]
 taskcraft-cli agent register [<project>] --agent-id <id> [--session-id <id>] --role <r> [--role <r> ...] [--capability <c> ...] [--lease-ttl <sec>]
@@ -87,10 +87,10 @@ taskcraft-cli task export <project> --markdown [--status pending --status testin
 taskcraft-cli task import <project> tasks.md --author me
 ```
 
-`task export --markdown` (and `task list --markdown`) prints the same format `task import` reads, so a round-trip keeps `subject`, `status`, `priority`, `owner` and `description` (ids are reassigned — import never reuses them). The checklist is `- [ ] subject` lines with the description as an indented block; per-task status/priority/owner travel in a single-line HTML comment above the task:
+`task export --markdown` (and `task list --markdown`) prints the same format `task import` reads, so a round-trip keeps `subject`, `status`, `work_type`, `priority`, `owner` and `description` (ids are reassigned — import never reuses them). The checklist is `- [ ] subject` lines with the description as an indented block; per-task status/work_type/priority/owner travel in a single-line HTML comment above the task:
 
 ```markdown
-<!-- taskcraft: {"id":12,"status":"pending","priority":"high","owner":"dev"} -->
+<!-- taskcraft: {"id":12,"status":"pending","work_type":"development","priority":"high","owner":"dev"} -->
 - [ ] Fix the thing
     Description lines, indentation preserved.
 ```
@@ -117,6 +117,10 @@ taskcraft-cli task release myproject 12 --agent dev-a
 `claimed_by` is the agent that actually took the task; `owner` stays the human/manager
 assignment — they are independent. A claimed task shows `claimed_by`/`claimed_at`/
 `lease_until` in `task get` output; a task moved to `completed`/`deleted` loses its claim.
+
+**Typed workflow (#5):** `analysis`, `design`, `development` and `testing` accept only an owner with the corresponding role in `agents.json`; `coordination` accepts `leader`/`manager`, and `acceptance` has no agent claimant. A specialist can also claim `general`, but generic role `agent` is not a wildcard for typed work. Typed claim/reclaim requires an active, non-draining session with a compatible role; optional `session_id` on claim/next/wait must match the current session. `role` on next remains only a hint. Claim does not rewrite owner, and `require_owner` keeps its existing meaning. Owner/type changes on typed tasks are rejected during a live claim; release first, then update the final pair atomically.
+
+Owner assignment uses the registry as a role directory even when that owner is offline/expired; claiming is stricter and requires an active session. Unknown typed owners fail closed — names such as `developer2` prove nothing by themselves. The current registry has no human participant records, so typed human owners (including an assigned `acceptance` task) require a future participant directory; unassigned typed tasks and all human UI operations on `general` remain supported. Legacy `general` tasks need no registration and retain arbitrary owner strings.
 
 Discussion lives in append-only comments — one file per task
 (`data/<project>/comments/<task_id>.json`), never inside `tasks.json`, and they do not
@@ -148,9 +152,11 @@ changes task claims. A different live session for the same `agent_id` conflicts.
 heartbeat/drain fail, list still returns the record for diagnostics, and a new register replaces
 it with a new random session; old-session calls then fail as stale.
 
-This slice does **not** enable routing: all legacy task calls keep working without registration,
-and no `required_role`/`required_capabilities` fields are added. MCP identity mutations emit JSON
-events to stderr with `request_id` and only the first eight session-id characters.
+Registration now supplies the single role source for typed `work_type` routing. Legacy `general`
+task calls keep working without registration; no independent `required_role` or
+`required_capabilities` fields are added. Draining sessions cannot take new typed work, while
+existing claims and general work are unaffected. MCP identity mutations emit JSON events to
+stderr with `request_id` and only the first eight session-id characters.
 
 ## MCP server
 
@@ -160,7 +166,7 @@ taskcraft-cli mcp
 
 Newline-delimited JSON-RPC over stdio; stdout carries protocol only, logs go to stderr; clean exit on stdin EOF. Built on [rmcp](https://crates.io/crates/rmcp).
 
-**Tools (22):** `project_list`, `project_create`, `project_get`, `project_update`, `task_create`, `task_update`, `task_list`, `task_get`, `journal_append`, `journal_read`, `task_claim`, `task_release`, `task_next`, `task_wait`, `task_heartbeat`, `task_comment_add`, `task_comments_read`, plus additive identity tools `agent_register`, `agent_heartbeat`, `agent_drain`, `agent_deregister`, `agent_list`.
+**Tools (22):** `project_list`, `project_create`, `project_get`, `project_update`, `task_create`, `task_update`, `task_list`, `task_get`, `journal_append`, `journal_read`, `task_claim`, `task_release`, `task_next`, `task_wait`, `task_heartbeat`, `task_comment_add`, `task_comments_read`, plus additive identity tools `agent_register`, `agent_heartbeat`, `agent_drain`, `agent_deregister`, `agent_list`. The tool count is unchanged: create/update/import expose optional `work_type`; claim/next/wait expose optional `session_id`.
 
 `project_get {project}` returns `{name, created_at, description, links, about, updated_at, author}`. `project_update` requires `{project, author, role}` plus optional `description`, `links`, `about`; payloads are strict, absent content is unchanged, empty values clear it. Only `role="manager"` can write through MCP; this self-declared role is a local workflow boundary, not authentication against a hostile local process.
 
@@ -190,28 +196,30 @@ Use absolute paths — the data root must not depend on the client's working dir
 taskcraft-cli ui [--port 7878] [--data-dir <path>]
 ```
 
-- Seven columns by stored status, priority chip on every card (raw enum, `critical` emphasized), cards sorted by priority then id, task detail drawer, project selector (remembered in `localStorage`), 5-second polling with diff updates.
+- Seven columns by stored status, priority chip on every card (raw enum, `critical` emphasized), cards sorted by priority then id, task detail drawer, project selector (remembered in `localStorage`), 5-second polling of projects and tasks with diff updates.
 - Binds **only** to `127.0.0.1`; HTML/JS/CSS embedded, no external resources.
 - Stop with `Ctrl+C` (exit code 0, port released).
 
 ### Human actions on the board
 
-The board is the human side of the tracker — agents keep using CLI/MCP. Browser writes are limited to explicit task actions and the project page:
+The board is the human side of the tracker — agents keep using CLI/MCP. Browser writes are limited to explicit project/task actions and the project page:
 
 | Action | Where | Effect |
 | --- | --- | --- |
-| **New task** | header button → form panel | creates a task in `backlog` with `owner: null` and `human_accepted: false`; project comes from the selector, priority defaults to `medium` |
+| **New project** | header button or no-projects empty state → form panel | creates and selects a project through the same store as CLI/MCP; the empty project offers **Создать первую задачу** |
+| **New task** | header button or empty project → form panel | creates a `general` task in `backlog` with `owner: null` and `human_accepted: false`; project comes from the selector, priority defaults to `medium` |
 | **Transfer to development** | backlog card → drawer | `backlog → in_progress` plus a mandatory `owner` |
 | **Confirmed by human** | drawer of a `completed` task | sets or clears `human_accepted`; while true, the card carries a «подтверждено человеком» badge |
 | **Project information** | header → **О проекте** | reads/edits description, HTTP(S) links and `ABOUT.md`, recording author and update time |
 
 `human_accepted` is human-only by design: MCP `task_update` rejects it with `human_accepted can only be set by human via UI`, and the CLI has no flag for it. Moving a task out of `completed` resets it to `false`. Agent answers (`result`) and human confirmation are separate fields and are never mixed.
 
-Keyboard: a card opens on click anywhere on it, or on `Enter`/`Space` when its subject button has focus; `Esc` closes the drawer and returns focus to that card. Status changes are done by dragging a card between columns or via the select in the drawer (or CLI/MCP). Dropping into `in_progress` without an owner opens the existing owner form and does not change the task.
+Keyboard: a card opens on click anywhere on it, or on `Enter`/`Space` when its subject button has focus; `Esc` closes the drawer and returns focus to that card. The project form focuses its name input, submits on `Enter`, traps `Tab`, and returns focus to its opener on `Esc`/cancel; server errors stay in the form without losing the entered name. Status changes are done by dragging a card between columns or via the select in the drawer (or CLI/MCP). Dropping into `in_progress` without an owner opens the existing owner form and does not change the task.
 
 ### Write API
 
 ```
+POST /api/projects                              { name }
 POST /api/project/edit?project=<name>           { author, description?, links?, about? }
 POST /api/tasks                                 { project, subject, description?, priority? }
 POST /api/tasks/{id}/transfer?project=<name>    { owner }
@@ -220,10 +228,10 @@ POST /api/tasks/{id}/status?project=<name>      { status, owner? }
 POST /api/tasks/{id}/edit?project=<name>        { subject?, description?, priority?, owner?, blocked_by? }
 ```
 
-- Payloads are strict — unknown keys give `400`. Create always lands in `backlog`; transfer works only from `backlog`, accept only on `completed` (otherwise `409`). Status change: `status` must be one of `backlog, refinement, pending, in_progress, testing, blocked, completed` (not `deleted`); `in_progress` requires `owner` (existing or provided); `deleted` is not allowed via UI.
+- Payloads are strict — unknown keys give `400`. Project creation accepts only `name`, returns `201` with `{name, created_at}`, maps an existing directory to `409 project already exists: '<name>'` and invalid names to the existing `400 invalid project name: …` validation. Task create always lands in `backlog`; transfer works only from `backlog`, accept only on `completed` (otherwise `409`). Status change: `status` must be one of `backlog, refinement, pending, in_progress, testing, blocked, completed` (not `deleted`); `in_progress` requires `owner` (existing or provided); `deleted` is not allowed via UI.
 - Anti-CSRF / DNS-rebind: `Content-Type: application/json` is required (else `415`); `Origin` (when present) and `Host` must match the actual listener on `127.0.0.1:<port>` or `localhost:<port>` (else `403`). A refused request never touches the files.
 - Writes go through the same store as CLI/MCP (per-project lock file + atomic replace), so board and agent writes cannot corrupt the files.
-- Read API: `GET /api/projects`, `GET /api/project?project=<name>`, `GET /api/tasks?project=<name>`. Any other method or path → `405` / `404`. Errors are `{ "error": "..." }`.
+- Read API: `GET /api/projects`, `GET /api/project?project=<name>`, `GET /api/tasks?project=<name>`. Task JSON includes `work_type`; legacy files report `general`. Any other method or path → `405` / `404`. Errors are `{ "error": "..." }`. UI create/edit payloads do not accept `work_type`; edits to existing typed tasks still validate the resulting owner through the same store path.
 
 ## Development
 

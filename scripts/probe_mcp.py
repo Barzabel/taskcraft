@@ -3,7 +3,8 @@
 
 Scenario: initialize -> tools/list (exactly 22) -> project_create -> project page
 legacy read/manager update/role and strict refusals -> identity lifecycle
--> task_create -> task_get -> task_list (same subject) -> §11 human_accepted read-only checks
+-> work_type owner/session/claim/next/wait matrix -> task_create -> task_get -> task_list
+-> §11 human_accepted read-only checks
 -> journal roundtrip -> on-disk UTF-8 checks -> project isolation -> cwd
 independence -> cross-process persistence (same data dir) -> domain error ->
 corrupt-file safety -> stdout purity + clean EOF exit.
@@ -785,6 +786,135 @@ def main() -> int:
             str(w),
         )
 
+        # #5: typed owner + active-session role routing, while general stays legacy.
+        client.call_tool("project_create", {"name": "workflow-probe"})
+        for agent_id, role in (("dev-a", "developer"), ("qa-a", "tester"), ("generic", "agent")):
+            client.call_tool(
+                "agent_register",
+                {
+                    "project": "workflow-probe", "agent_id": agent_id,
+                    "session_id": f"session-{agent_id}", "roles": [role],
+                },
+            )
+        workflow_before = read_data_file(data_dir, "workflow-probe", "tasks.json")
+        client.expect_tool_error(
+            "task_create",
+            {"project": "workflow-probe", "subject": "unknown", "work_type": "development",
+             "owner": "developer2"},
+            "owner 'developer2' is not registered for work_type 'development'",
+        )
+        client.expect_tool_error(
+            "task_create",
+            {"project": "workflow-probe", "subject": "wrong owner", "work_type": "testing",
+             "owner": "dev-a"},
+            "owner 'dev-a' roles [developer] are not compatible with work_type 'testing' "
+            "(allowed owner roles: tester)",
+        )
+        check(
+            "workflow: typed owner refusals do not mutate tasks.json",
+            read_data_file(data_dir, "workflow-probe", "tasks.json") == workflow_before,
+        )
+        typed = client.call_tool(
+            "task_create",
+            {"project": "workflow-probe", "subject": "typed development", "work_type": "development",
+             "owner": "dev-a"},
+        )
+        check(
+            "workflow: task_create persists compatible work_type + owner",
+            typed.get("id") == 1 and typed.get("work_type") == "development"
+            and typed.get("owner") == "dev-a",
+            str(typed),
+        )
+        generic_next = client.call_tool(
+            "task_next", {"project": "workflow-probe", "agent": "generic"}
+        )
+        dev_next = client.call_tool(
+            "task_next",
+            {"project": "workflow-probe", "agent": "dev-a", "role": "tester",
+             "session_id": "session-dev-a"},
+        )
+        check(
+            "workflow: next filters generic agent; registry role wins over role hint",
+            generic_next is None and dev_next.get("id") == 1,
+            str((generic_next, dev_next)),
+        )
+        workflow_wait_before = read_data_file(data_dir, "workflow-probe", "tasks.json")
+        generic_wait = client.call_tool(
+            "task_wait",
+            {"project": "workflow-probe", "agent": "generic", "timeout_ms": 100, "poll_ms": 50},
+        )
+        dev_wait = client.call_tool(
+            "task_wait",
+            {"project": "workflow-probe", "agent": "dev-a", "session_id": "session-dev-a",
+             "timeout_ms": 1000, "poll_ms": 50},
+        )
+        check(
+            "workflow: wait uses the same role/session matcher without mutation",
+            generic_wait.get("task") is None and dev_wait.get("task", {}).get("id") == 1
+            and read_data_file(data_dir, "workflow-probe", "tasks.json") == workflow_wait_before,
+            str((generic_wait, dev_wait)),
+        )
+        client.expect_tool_error(
+            "task_claim",
+            {"project": "workflow-probe", "id": 1, "agent": "generic"},
+            "agent 'generic' roles [agent] are not compatible with work_type 'development' "
+            "for claim (allowed claimant roles: developer)",
+        )
+        client.expect_tool_error(
+            "task_claim",
+            {"project": "workflow-probe", "id": 1, "agent": "dev-a", "session_id": "stale"},
+            "stale session for agent 'dev-a'",
+        )
+        claimed = client.call_tool(
+            "task_claim",
+            {"project": "workflow-probe", "id": 1, "agent": "dev-a",
+             "session_id": "session-dev-a"},
+        )
+        check(
+            "workflow: compatible active session claims without changing owner",
+            claimed.get("claimed_by") == "dev-a" and claimed.get("owner") == "dev-a",
+            str(claimed),
+        )
+        client.expect_tool_error(
+            "task_update",
+            {"project": "workflow-probe", "id": 1, "work_type": "testing"},
+            "task #1 owner/work_type cannot change while its claim is live",
+        )
+        client.call_tool(
+            "task_release", {"project": "workflow-probe", "id": 1, "agent": "dev-a"}
+        )
+        handed_off = client.call_tool(
+            "task_update",
+            {"project": "workflow-probe", "id": 1, "work_type": "testing", "owner": "qa-a"},
+        )
+        client.call_tool(
+            "task_claim",
+            {"project": "workflow-probe", "id": 1, "agent": "qa-a",
+             "session_id": "session-qa-a"},
+        )
+        legacy = client.call_tool(
+            "task_create", {"project": "workflow-probe", "subject": "legacy", "owner": "human-name"}
+        )
+        legacy_next = client.call_tool(
+            "task_next", {"project": "workflow-probe", "agent": "unregistered"}
+        )
+        check(
+            "workflow: release/handoff validates final pair; general keeps legacy behavior",
+            handed_off.get("work_type") == "testing" and handed_off.get("owner") == "qa-a"
+            and legacy.get("work_type") == "general" and legacy_next.get("id") == legacy.get("id"),
+            str((handed_off, legacy, legacy_next)),
+        )
+        for tool_name, property_name in (
+            ("task_create", "work_type"), ("task_update", "work_type"),
+            ("task_claim", "session_id"), ("task_next", "session_id"),
+            ("task_wait", "session_id"),
+        ):
+            tool = next(t for t in tools if t["name"] == tool_name)
+            check(
+                f"workflow schema: {tool_name}.{property_name}",
+                property_name in tool.get("inputSchema", {}).get("properties", {}),
+            )
+
         # §10 result: create always "", extra key ignored, schema doc verbatim
         check('result: create defaults to ""', t.get("result") == "", str(t))
         t_extra = client.call_tool(
@@ -887,7 +1017,7 @@ def main() -> int:
             "Р.5 project isolation",
             all(x["subject"] != CYR_SUBJECT for x in lb)
             and len(la) == 1
-            and {x["name"] for x in pl} == {"probe", "probe-b", "wait-probe"}
+            and {x["name"] for x in pl} == {"probe", "probe-b", "wait-probe", "workflow-probe"}
             and all(set(x) == {"name", "created_at"} for x in pl),
             str((lb, la, pl)),
         )

@@ -152,6 +152,9 @@ enum TaskCmd {
         /// backlog | refinement | pending | in_progress | testing | blocked | completed
         #[arg(long)]
         status: Option<String>,
+        /// general | analysis | design | development | testing | coordination | acceptance
+        #[arg(long)]
+        work_type: Option<String>,
         /// low | medium | high | critical (default medium)
         #[arg(long)]
         priority: Option<String>,
@@ -178,6 +181,9 @@ enum TaskCmd {
         /// Any of the 8 statuses, including deleted
         #[arg(long)]
         status: Option<String>,
+        /// New work type; final work_type + owner must be compatible
+        #[arg(long)]
+        work_type: Option<String>,
         /// low | medium | high | critical
         #[arg(long)]
         priority: Option<String>,
@@ -226,6 +232,9 @@ enum TaskCmd {
         /// backlog | refinement | pending | in_progress | testing | blocked | completed (default backlog)
         #[arg(long)]
         status: Option<String>,
+        /// general | analysis | design | development | testing | coordination | acceptance
+        #[arg(long)]
+        work_type: Option<String>,
         #[arg(long)]
         owner: Option<String>,
         /// Author recorded in the single JOURNAL.md entry for this import
@@ -252,6 +261,9 @@ enum TaskCmd {
         /// Lease length in seconds, 60..86400 (default 600)
         #[arg(long)]
         lease_ttl: Option<u64>,
+        /// Exact active registration session for typed work
+        #[arg(long)]
+        session_id: Option<String>,
     },
     /// Release a claim (bus-spec §3.2): in_progress → pending, claim fields cleared.
     Release {
@@ -283,6 +295,9 @@ enum TaskCmd {
         /// Author role hint (not a filter in v0.5)
         #[arg(long)]
         role: Option<String>,
+        /// Exact active registration session for typed work
+        #[arg(long)]
+        session_id: Option<String>,
         /// Only tasks with no owner or owned by this agent
         #[arg(long)]
         require_owner: bool,
@@ -299,6 +314,9 @@ enum TaskCmd {
         /// Poll interval in milliseconds (50..5000, default 200)
         #[arg(long)]
         poll_ms: Option<u64>,
+        /// Exact active registration session for typed work
+        #[arg(long)]
+        session_id: Option<String>,
     },
     /// Append-only comments on a task (bus-spec §2.5, v0.5 #47).
     Comment {
@@ -416,6 +434,9 @@ fn format_task_full(v: &TaskView) -> String {
         let _ = writeln!(out, "  blocks: {:?}", v.blocks);
     }
     let _ = writeln!(out, "  priority: {}", t.priority);
+    if t.work_type != store::WorkType::General {
+        let _ = writeln!(out, "  work_type: {}", t.work_type);
+    }
     let _ = writeln!(out, "  human_accepted: {}", t.human_accepted);
     // v0.5 claim fields (§12.1): printed ONLY when the task is claimed, so the output for
     // unclaimed tasks stays byte-identical to the pre-v0.5 CLI contract.
@@ -697,13 +718,14 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
                 project,
                 subject,
                 status,
+                work_type,
                 priority,
                 description,
                 owner,
                 blocked_by,
             } => {
                 let blocked_by = blocked_by.as_deref().map(parse_blocked_by).transpose()?;
-                let v = store.task_create(
+                let v = store.task_create_with_work_type(
                     project
                         .as_deref()
                         .expect("project resolved before dispatch"),
@@ -715,6 +737,7 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
                     priority.as_deref(),
                     owner,
                     blocked_by,
+                    work_type.as_deref(),
                 )?;
                 print_task_full(&v);
             }
@@ -725,6 +748,7 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
                 description,
                 result,
                 status,
+                work_type,
                 priority,
                 owner,
                 blocked_by,
@@ -732,7 +756,7 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
                 // --owner "" unassigns; absent flag leaves owner unchanged.
                 let owner = owner.map(|o| if o.is_empty() { None } else { Some(o) });
                 let blocked_by = blocked_by.as_deref().map(parse_blocked_by).transpose()?;
-                let v = store.task_update(
+                let v = store.task_update_with_work_type(
                     project
                         .as_deref()
                         .expect("project resolved before dispatch"),
@@ -744,6 +768,7 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
                     priority.as_deref(),
                     owner,
                     blocked_by,
+                    work_type.as_deref(),
                 )?;
                 print_task_full(&v);
             }
@@ -819,6 +844,7 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
                 project,
                 file,
                 status,
+                work_type,
                 owner,
                 author,
                 dry_run,
@@ -839,7 +865,7 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
                     .map_err(|e| ImportFailure(format!("import failed: {e}")))?;
                 let items = import::parse_checklist(&text)
                     .map_err(|e| ImportFailure(format!("import failed: {e}")))?;
-                let report = store.task_import(
+                let report = store.task_import_with_work_type(
                     project
                         .as_deref()
                         .expect("project resolved before dispatch"),
@@ -849,6 +875,7 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
                     author.as_deref(),
                     !no_skip_duplicates,
                     dry_run,
+                    work_type.as_deref(),
                 )?;
                 print_import_report(&report);
             }
@@ -858,9 +885,10 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
                 agent,
                 require_owner,
                 lease_ttl,
+                session_id,
             } => {
                 print_task_full(
-                    &store.task_claim(
+                    &store.task_claim_with_session(
                         project
                             .as_deref()
                             .expect("project resolved before dispatch"),
@@ -868,6 +896,7 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
                         &agent,
                         require_owner,
                         lease_ttl,
+                        session_id.as_deref(),
                     )?,
                 );
             }
@@ -903,16 +932,18 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
                 project,
                 agent,
                 role,
+                session_id,
                 require_owner,
             } => {
                 // "No work" is not an error: empty stdout and exit 0 (bus-spec §5.2).
-                if let Some(v) = store.task_next(
+                if let Some(v) = store.task_next_with_session(
                     project
                         .as_deref()
                         .expect("project resolved before dispatch"),
                     &agent,
                     role.as_deref(),
                     require_owner,
+                    session_id.as_deref(),
                 )? {
                     print_task_full(&v);
                 }
@@ -922,16 +953,18 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
                 agent,
                 timeout_ms,
                 poll_ms,
+                session_id,
             } => {
                 let timeout_ms = timeout_ms.unwrap_or(30000);
                 let poll_ms = poll_ms.unwrap_or(200);
-                match store.task_wait(
+                match store.task_wait_with_session(
                     project
                         .as_deref()
                         .expect("project resolved before dispatch"),
                     &agent,
                     timeout_ms,
                     poll_ms,
+                    session_id.as_deref(),
                 )? {
                     (Some(v), waited_ms) => {
                         print_task_full(&v);
@@ -1126,6 +1159,7 @@ mod tests {
                 description: String::new(),
                 result: String::new(),
                 status: Status::Completed,
+                work_type: store::WorkType::General,
                 priority: Priority::Medium,
                 human_accepted,
                 owner: None,
@@ -1729,6 +1763,112 @@ mod tests {
         .await
         .unwrap();
         assert!(store.agent_list("repo").unwrap().is_empty());
+        assert!(!temp.path().join("data").exists());
+    }
+
+    #[tokio::test]
+    async fn cli_typed_work_create_claim_and_import_on_temp_data_dir() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let cwd = temp.path().join("repo");
+        let data = temp.path().join("workflow-data");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let store = Store::new(&data);
+        store.project_create("repo").unwrap();
+        let cli = |args: &[&str]| {
+            let mut full = vec!["taskcraft-cli", "--data-dir", data.to_str().unwrap()];
+            full.extend_from_slice(args);
+            Cli::try_parse_from(full).unwrap()
+        };
+        run_with_cwd(
+            cli(&[
+                "agent",
+                "register",
+                "repo",
+                "--agent-id",
+                "dev-a",
+                "--session-id",
+                "session-dev",
+                "--role",
+                "developer",
+            ]),
+            &cwd,
+        )
+        .await
+        .unwrap();
+        run_with_cwd(
+            cli(&[
+                "task",
+                "create",
+                "repo",
+                "typed",
+                "--work-type",
+                "development",
+                "--owner",
+                "dev-a",
+            ]),
+            &cwd,
+        )
+        .await
+        .unwrap();
+        run_with_cwd(
+            cli(&[
+                "task",
+                "next",
+                "repo",
+                "--agent",
+                "dev-a",
+                "--session-id",
+                "session-dev",
+            ]),
+            &cwd,
+        )
+        .await
+        .unwrap();
+        run_with_cwd(
+            cli(&[
+                "task",
+                "claim",
+                "repo",
+                "1",
+                "--agent",
+                "dev-a",
+                "--session-id",
+                "session-dev",
+            ]),
+            &cwd,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            store.task_get("repo", 1).unwrap().task.work_type,
+            store::WorkType::Development
+        );
+        assert_eq!(
+            store
+                .task_get("repo", 1)
+                .unwrap()
+                .task
+                .claimed_by
+                .as_deref(),
+            Some("dev-a")
+        );
+
+        let input = temp.path().join("typed.md");
+        std::fs::write(
+            &input,
+            "<!-- taskcraft: {\"work_type\":\"development\",\"owner\":\"dev-a\"} -->\n- imported\n",
+        )
+        .unwrap();
+        run_with_cwd(
+            cli(&["task", "import", "repo", input.to_str().unwrap()]),
+            &cwd,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            store.task_get("repo", 2).unwrap().task.work_type,
+            store::WorkType::Development
+        );
         assert!(!temp.path().join("data").exists());
     }
 }

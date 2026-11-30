@@ -1,6 +1,6 @@
 # taskcraft #70 — разные независимые агенты с разными ролями на общей шине
 
-> Статус: архитектурное предложение для обзора, не утверждённая спецификация и не as-built.
+> Статус: исходное архитектурное предложение с as-built уточнениями #73 и #5. Действующие машинные дельты находятся в storage/bus spec; нереализованные localhost/network и полный lifecycle остаются предложением.
 > Этот документ не меняет текущие контракты `docs/bus-spec.md` и `docs/storage-and-tools-spec.md` §12. Все имена новых полей и операций ниже предварительны. Матрица «статус/тип задачи × роль» относится к #5/#71 и здесь **не считается утверждённой**.
 
 Исходные материалы: `README.md`, `docs/bus-spec.md`, `docs/storage-and-tools-spec.md` §12 и `tasks/plan.md`.
@@ -163,11 +163,11 @@ Registration lease отделён от task lease: первый отвечает
 
 - `data/<project>/agents.json` = `{ project, agents[] }`; запись — `agent_id`, `session_id`, `roles`, `capabilities`, `state`, `registered_at`, `last_seen_at`, `registration_expires_at`. Отсутствие файла = пустой реестр; записи с истёкшим lease остаются в `agent_list`, а expired вычисляется из timestamp без записи. Повреждённый JSON возвращает `corrupt file` и не перезаписывается.
 - Все mutations берут существующий `tasks.json.lock` и пишут `agents.json` через tmp+rename; `tasks.json` и claims не читаются и не меняются этими операциями. Реестр переживает перезапуск MCP и изолирован по проекту.
-- MCP: `agent_register`, `agent_heartbeat`, `agent_drain`, `agent_deregister`, `agent_list`; итоговый точный список — **20 tools**, прежние 15 сигнатур не изменены. CLI: `agent register|heartbeat|drain|deregister|list`. Для `agent_register` можно передать `session_id` для идемпотентного retry; без него создаётся UUID v4. Другая live session того же `agent_id` получает `agent '<id>' already has a live session`.
+- MCP: `agent_register`, `agent_heartbeat`, `agent_drain`, `agent_deregister`, `agent_list`; итоговый точный список — **22 tools** с учётом двух project tools #72, прежние 15 сигнатур не изменены. CLI: `agent register|heartbeat|drain|deregister|list`. Для `agent_register` можно передать `session_id` для идемпотентного retry; без него создаётся UUID v4. Другая live session того же `agent_id` получает `agent '<id>' already has a live session`.
 - Registration `lease_ttl`: default **120 с**, диапазон **1..86400**, не связан с task lease 600/60..86400. Heartbeat принимает optional capabilities/TTL, сохраняет `registered_at` и `active|draining`; повтор drain не переписывает файл. Повтор register той же live session обновляет roles/capabilities/lease и не отменяет draining. Expired heartbeat/drain отклоняются; deregister своей expired session разрешён; register после expiry всегда создаёт новый random `session_id`, после чего прежний id получает `stale session for agent '<id>'`.
 - Worker roles: `leader`, `manager`, `analyst`, `designer`, `developer`, `tester`, `agent`; набор непустой. `человек`/`system` и неизвестные роли отклоняются. Capability — 1..128 символов `A-Za-z0-9._:-`; неизвестные идентификаторы разрешены. Оба списка сортируются и дедуплицируются.
 - MCP mutations пишут structured JSON в stderr: `event=agent_registry`, `request_id`, project/agent, operation/result и не более первых 8 символов session id. Это диагностика, не авторизация.
-- Routing и session-проверки task operations здесь намеренно отсутствуют: `Task`, claim/next/wait/release/task_heartbeat и workflow-матрица не изменены. Клиентские client info/labels и UI реестра остаются за пределами минимального среза.
+- На этапе #73 routing и session-проверки task operations отсутствовали. Последующий #5 добавил `work_type`, owner matrix и active-session eligibility для typed claim/next/wait; release/task_heartbeat и существующие lease не получили новых session-обязанностей. Независимые `required_role`/`required_capabilities` не введены. Клиентские client info/labels и UI реестра остаются за пределами среза.
 
 ## 9. Роли и возможности
 
@@ -204,6 +204,8 @@ Registration lease отделён от task lease: первый отвечает
 ## 11. Предлагаемая маршрутизация по ролям
 
 ### 11.1. Требования задачи
+
+**As-built уточнение #5:** вместо независимого `required_role` реализован `work_type` с детерминированным role mapping из #71. Это закрывает OQ7 для текущей workflow-политики и не создаёт второго редактируемого маршрута. `required_capabilities` по-прежнему не реализованы. Ниже — исходный рассмотренный вариант этапа 2.
 
 Концептуально Task получает два opt-in атрибута: `required_role: Role | null` и `required_capabilities: Capability[]`. Оба имени предварительны.
 
@@ -248,6 +250,8 @@ Registration lease отделён от task lease: первый отвечает
 - Роль developer снята у агента после claim: текущая работа завершается или освобождается по lease, но новые developer-задачи ему не выдаются.
 
 ## 12. Зависимость от #5/#71
+
+**As-built:** после согласования #71 и identity slice #73 реализован #5. Источник роли — registry из #70, политика `work_type` — из #71; повторная проверка выполняется в claim под project lock. Человеческий participant directory и capabilities остаются отдельными решениями.
 
 #70 предлагает **механизм**: идентичность, реестр, требования задачи, общий matcher, атомарный claim, recovery и транспортную независимость.
 
@@ -341,11 +345,11 @@ Task lease нельзя представлять как распределённ
 3. Старый `role` в next/wait остаётся подсказкой.
 4. Незарегистрированный агент может работать с задачами без route constraints по прежнему контракту.
 5. Для routed task старый клиент получает явную ошибку о необходимости регистрации; молчаливого bypass нет.
-6. Optional `session_id` и route-поля добавляются так, чтобы отсутствие поля означало прежнее поведение.
+6. Optional `session_id` и route-поля добавляются так, чтобы отсутствие поля означало прежнее поведение. В as-built #5 `session_id` добавлен к claim/next/wait; отсутствие `work_type` означает legacy `general`, для которого registration по-прежнему не нужна.
 
 ### 16.2. Данные
 
-- Старые Task без маршрутных полей читаются как `required_role=null` и пустой список capabilities.
+- Старые Task без маршрутных полей читаются как `work_type=general`; независимых `required_role`/capabilities в срезе #5 нет.
 - Миграция ленивая: defaults при чтении, явные значения при следующей записи; финальный key order утверждается совместно с #71.
 - Отсутствие `agents.json` означает пустой реестр и не блокирует legacy-задачи.
 - Неизвестные роли отклоняются по существующему набору; неизвестные capabilities не приводят к порче файла, но не дают совпадения.
