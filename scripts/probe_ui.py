@@ -371,6 +371,40 @@ def main():
               "outline-offset: 2px; }" in html
               and "querySelector('.card-subject')" in html)
 
+        # --- §11/#53: drag&drop карточек тем же POST /status (slice B) ---
+        check("B1/B6: draggable-контейнер и drop-таргеты используют существующий POST /status",
+              "draggable: 'true'" in html and "installDropTarget(col, s.key)" in html
+              and "async function moveTaskToStatus(id, status)" in html
+              and "'/api/tasks/' + id + '/status?project='" in html
+              and "addEventListener('dragstart'" in html
+              and "addEventListener('drop'" in html)
+        check("B2: drop в in_progress без owner открывает знакомую форму исполнителя без POST",
+              "if (status === 'in_progress' && !task.owner)" in html
+              and "openDrawer(id, subject);" in html
+              and "showTransferForStatusChange(id);" in html)
+        check("B3: optimistic-move + rollback + дословная .form-error на карточке",
+              "const optimistic = state.tasks.map" in html
+              and "syncTasks(optimistic, true)" in html
+              and "const rolledBack = state.tasks.map" in html
+              and "syncTasks(rolledBack, false)" in html
+              and "class: 'form-error card-error'" in html
+              and "showFieldError(currentEntry.el.querySelector('.card-error'), e)" in html)
+        check("B4/B5: фокус на subject после drop; статичный индикатор без drag-анимаций",
+              "currentSubject.focus()" in html
+              and ".col.is-drop-target .lane" in html
+              and ".card.is-dragging" in html
+              and "@media (prefers-reduced-motion: reduce)" in html)
+        check("B2/B4 review: owner submit через /status, polling guard, generation и focus guard",
+              "if (pendingTransferForStatus === id)" in html
+              and "{ status: 'in_progress', owner }" in html
+              and "async function refreshTasks(preserveMoves = true)" in html
+              and "const visibleTasks = preserveMoves ? tasks.map" in html
+              and "await refreshTasks(false)" in html
+              and "generation !== boardGeneration" in html
+              and "pendingMoves.get(key) === generation" in html
+              and "const focusStayedOnMove" in html
+              and "el.drawerRoot.hidden && el.formRoot.hidden && focusStayedOnMove" in html)
+
         st, _, body = http("GET", "/api/projects", port)
         projects = json_body(body)
         names = {p["name"]: p for p in projects}

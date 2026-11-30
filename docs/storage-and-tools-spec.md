@@ -343,3 +343,13 @@ Out of scope (deferred): полное UI-редактирование subject/de
 14.6. DEF-19 (low): барьер probe_ui.py (явный `--port 7878` без `--allow-live-port`) завершает скрипт кодом **2** с сообщением в stderr — отдельный сигнал «прогон не начинался», отличный от кода 1 («есть проваленные проверки»).
 14.7. Альтернатива `--allow-origin <list>` НЕ реализована: allowlist производен от порта, расширение — только новой дельтой спеки.
 14.8. Реализация: `src/ui.rs` — `Request.server_port` (не парсится из провода, проставляется из listener), `err_origin(port)`/`err_host(port)` вместо констант, `write_security` берёт порт из запроса, порт проброшен `serve → handle_conn → read_request`; тест `security_allowlist_follows_the_bind_port` (свой порт принимается, чужой/дефолтный — 403, тексты для 7878 неизменны). `src/ui/index.html` не менялся.
+
+## 15. Дельта: drag-and-drop карточек (таска #53)
+
+15.1. Backend и формат хранения не меняются. Перенос использует существующий `POST /api/tasks/{id}/status?project=<name>` и валидацию §13: новых write-маршрутов нет; переход в `in_progress` без owner выполняется только после заполнения существующей UI-формы исполнителя, drop сам запроса не отправляет.
+
+15.2. Клиентская реализация — `src/ui/index.html`: draggable `.card`, drop-target `.col`, оптимистичное локальное перемещение, применение Task из успешного ответа и немедленный refetch. При ошибке локальный статус откатывается, затем читается авторитетное состояние; текст ошибки выводится в `.form-error.card-error`. Ответы запросов старого проекта после переключения селектора не применяются.
+
+15.3. Полный UI/focus/reduced-motion контракт и B1–B6 — `docs/ui-spec.md` §11. Статические проверки добавлены в `scripts/probe_ui.py`; реальный drag/drop и откат проверяются браузерным прогоном на TEMP data-dir и отдельном порту.
+
+15.4. Проверка реализации: `cargo test` — 122 passed / 0 failed; `cargo build --release` — 0; `cargo fmt --all --check` и `git diff --check` — 0; clippy — 0 errors, 7 предсуществующих warnings. `probe_mcp` — PROBE OK (15 tools), `probe_parallel` — PARALLEL OK, `probe_ui` — UI PROBE OK (138 checks). Playwright на TEMP data-dir и порту 7951 — 14/14 сценариев: реальный POST и перенос, сохранение owner без claim, owner-guard и его submit из non-backlog через `/status`, rollback + точный текст 400, промежуточный polling при delayed POST, отсутствие захвата фокуса из drawer, игнорирование stale response после A→B→A, focus/Escape, 7 option в keyboard-drawer, reduced motion, неожиданных console/page errors нет. Временные браузер и сервер остановлены; живая доска 7878 не использовалась для прогонов.
