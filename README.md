@@ -26,7 +26,9 @@ Windows: use `target\release\taskcraft-cli.exe`.
 
 ## Storage
 
-Data root: `--data-dir <path>` or env `TASKCRAFT_DATA_DIR` (default: `data` relative to cwd). Each project is a directory of plain files:
+Data root: `--data-dir <path>` or env `TASKCRAFT_DATA_DIR` (default: `data` relative to cwd). A missing project is reported together with the data dir that was searched, plus the hint how to set it (`project 'x' not found in data dir '<abs path>' (set --data-dir <path> or TASKCRAFT_DATA_DIR; list projects: taskcraft-cli project list)`).
+
+Each project is a directory of plain files:
 
 ```
 data/<project>/
@@ -48,8 +50,9 @@ taskcraft-cli project list
 taskcraft-cli project create <name>
 taskcraft-cli task create <project> <subject> [--status <st>] [--priority <p>] [--description <text>] [--owner <name>] [--blocked-by <id,id>]
 taskcraft-cli task update <project> <id> [--subject ...] [--description ...] [--status ...] [--priority ...] [--owner ...] [--blocked-by ...]
-taskcraft-cli task list <project> [--status <st>] [--priority <p>] [--owner <name>]
+taskcraft-cli task list <project> [--status <st>] [--priority <p>] [--owner <name>] [--markdown]
 taskcraft-cli task get <project> <id>
+taskcraft-cli task export <project> --markdown [--status <st> ...]
 taskcraft-cli task import <project> <file|-> [--status <st>] [--owner <name>] [--author <name>] [--dry-run] [--no-skip-duplicates]
 taskcraft-cli task claim <project> <id> --agent <a> [--require-owner] [--lease-ttl <sec>]
 taskcraft-cli task release <project> <id> --agent <a> [--force]
@@ -61,6 +64,23 @@ taskcraft-cli journal read <project> [--limit <N>]
 ```
 
 `--owner ""` unassigns. Output: `#<id> [<status>] <subject>`; errors go to stderr with a non-zero exit code.
+
+### Markdown checklist: export → import (§8)
+
+```sh
+taskcraft-cli task export <project> --markdown [--status pending --status testing] > tasks.md
+taskcraft-cli task import <project> tasks.md --author me
+```
+
+`task export --markdown` (and `task list --markdown`) prints the same format `task import` reads, so a round-trip keeps `subject`, `status`, `priority`, `owner` and `description` (ids are reassigned — import never reuses them). The checklist is `- [ ] subject` lines with the description as an indented block; per-task status/priority/owner travel in a single-line HTML comment above the task:
+
+```markdown
+<!-- taskcraft: {"id":12,"status":"pending","priority":"high","owner":"dev"} -->
+- [ ] Fix the thing
+    Description lines, indentation preserved.
+```
+
+Those comments override `--status` / `--owner` for that task only; other HTML comments and `#` headings are ignored. Export is read-only (no journal entry, `tasks.json` untouched); empty project → header only → `imported 0 tasks`.
 
 ### Agent bus: claim / next / release (v0.5)
 

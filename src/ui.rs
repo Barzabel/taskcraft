@@ -519,7 +519,7 @@ fn handle_comments_get(req: &Request, store: &Store, id: u64) -> Vec<u8> {
 
 fn error_status(e: &StoreError) -> u16 {
     match e {
-        StoreError::ProjectNotFound(_)
+        StoreError::ProjectNotFound { .. }
         | StoreError::InvalidProjectName(_)
         | StoreError::TaskNotFound(_, _) => 404,
         StoreError::Corrupt(_) | StoreError::Busy(_) | StoreError::Io(_) => 500,
@@ -786,7 +786,7 @@ mod tests {
         assert!(s.contains("missing query parameter: project"));
         let s = String::from_utf8(route(&req("GET", "/api/tasks", "project=ghost"), &store)).unwrap();
         assert!(s.starts_with("HTTP/1.1 404"));
-        assert!(s.contains("project not found: 'ghost'"));
+        assert!(s.contains("project 'ghost' not found in data dir '"));
         let s = String::from_utf8(route(&req("GET", "/", ""), &store)).unwrap();
         assert!(s.starts_with("HTTP/1.1 200"));
         assert!(s.contains("<!doctype html>"));
@@ -816,7 +816,11 @@ mod tests {
         let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(v["tasks"].as_array().unwrap().len(), 0);
         let (status, msg) = tasks_payload(&store, "ghost").unwrap_err();
-        assert_eq!((status, msg.as_str()), (404, "project not found: 'ghost'"));
+        assert_eq!(status, 404);
+        assert!(
+            msg.starts_with("project 'ghost' not found in data dir '"),
+            "{msg}"
+        );
         let (status, _) = tasks_payload(&store, "../x").unwrap_err();
         assert_eq!(status, 404);
         store.project_create("broken").unwrap();
@@ -916,12 +920,15 @@ mod tests {
             (
                 serde_json::json!({"project": "ghost", "subject": "x"}),
                 404,
-                "project not found: 'ghost'",
+                // DEF-4/#60: the message now names the searched data dir, so prefix-match.
+                "project 'ghost' not found in data dir '",
             ),
         ];
         for (body, want_status, want_err) in cases {
             let (status, _, v) = resp_parts(&route(&post_json("/api/tasks", "", body), &store));
-            assert_eq!((status, v["error"].as_str()), (want_status, Some(want_err)));
+            let got = v["error"].as_str().unwrap_or_default();
+            assert_eq!(status, want_status);
+            assert!(got.starts_with(want_err), "want prefix {want_err:?}, got {got:?}");
             assert_eq!(std::fs::read(&path).unwrap(), before, "file mutated on reject");
         }
         // missing required key -> 400 serde error

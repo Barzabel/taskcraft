@@ -82,8 +82,9 @@ taskcraft-cli project list
 taskcraft-cli project create <name>
 taskcraft-cli task create <project> <subject> [--status <st>] [--description <text>] [--owner <name>] [--blocked-by <id,id>]
 taskcraft-cli task update <project> <id> [--subject <text>] [--description <text>] [--status <st>] [--owner <name>] [--blocked-by <id,id>]
-taskcraft-cli task list <project> [--status <st>] [--owner <name>]
+taskcraft-cli task list <project> [--status <st>] [--owner <name>] [--markdown]
 taskcraft-cli task get <project> <id>
+taskcraft-cli task export <project> --markdown [--status <st> ...]
 taskcraft-cli task import <project> <file|-> [--status <st>] [--owner <name>] [--author <name>] [--dry-run] [--no-skip-duplicates]
 taskcraft-cli task claim <project> <id> --agent <a> [--require-owner] [--lease-ttl <sec>]
 taskcraft-cli task release <project> <id> --agent <a> [--force]
@@ -92,7 +93,7 @@ taskcraft-cli task comment add <project> <id> --author <a> --role <r> --text <te
 taskcraft-cli task comment list <project> <id> [--limit <n>]
 taskcraft-cli journal append <project> <text> [--author <name>]
 taskcraft-cli journal read <project> [--limit <N>]
-Глобально --data-dir <path> (env TASKCRAFT_DATA_DIR). Вывод — в stdout (`#<id> [<status>] <subject>` + owner, если есть), ошибки — в stderr с кодом ≠ 0; в режиме mcp на stdout только протокол.
+Глобально --data-dir <path> (env TASKCRAFT_DATA_DIR). Вывод — в stdout (`#<id> [<status>] <subject>` + owner, если есть), ошибки — в stderr с кодом ≠ 0; в режиме mcp на stdout только протокол. Ненайденный проект (DEF-4, #60) — сообщение `project '<name>' not found in data dir '<abs path>' (set --data-dir <path> or TASKCRAFT_DATA_DIR; list projects: taskcraft-cli project list)` в stderr / в тексте ошибки MCP-инструмента и в теле 404 UI; поведение поиска не менялось.
 
 ## 4. API для ui (#6)
 - GET /api/projects → 200 [{"name","created_at","task_count"}], task_count без deleted.
@@ -154,7 +155,7 @@ store (схема из п.1) → mcp и cli (п.2–3, README, probe) → ui (п
 - Всё или ничего: сначала разбор и проверки, при любой ошибке ничего не пишется. Затем одна блокировка каталога (Д7) и одна атомарная запись — все задачи получают подряд идущие id.
 - Импортированные задачи — обычные задачи: те же проверки, что в task_create; created_at / updated_at = время импорта. Зависимости задаются после импорта через task_update.
 - Вывод при успехе: `imported 25 tasks: #12–#36` и список пропущенных, код 0. При ошибке: stderr `import failed: line 17: <причина>`, код ≠ 0. --dry-run печатает то же без записи.
-- Экспорт в тот же формат: `taskcraft-cli task list <project> [--status <st>] --markdown` — цикл «выгрузил → правил в редакторе → импортировал новое».
+- Экспорт в тот же формат: `taskcraft-cli task export <project> --markdown [--status <st> ...]` (он же `task list <project> --markdown`) — цикл «выгрузил → правил в редакторе → импортировал новое»; метаданные таски (status/priority/owner) едут в однострочном комментарии `<!-- taskcraft: {json} -->` над задачей, см. as-built §8.2.
 - MCP не меняется: остаётся 8 инструментов; агент без shell создаёт задачи последовательными task_create.
 Проверки приёмки: (1) импорт файла из 25 пунктов → 25 задач с подряд идущими id, одна запись в tasks.json; (2) повторный импорт того же файла → 0 создано, 25 пропущено; (3) файл с ошибкой в строке 17 → код ≠ 0, tasks.json байт-в-байт прежний; (4) кириллица в subject и description без искажений; (5) --dry-run не меняет файлы.
 
@@ -169,7 +170,7 @@ store (схема из п.1) → mcp и cli (п.2–3, README, probe) → ui (п
 
 ### 8.2. Реализация среза 1 — `task import` (таска #55, developer2, 2026-11-30)
 
-Реализовано ТОЛЬКО импортирование; `--markdown`-экспорт НЕ реализован (отдельная backlog-таска #57, blocked_by #55 — AC 14/P15).
+Реализовано ТОЛЬКО импортирование; `--markdown`-экспорт НЕ реализован (отдельная backlog-таска #57, blocked_by #55 — AC 14/P15). Срез 2 (экспорт) — см. §8.3.
 
 Код: парсер и строгая UTF-8 декодировка — `src/import.rs` (`decode_input`, `parse_checklist`, модульные тесты: CRLF, BOM, кириллица, вложенный отступ, номер строки ошибки, пустой файл, `- [ ]`/`- [x]`, чужой bracket `[WIP]`, позиция байта); хранение — `Store::task_import` в `src/store.rs` (типы `ImportReport`, `ImportSkip`, `ImportSkipTarget`); CLI — `TaskCmd::Import` и `print_import_report` в `src/main.rs`. MCP не менялся: инструментов по-прежнему 8. UI не менялся.
 
@@ -184,6 +185,21 @@ As-built контракт:
 - Журнал: ровно одна запись на импорт (`--dry-run` не пишет), текст `import: created <N> task(s) (#<a>–#<b>), skipped <M>`, author — из `--author` (без флага — без автора). Запись делается ПОСЛЕ снятия блокировки tasks.json (блокировка каталога не реентерабельна).
 
 Проверки: `cargo test` — 84 passed (12 тестов парсера + 9 тестов `task_import`); `cargo build --release` — 0; `cargo clippy --all-targets` — 0 errors, 6 warnings, все предсуществующие (`src/store.rs:299,300,656`, `src/ui.rs:293,326,483` — чужой код, не трогал); `cargo fmt --check` НЕ проходит и до этих правок (репозиторий не fmt-чист: диффы в `src/mcp.rs`, `src/ui.rs`), поэтому fmt не запускался, чтобы не перезаписывать чужие файлы. E2E-прогон P1–P13/P15 на TEMP-каталогах: 24/24 PASS (скрипт `C:\Users\109\.qwen\tmp\pilot_e2e_import.py`).
+
+### 8.3. Реализация среза 2 — `--markdown`-экспорт (таска #57, developer3, 2026-11-30)
+
+Код: рендерер — `src/export.rs` (`render_checklist`, модульные тесты: формат, пустой проект, roundtrip через `Store`, фильтр статусов); выборка — `Store::task_export` в `src/store.rs`; CLI — `TaskCmd::Export` и флаг `--markdown` у `TaskCmd::List` в `src/main.rs`; расширение парсера импорта — `src/import.rs` (`ImportMeta`, `parse_meta_json`, HTML-комментарии) и `Store::task_import` (per-task статус/приоритет/owner). MCP не менялся: инструментов по-прежнему 15. UI не менялся.
+
+As-built контракт:
+- `taskcraft-cli task export <project> --markdown [--status <st> ...]` — чеклист в stdout; `--status` повторяемый; без `--status` — все неудалённые таски (удалённые только по явному `--status deleted`); порядок — по возрастанию id. Флаг `--markdown` у `task export` обязателен по смыслу: без него `error: export: only --markdown is supported (task export <project> --markdown)`, код 1.
+- `taskcraft-cli task list <project> [--status <st>] [--owner <name>] [--priority <p>] --markdown` печатает ровно тот же чеклист (общий рендерер, байт-в-байт равно `task export` без фильтров).
+- Формат вывода: заголовок `# <project> — task export (<N> task(s))`, пустая строка, однострочный комментарий-подсказка; далее на каждую таску комментарий-метаданные `<!-- taskcraft: {"id":<id>,"status":"<st>","priority":"<p>","owner":<"name"|null>} -->`, строка задачи `- [ ] <subject>` (для `completed` — `- [x]`), затем description блоком с отступом 4 пробела (общий отступ, который импорт снимает; вложенный отступ и пустые строки внутри сохраняются), пустая строка между тасками. Пустой проект — только заголовок и комментарий (импорт такого файла → `imported 0 tasks`, код 0).
+- Метаданные импорта (§8 + расширение #57): однострочный HTML-комментарий `<!-- taskcraft: {...} -->` НЕПОСРЕДСТВЕННО перед строкой задачи задаёт этой таске `status`/`priority`/`owner` и перекрывает `--status`/`--owner`; `"owner": null` = без owner (даже при заданном `--owner`); неизвестные ключи (в т.ч. `id`) игнорируются. Прочие HTML-комментарии и `#`-заголовки игнорируются. Ошибки разбора — с номером строки: `taskcraft metadata is not valid JSON: …`, `taskcraft metadata: invalid status: '<v>' (allowed: …)`, `taskcraft metadata: 'priority' must be a string`, `taskcraft metadata: 'owner' must be a string or null`, `taskcraft metadata comment must be followed by a '- ' task line`, `taskcraft metadata comment is not followed by a task`, `unterminated HTML comment (multi-line comments are not supported)`. `status: deleted` в метаданных отклоняется как `--status deleted` (`invalid status for create: 'deleted'`).
+- Roundtrip export → import (temp-каталоги): сохраняются `subject`, `status`, `priority`, `owner`, `description`; id НЕ сохраняются (импорт выдаёт подряд идущие). Повторный импорт того же файла → `imported 0 tasks` + по строке `skipped: line N → #id`, tasks.json байт-в-байт прежний. BOM+CRLF на входе импорта работают (§8).
+- Экспорт read-only: не пишет JOURNAL.md и не меняет tasks.json. Осознанное отличие от формулировки backlog-таски #57 «одна запись JOURNAL.md на экспорт»: экспорт идемпотентен и не мутирует проект (журнал — только у мутирующих операций, запись делает `import`). Если нужна запись на экспорт — отдельное решение лидера.
+- Ограничения формата (следствие грамматики §8): subject, начинающийся с `[x]`/`[ ]`, импортируется без этого префикса (чекбокс отбрасывается); переводы строк в subject при экспорте заменяются пробелами; хвостовые переводы строк в description отсекаются импортом (§8.1 п.1).
+
+Проверки (#57): `cargo test` — 122 passed (в т.ч. новые: 4 рендерера/roundtrip/фильтра в `export.rs`, 5 парсера в `import.rs`, 1 store на текст ошибки data-dir, 1 store на `task_export`); `cargo build --release` — 0. E2E-прогон на TEMP-каталогах (скрипт `%TEMP%\run3_probe.py`, 26 проверок): PASS — экспорт/импорт 4 тасок с кириллицей и вложенным отступом (поля совпали), CRLF+BOM, `--status`-фильтр, `task list --markdown == task export`, пустой проект, повторный импорт (0 создано, 4 skipped, sha не изменился), одна запись журнала на импорт, неизвестный проект (код 1 + data-dir в тексте). `probe_mcp` → `PROBE OK`, «exactly 15 tools» (MCP не менялся). Живая доска на 127.0.0.1:7878 (taskcraft-live.exe PID 9604) — `GET /api/projects` 200 до и после прогона; сборки только с `--target-dir` в `%TEMP%`.
 
 ## 9. Дельта v0.2: priority + статус testing + колонка «В разработке» (лидер-анализ, 2026-11-29; перекрывает conflicting места §1–6)
 

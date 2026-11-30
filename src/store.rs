@@ -200,7 +200,9 @@ struct TasksFile {
 
 #[derive(Debug)]
 pub enum StoreError {
-    ProjectNotFound(String),
+    /// Name + the data dir that was actually searched (DEF-4/#60): a bare
+    /// «project not found» reads as «no such project» даже когда проект лежит в другом data-dir.
+    ProjectNotFound { name: String, data_dir: String },
     ProjectExists(String),
     InvalidProjectName(String),
     TaskNotFound(u64, String),
@@ -247,7 +249,11 @@ pub enum StoreError {
 impl fmt::Display for StoreError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            StoreError::ProjectNotFound(n) => write!(f, "project not found: '{n}'"),
+            StoreError::ProjectNotFound { name, data_dir } => write!(
+                f,
+                "project '{name}' not found in data dir '{data_dir}' (set --data-dir <path> or \
+                 TASKCRAFT_DATA_DIR; list projects: taskcraft-cli project list)"
+            ),
             StoreError::ProjectExists(n) => write!(f, "project already exists: '{n}'"),
             StoreError::InvalidProjectName(r) => write!(f, "invalid project name: {r}"),
             StoreError::TaskNotFound(id, p) => {
@@ -590,9 +596,19 @@ impl Store {
         validate_project_name(project)?;
         let dir = self.root.join(project);
         if !dir.join("project.json").is_file() {
-            return Err(StoreError::ProjectNotFound(project.to_string()));
+            return Err(StoreError::ProjectNotFound {
+                name: project.to_string(),
+                data_dir: self.data_dir_display(),
+            });
         }
         Ok(dir)
+    }
+
+    /// Absolute display path of the data root, used in `ProjectNotFound` (DEF-4/#60): the
+    /// error must name the directory that was really searched, not just «project not found».
+    fn data_dir_display(&self) -> String {
+        let abs = std::path::absolute(&self.root).unwrap_or_else(|_| self.root.clone());
+        abs.display().to_string()
     }
 
     pub fn project_list(&self) -> Result<Vec<ProjectMeta>> {
@@ -765,15 +781,21 @@ impl Store {
         skip_duplicates: bool,
         dry_run: bool,
     ) -> Result<ImportReport> {
-        // Import seeds the backlog by default (§8 decision в).
-        let status = match status {
+        // Import seeds the backlog by default (§8 decision в); a per-task metadata comment
+        // (§8.2 as-built, #57) overrides the flags for that task only.
+        let default_status = match status {
             None => Status::Backlog,
             Some(s) => Status::parse(s)?,
         };
-        if status == Status::Deleted {
+        if default_status == Status::Deleted {
             return Err(StoreError::DeletedOnCreate);
         }
-        let priority = Priority::default();
+        // Per-task statuses come from the export metadata: same rejection, before the lock.
+        for item in items {
+            if item.meta.status == Some(Status::Deleted) {
+                return Err(StoreError::DeletedOnCreate);
+            }
+        }
         let dir = self.project_dir(project)?;
 
         let report = {
@@ -814,6 +836,12 @@ impl Store {
                         continue;
                     }
                 }
+                let status = item.meta.status.unwrap_or(default_status);
+                let priority = item.meta.priority.unwrap_or_default();
+                let owner = match &item.meta.owner {
+                    Some(o) => o.clone(),
+                    None => owner.clone(),
+                };
                 let task = Task {
                     id: data.next_id,
                     project: project.to_string(),
@@ -823,7 +851,7 @@ impl Store {
                     status,
                     priority,
                     human_accepted: false,
-                    owner: owner.clone(),
+                    owner,
                     // §12.1: imported tasks are never claimed; keys are written as null.
                     claimed_by: None,
                     claimed_at: None,
@@ -1437,6 +1465,32 @@ impl Store {
             .collect())
     }
 
+    /// Tasks for a Markdown export (§8, as-built §8.2, #57): optional status filter (several
+    /// statuses allowed, e.g. `--status pending --status testing`), ids ascending. Deleted
+    /// tasks are hidden unless `--status deleted` asks for them explicitly.
+    pub fn task_export(&self, project: &str, statuses: &[String]) -> Result<Vec<TaskView>> {
+        let filters = statuses
+            .iter()
+            .map(|s| Status::parse(s))
+            .collect::<Result<Vec<Status>>>()?;
+        let dir = self.project_dir(project)?;
+        let data = self.load_tasks(&dir, project)?;
+        let mut out: Vec<TaskView> = data
+            .tasks
+            .iter()
+            .filter(|t| {
+                if filters.is_empty() {
+                    t.status != Status::Deleted
+                } else {
+                    filters.contains(&t.status)
+                }
+            })
+            .map(|t| Self::view(&data, t))
+            .collect();
+        out.sort_by_key(|v| v.task.id);
+        Ok(out)
+    }
+
     pub fn task_get(&self, project: &str, id: u64) -> Result<TaskView> {
         let dir = self.project_dir(project)?;
         let data = self.load_tasks(&dir, project)?;
@@ -1615,9 +1669,40 @@ mod tests {
             );
         }
         assert_eq!(
-            StoreError::ProjectNotFound("ghost".into()).to_string(),
-            "project not found: 'ghost'"
+            StoreError::ProjectNotFound {
+                name: "ghost".into(),
+                data_dir: "C:\\cwd\\data".into()
+            }
+            .to_string(),
+            "project 'ghost' not found in data dir 'C:\\cwd\\data' (set --data-dir <path> or \
+             TASKCRAFT_DATA_DIR; list projects: taskcraft-cli project list)"
         );
+    }
+
+    /// DEF-4/#60: a missing project must name the data dir that was actually searched
+    /// (absolute, so a relative default `data` is not mistaken for «nowhere»).
+    #[test]
+    fn project_not_found_names_the_data_dir_and_the_hint() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("no-such-data");
+        let store = Store::new(&root);
+        let err = store.task_list("taskcraft", None, None, None).unwrap_err();
+        let text = err.to_string();
+        assert!(
+            text.starts_with(&format!(
+                "project 'taskcraft' not found in data dir '{}'",
+                root.display()
+            )),
+            "{text}"
+        );
+        assert!(text.contains("--data-dir <path>"), "{text}");
+        assert!(text.contains("TASKCRAFT_DATA_DIR"), "{text}");
+        assert!(text.contains("taskcraft-cli project list"), "{text}");
+        // Read paths only: the lookup behaviour itself is unchanged (no dir created).
+        assert!(!root.exists(), "lookup must not create the data dir");
+        // A project that does exist in the same store is still found.
+        store.project_create("taskcraft").unwrap();
+        assert!(store.task_list("taskcraft", None, None, None).is_ok());
     }
 
     #[test]
@@ -2468,7 +2553,7 @@ mod tests {
         let err = store
             .task_import("nope", &items("- x\n"), None, None, None, true, false)
             .unwrap_err();
-        assert!(matches!(err, StoreError::ProjectNotFound(_)), "{err}");
+        assert!(matches!(err, StoreError::ProjectNotFound { .. }), "{err}");
         assert!(!dir.path().join("nope").exists(), "§8.1 п.5: каталог не создаётся");
     }
 
@@ -2619,7 +2704,7 @@ mod tests {
         let err = store.task_claim("p", 99, "dev-a", false, None).unwrap_err();
         assert_eq!(err.to_string(), "task not found: #99 in project 'p'");
         let err = store.task_claim("ghost", 1, "dev-a", false, None).unwrap_err();
-        assert!(matches!(err, StoreError::ProjectNotFound(_)), "{err}");
+        assert!(matches!(err, StoreError::ProjectNotFound { .. }), "{err}");
     }
 
     #[test]
@@ -3036,7 +3121,7 @@ mod tests {
         assert_eq!(err.to_string(), "task not found: #42 in project 'p'");
         assert!(!comments_file(&dir, "p", 42).exists());
         let err = store.comments_read("ghost", 1, None).unwrap_err();
-        assert!(matches!(err, StoreError::ProjectNotFound(_)), "{err}");
+        assert!(matches!(err, StoreError::ProjectNotFound { .. }), "{err}");
     }
 
     #[test]
