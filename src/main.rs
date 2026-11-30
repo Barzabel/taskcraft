@@ -7,7 +7,7 @@ mod mcp;
 mod store;
 mod ui;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
@@ -40,13 +40,8 @@ impl std::error::Error for ImportFailure {}
 )]
 struct Cli {
     /// Data root directory (per-project subdirectories are created inside it).
-    #[arg(
-        long,
-        global = true,
-        env = "TASKCRAFT_DATA_DIR",
-        default_value = "data"
-    )]
-    data_dir: PathBuf,
+    #[arg(long, global = true, env = "TASKCRAFT_DATA_DIR")]
+    data_dir: Option<PathBuf>,
 
     #[command(subcommand)]
     command: Command,
@@ -91,8 +86,9 @@ enum ProjectCmd {
 enum TaskCmd {
     /// Create a task.
     Create {
-        project: String,
-        subject: String,
+        project: Option<String>,
+        #[arg(required_unless_present = "project")]
+        subject: Option<String>,
         /// backlog | refinement | pending | in_progress | testing | blocked | completed
         #[arg(long)]
         status: Option<String>,
@@ -109,8 +105,9 @@ enum TaskCmd {
     },
     /// Update a task (absent flags = unchanged; --owner "" unassigns).
     Update {
-        project: String,
-        id: u64,
+        project: Option<String>,
+        #[arg(required_unless_present = "project")]
+        id: Option<u64>,
         #[arg(long)]
         subject: Option<String>,
         #[arg(long)]
@@ -132,7 +129,7 @@ enum TaskCmd {
     },
     /// List tasks (deleted hidden unless --status deleted).
     List {
-        project: String,
+        project: Option<String>,
         #[arg(long)]
         status: Option<String>,
         #[arg(long)]
@@ -145,10 +142,14 @@ enum TaskCmd {
         markdown: bool,
     },
     /// Show one task (including deleted).
-    Get { project: String, id: u64 },
+    Get {
+        project: Option<String>,
+        #[arg(required_unless_present = "project")]
+        id: Option<u64>,
+    },
     /// Export tasks as a Markdown checklist (§8) — import-compatible round-trip.
     Export {
-        project: String,
+        project: Option<String>,
         /// Markdown checklist on stdout (the only export format, §8)
         #[arg(long)]
         markdown: bool,
@@ -158,9 +159,10 @@ enum TaskCmd {
     },
     /// Import tasks from a Markdown checklist (§8). `-` reads stdin as UTF-8 bytes.
     Import {
-        project: String,
+        project: Option<String>,
         /// Path to the markdown checklist, or `-` for stdin
-        file: String,
+        #[arg(required_unless_present = "project")]
+        file: Option<String>,
         /// backlog | refinement | pending | in_progress | testing | blocked | completed (default backlog)
         #[arg(long)]
         status: Option<String>,
@@ -178,8 +180,9 @@ enum TaskCmd {
     },
     /// Claim a pending task for an agent (bus-spec §3.1): pending → in_progress + lease.
     Claim {
-        project: String,
-        id: u64,
+        project: Option<String>,
+        #[arg(required_unless_present = "project")]
+        id: Option<u64>,
         /// Agent id: 1..64 chars of A-Za-z0-9._-
         #[arg(long)]
         agent: String,
@@ -192,8 +195,9 @@ enum TaskCmd {
     },
     /// Release a claim (bus-spec §3.2): in_progress → pending, claim fields cleared.
     Release {
-        project: String,
-        id: u64,
+        project: Option<String>,
+        #[arg(required_unless_present = "project")]
+        id: Option<u64>,
         /// Agent id that holds (or tries to release) the claim
         #[arg(long)]
         agent: String,
@@ -203,15 +207,16 @@ enum TaskCmd {
     },
     /// Renew a claim (bus-spec §3.4, #50): lease_until = now + 600 s, status unchanged.
     Heartbeat {
-        project: String,
-        id: u64,
+        project: Option<String>,
+        #[arg(required_unless_present = "project")]
+        id: Option<u64>,
         /// Agent id that holds the claim
         #[arg(long)]
         agent: String,
     },
     /// Next work item for an agent (bus-spec §3.3). No work = empty stdout, exit 0.
     Next {
-        project: String,
+        project: Option<String>,
         /// Agent id: 1..64 chars of A-Za-z0-9._-
         #[arg(long)]
         agent: String,
@@ -224,7 +229,7 @@ enum TaskCmd {
     },
     /// Long-poll wait for next task for an agent (bus-spec §4.1). Returns task or empty on timeout.
     Wait {
-        project: String,
+        project: Option<String>,
         /// Agent id: 1..64 chars of A-Za-z0-9._-
         #[arg(long)]
         agent: String,
@@ -246,8 +251,9 @@ enum TaskCmd {
 enum CommentCmd {
     /// Add a comment (append-only: a correction is a new comment).
     Add {
-        project: String,
-        id: u64,
+        project: Option<String>,
+        #[arg(required_unless_present = "project")]
+        id: Option<u64>,
         /// Author name (free string, e.g. developer2)
         #[arg(long)]
         author: String,
@@ -260,8 +266,9 @@ enum CommentCmd {
     },
     /// List comments ordered by created_at then id.
     List {
-        project: String,
-        id: u64,
+        project: Option<String>,
+        #[arg(required_unless_present = "project")]
+        id: Option<u64>,
         /// Show only the last N comments
         #[arg(long)]
         limit: Option<usize>,
@@ -272,14 +279,15 @@ enum CommentCmd {
 enum JournalCmd {
     /// Append an entry.
     Append {
-        project: String,
-        text: String,
+        project: Option<String>,
+        #[arg(required_unless_present = "project")]
+        text: Option<String>,
         #[arg(long)]
         author: Option<String>,
     },
     /// Read entries (optionally only the last N).
     Read {
-        project: String,
+        project: Option<String>,
         #[arg(long)]
         limit: Option<usize>,
     },
@@ -386,8 +394,211 @@ fn print_import_report(r: &store::ImportReport) {
     }
 }
 
+#[derive(Debug)]
+struct DetectedProject {
+    name: String,
+    data_dir: PathBuf,
+}
+
+fn project_names(data_dir: &Path) -> anyhow::Result<Vec<String>> {
+    let mut names = Vec::new();
+    let entries = match std::fs::read_dir(data_dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(names),
+        Err(e) => {
+            return Err(anyhow::anyhow!(e).context(format!(
+                "read data dir '{}' for project detection",
+                data_dir.display()
+            )));
+        }
+    };
+    for entry in entries {
+        let path = entry?.path();
+        if path.join("project.json").is_file()
+            && let Some(name) = path.file_name().and_then(|n| n.to_str())
+        {
+            names.push(name.to_string());
+        }
+    }
+    names.sort();
+    Ok(names)
+}
+
+fn detect_project(
+    data_dir: &Path,
+    data_dir_explicit: bool,
+    cwd: &Path,
+) -> anyhow::Result<DetectedProject> {
+    if data_dir_explicit {
+        let name = cwd
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "cannot detect project from cwd '{}': directory has no valid UTF-8 name; pass <project> explicitly",
+                    cwd.display()
+                )
+            })?;
+        if data_dir.join(name).join("project.json").is_file() {
+            return Ok(DetectedProject {
+                name: name.to_string(),
+                data_dir: data_dir.to_path_buf(),
+            });
+        }
+        let names = project_names(data_dir)?;
+        if names.len() > 1 {
+            return Err(anyhow::anyhow!(
+                "ambiguous project detection from cwd '{}': data dir '{}' contains projects [{}], none named '{}'; pass <project> explicitly",
+                cwd.display(),
+                data_dir.display(),
+                names.join(", "),
+                name
+            ));
+        }
+        return Err(anyhow::anyhow!(
+            "cannot detect project from cwd '{}': project '{}' not found in data dir '{}'; pass <project> explicitly",
+            cwd.display(),
+            name,
+            data_dir.display()
+        ));
+    }
+
+    for ancestor in cwd.ancestors() {
+        let Some(name) = ancestor.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let ancestor_data = ancestor.join("data");
+        if ancestor_data.join(name).join("project.json").is_file() {
+            return Ok(DetectedProject {
+                name: name.to_string(),
+                data_dir: ancestor_data,
+            });
+        }
+    }
+    Err(anyhow::anyhow!(
+        "cannot detect project from cwd '{}': no ancestor contains data/<directory-name>/project.json; pass <project> explicitly or set --data-dir <path> or TASKCRAFT_DATA_DIR",
+        cwd.display()
+    ))
+}
+
+fn resolve_project_arg(
+    project: &mut Option<String>,
+    data_dir: &mut PathBuf,
+    data_dir_explicit: bool,
+    cwd: &Path,
+) -> anyhow::Result<()> {
+    if project.is_some() {
+        return Ok(());
+    }
+    let detected = detect_project(data_dir, data_dir_explicit, cwd)?;
+    *project = Some(detected.name);
+    *data_dir = detected.data_dir;
+    Ok(())
+}
+
+fn shift_project_value<T>(
+    project: &mut Option<String>,
+    value: &mut Option<T>,
+    value_name: &str,
+    parse: impl FnOnce(String) -> anyhow::Result<T>,
+) -> anyhow::Result<()> {
+    if value.is_none() {
+        let raw = project
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("missing required argument <{value_name}>"))?;
+        *value = Some(parse(raw)?);
+    }
+    Ok(())
+}
+
+fn parse_omitted_id(value: String) -> anyhow::Result<u64> {
+    value
+        .parse::<u64>()
+        .map_err(|e| anyhow::anyhow!("invalid value '{value}' for '<ID>': {e}"))
+}
+
+fn normalize_omitted_project_args(command: &mut Command) -> anyhow::Result<()> {
+    match command {
+        Command::Task { cmd } => match cmd {
+            TaskCmd::Create {
+                project, subject, ..
+            } => shift_project_value(project, subject, "SUBJECT", Ok),
+            TaskCmd::Update { project, id, .. }
+            | TaskCmd::Get { project, id }
+            | TaskCmd::Claim { project, id, .. }
+            | TaskCmd::Release { project, id, .. }
+            | TaskCmd::Heartbeat { project, id, .. } => {
+                shift_project_value(project, id, "ID", parse_omitted_id)
+            }
+            TaskCmd::Import { project, file, .. } => shift_project_value(project, file, "FILE", Ok),
+            TaskCmd::Comment { cmd } => match cmd {
+                CommentCmd::Add { project, id, .. } | CommentCmd::List { project, id, .. } => {
+                    shift_project_value(project, id, "ID", parse_omitted_id)
+                }
+            },
+            TaskCmd::List { .. }
+            | TaskCmd::Export { .. }
+            | TaskCmd::Next { .. }
+            | TaskCmd::Wait { .. } => Ok(()),
+        },
+        Command::Journal { cmd } => match cmd {
+            JournalCmd::Append { project, text, .. } => {
+                shift_project_value(project, text, "TEXT", Ok)
+            }
+            JournalCmd::Read { .. } => Ok(()),
+        },
+        Command::Mcp | Command::Ui { .. } | Command::Project { .. } => Ok(()),
+    }
+}
+
+fn resolve_command_project(
+    command: &mut Command,
+    data_dir: &mut PathBuf,
+    data_dir_explicit: bool,
+    cwd: &Path,
+) -> anyhow::Result<()> {
+    normalize_omitted_project_args(command)?;
+    let project = match command {
+        Command::Task { cmd } => match cmd {
+            TaskCmd::Create { project, .. }
+            | TaskCmd::Update { project, .. }
+            | TaskCmd::List { project, .. }
+            | TaskCmd::Get { project, .. }
+            | TaskCmd::Export { project, .. }
+            | TaskCmd::Import { project, .. }
+            | TaskCmd::Claim { project, .. }
+            | TaskCmd::Release { project, .. }
+            | TaskCmd::Heartbeat { project, .. }
+            | TaskCmd::Next { project, .. }
+            | TaskCmd::Wait { project, .. } => project,
+            TaskCmd::Comment { cmd } => match cmd {
+                CommentCmd::Add { project, .. } | CommentCmd::List { project, .. } => project,
+            },
+        },
+        Command::Journal { cmd } => match cmd {
+            JournalCmd::Append { project, .. } | JournalCmd::Read { project, .. } => project,
+        },
+        Command::Mcp | Command::Ui { .. } | Command::Project { .. } => return Ok(()),
+    };
+    resolve_project_arg(project, data_dir, data_dir_explicit, cwd)
+}
+
 async fn run(cli: Cli) -> anyhow::Result<()> {
-    let store = Store::new(cli.data_dir);
+    let cwd = std::env::current_dir().map_err(|e| anyhow::anyhow!("read current dir: {e}"))?;
+    run_with_cwd(cli, &cwd).await
+}
+
+async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
+    let cwd = std::path::absolute(cwd).map_err(|e| anyhow::anyhow!("resolve current dir: {e}"))?;
+    let data_dir_explicit = cli.data_dir.is_some();
+    let configured_data_dir = cli.data_dir.unwrap_or_else(|| PathBuf::from("data"));
+    let mut data_dir = if configured_data_dir.is_absolute() {
+        configured_data_dir
+    } else {
+        cwd.join(configured_data_dir)
+    };
+    resolve_command_project(&mut cli.command, &mut data_dir, data_dir_explicit, &cwd)?;
+    let store = Store::new(data_dir);
     match cli.command {
         Command::Mcp => mcp::serve_stdio(store).await?,
         Command::Ui { port } => ui::serve(store, port.unwrap_or(ui::DEFAULT_PORT)).await?,
@@ -414,8 +625,12 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             } => {
                 let blocked_by = blocked_by.as_deref().map(parse_blocked_by).transpose()?;
                 let v = store.task_create(
-                    &project,
-                    &subject,
+                    project
+                        .as_deref()
+                        .expect("project resolved before dispatch"),
+                    subject
+                        .as_deref()
+                        .expect("subject normalized before dispatch"),
                     description.as_deref().unwrap_or(""),
                     status.as_deref(),
                     priority.as_deref(),
@@ -439,8 +654,10 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 let owner = owner.map(|o| if o.is_empty() { None } else { Some(o) });
                 let blocked_by = blocked_by.as_deref().map(parse_blocked_by).transpose()?;
                 let v = store.task_update(
-                    &project,
-                    id,
+                    project
+                        .as_deref()
+                        .expect("project resolved before dispatch"),
+                    id.expect("id normalized before dispatch"),
                     subject.as_deref(),
                     description.as_deref(),
                     result.as_deref(),
@@ -459,13 +676,23 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 markdown,
             } => {
                 let views = store.task_list(
-                    &project,
+                    project
+                        .as_deref()
+                        .expect("project resolved before dispatch"),
                     status.as_deref(),
                     owner.as_deref(),
                     priority.as_deref(),
                 )?;
                 if markdown {
-                    print!("{}", export::render_checklist(&project, &views));
+                    print!(
+                        "{}",
+                        export::render_checklist(
+                            project
+                                .as_deref()
+                                .expect("project resolved before dispatch"),
+                            &views
+                        )
+                    );
                 } else {
                     for v in views {
                         print_task_short(&v);
@@ -483,11 +710,31 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                         "export: only --markdown is supported (task export <project> --markdown)"
                     ));
                 }
-                let views = store.task_export(&project, &status)?;
-                print!("{}", export::render_checklist(&project, &views));
+                let views = store.task_export(
+                    project
+                        .as_deref()
+                        .expect("project resolved before dispatch"),
+                    &status,
+                )?;
+                print!(
+                    "{}",
+                    export::render_checklist(
+                        project
+                            .as_deref()
+                            .expect("project resolved before dispatch"),
+                        &views
+                    )
+                );
             }
             TaskCmd::Get { project, id } => {
-                print_task_full(&store.task_get(&project, id)?);
+                print_task_full(
+                    &store.task_get(
+                        project
+                            .as_deref()
+                            .expect("project resolved before dispatch"),
+                        id.expect("id normalized before dispatch"),
+                    )?,
+                );
             }
             TaskCmd::Import {
                 project,
@@ -498,6 +745,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 dry_run,
                 no_skip_duplicates,
             } => {
+                let file = file.expect("file normalized before dispatch");
                 let bytes = if file == "-" {
                     let mut buf = Vec::new();
                     std::io::Read::read_to_end(&mut std::io::stdin(), &mut buf)
@@ -513,7 +761,9 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 let items = import::parse_checklist(&text)
                     .map_err(|e| ImportFailure(format!("import failed: {e}")))?;
                 let report = store.task_import(
-                    &project,
+                    project
+                        .as_deref()
+                        .expect("project resolved before dispatch"),
                     &items,
                     status.as_deref(),
                     owner,
@@ -530,13 +780,17 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 require_owner,
                 lease_ttl,
             } => {
-                print_task_full(&store.task_claim(
-                    &project,
-                    id,
-                    &agent,
-                    require_owner,
-                    lease_ttl,
-                )?);
+                print_task_full(
+                    &store.task_claim(
+                        project
+                            .as_deref()
+                            .expect("project resolved before dispatch"),
+                        id.expect("id normalized before dispatch"),
+                        &agent,
+                        require_owner,
+                        lease_ttl,
+                    )?,
+                );
             }
             TaskCmd::Release {
                 project,
@@ -544,10 +798,27 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 agent,
                 force,
             } => {
-                print_task_full(&store.task_release(&project, id, &agent, force)?);
+                print_task_full(
+                    &store.task_release(
+                        project
+                            .as_deref()
+                            .expect("project resolved before dispatch"),
+                        id.expect("id normalized before dispatch"),
+                        &agent,
+                        force,
+                    )?,
+                );
             }
             TaskCmd::Heartbeat { project, id, agent } => {
-                print_task_full(&store.task_heartbeat(&project, id, &agent)?);
+                print_task_full(
+                    &store.task_heartbeat(
+                        project
+                            .as_deref()
+                            .expect("project resolved before dispatch"),
+                        id.expect("id normalized before dispatch"),
+                        &agent,
+                    )?,
+                );
             }
             TaskCmd::Next {
                 project,
@@ -556,9 +827,14 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 require_owner,
             } => {
                 // "No work" is not an error: empty stdout and exit 0 (bus-spec §5.2).
-                if let Some(v) =
-                    store.task_next(&project, &agent, role.as_deref(), require_owner)?
-                {
+                if let Some(v) = store.task_next(
+                    project
+                        .as_deref()
+                        .expect("project resolved before dispatch"),
+                    &agent,
+                    role.as_deref(),
+                    require_owner,
+                )? {
                     print_task_full(&v);
                 }
             }
@@ -570,7 +846,14 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             } => {
                 let timeout_ms = timeout_ms.unwrap_or(30000);
                 let poll_ms = poll_ms.unwrap_or(200);
-                match store.task_wait(&project, &agent, timeout_ms, poll_ms)? {
+                match store.task_wait(
+                    project
+                        .as_deref()
+                        .expect("project resolved before dispatch"),
+                    &agent,
+                    timeout_ms,
+                    poll_ms,
+                )? {
                     (Some(v), waited_ms) => {
                         print_task_full(&v);
                         eprintln!("waited_ms: {}", waited_ms);
@@ -588,11 +871,25 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                     role,
                     text,
                 } => {
-                    let c = store.comment_add(&project, id, &author, &role, &text)?;
+                    let c = store.comment_add(
+                        project
+                            .as_deref()
+                            .expect("project resolved before dispatch"),
+                        id.expect("id normalized before dispatch"),
+                        &author,
+                        &role,
+                        &text,
+                    )?;
                     println!("added comment #{} at {}", c.id, c.created_at);
                 }
                 CommentCmd::List { project, id, limit } => {
-                    let v = store.comments_read(&project, id, limit)?;
+                    let v = store.comments_read(
+                        project
+                            .as_deref()
+                            .expect("project resolved before dispatch"),
+                        id.expect("id normalized before dispatch"),
+                        limit,
+                    )?;
                     for c in &v.comments {
                         println!(
                             "[{}] {} {} ({}): {}",
@@ -608,11 +905,22 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 text,
                 author,
             } => {
-                let e = store.journal_append(&project, &text, author.as_deref())?;
+                let e = store.journal_append(
+                    project
+                        .as_deref()
+                        .expect("project resolved before dispatch"),
+                    text.as_deref().expect("text normalized before dispatch"),
+                    author.as_deref(),
+                )?;
                 println!("appended entry at {}", e.ts);
             }
             JournalCmd::Read { project, limit } => {
-                for e in store.journal_read(&project, limit)? {
+                for e in store.journal_read(
+                    project
+                        .as_deref()
+                        .expect("project resolved before dispatch"),
+                    limit,
+                )? {
                     println!(
                         "[{}] {}: {}",
                         e.ts,
@@ -723,5 +1031,445 @@ mod tests {
                 "misleading read-only in help: {t}"
             );
         }
+    }
+
+    fn normalized_project_operand(args: &[&str]) -> (Option<String>, Option<String>) {
+        let mut cli = Cli::try_parse_from(args.iter()).unwrap();
+        normalize_omitted_project_args(&mut cli.command).unwrap();
+        match &cli.command {
+            Command::Task { cmd } => match cmd {
+                TaskCmd::Create {
+                    project, subject, ..
+                } => (project.clone(), subject.clone()),
+                TaskCmd::Update { project, id, .. }
+                | TaskCmd::Get { project, id }
+                | TaskCmd::Claim { project, id, .. }
+                | TaskCmd::Release { project, id, .. }
+                | TaskCmd::Heartbeat { project, id, .. } => {
+                    (project.clone(), id.map(|id| id.to_string()))
+                }
+                TaskCmd::List { project, .. }
+                | TaskCmd::Export { project, .. }
+                | TaskCmd::Next { project, .. }
+                | TaskCmd::Wait { project, .. } => (project.clone(), None),
+                TaskCmd::Import { project, file, .. } => (project.clone(), file.clone()),
+                TaskCmd::Comment { cmd } => match cmd {
+                    CommentCmd::Add { project, id, .. } | CommentCmd::List { project, id, .. } => {
+                        (project.clone(), id.map(|id| id.to_string()))
+                    }
+                },
+            },
+            Command::Journal { cmd } => match cmd {
+                JournalCmd::Append { project, text, .. } => (project.clone(), text.clone()),
+                JournalCmd::Read { project, .. } => (project.clone(), None),
+            },
+            Command::Mcp | Command::Ui { .. } | Command::Project { .. } => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn cli_accepts_explicit_and_omitted_project() {
+        let cases: &[(&[&str], Option<&str>, Option<&str>)] = &[
+            (
+                &["taskcraft-cli", "task", "create", "p", "subject"],
+                Some("p"),
+                Some("subject"),
+            ),
+            (
+                &["taskcraft-cli", "task", "create", "subject"],
+                None,
+                Some("subject"),
+            ),
+            (
+                &["taskcraft-cli", "task", "update", "p", "1"],
+                Some("p"),
+                Some("1"),
+            ),
+            (&["taskcraft-cli", "task", "update", "1"], None, Some("1")),
+            (
+                &["taskcraft-cli", "task", "get", "p", "1"],
+                Some("p"),
+                Some("1"),
+            ),
+            (&["taskcraft-cli", "task", "get", "1"], None, Some("1")),
+            (&["taskcraft-cli", "task", "list", "p"], Some("p"), None),
+            (&["taskcraft-cli", "task", "list"], None, None),
+            (
+                &["taskcraft-cli", "task", "export", "p", "--markdown"],
+                Some("p"),
+                None,
+            ),
+            (
+                &["taskcraft-cli", "task", "export", "--markdown"],
+                None,
+                None,
+            ),
+            (
+                &["taskcraft-cli", "task", "import", "p", "tasks.md"],
+                Some("p"),
+                Some("tasks.md"),
+            ),
+            (
+                &["taskcraft-cli", "task", "import", "tasks.md"],
+                None,
+                Some("tasks.md"),
+            ),
+            (
+                &["taskcraft-cli", "task", "claim", "p", "1", "--agent", "a"],
+                Some("p"),
+                Some("1"),
+            ),
+            (
+                &["taskcraft-cli", "task", "claim", "1", "--agent", "a"],
+                None,
+                Some("1"),
+            ),
+            (
+                &["taskcraft-cli", "task", "release", "p", "1", "--agent", "a"],
+                Some("p"),
+                Some("1"),
+            ),
+            (
+                &["taskcraft-cli", "task", "release", "1", "--agent", "a"],
+                None,
+                Some("1"),
+            ),
+            (
+                &[
+                    "taskcraft-cli",
+                    "task",
+                    "heartbeat",
+                    "p",
+                    "1",
+                    "--agent",
+                    "a",
+                ],
+                Some("p"),
+                Some("1"),
+            ),
+            (
+                &["taskcraft-cli", "task", "heartbeat", "1", "--agent", "a"],
+                None,
+                Some("1"),
+            ),
+            (
+                &["taskcraft-cli", "task", "next", "p", "--agent", "a"],
+                Some("p"),
+                None,
+            ),
+            (
+                &["taskcraft-cli", "task", "next", "--agent", "a"],
+                None,
+                None,
+            ),
+            (
+                &["taskcraft-cli", "task", "wait", "p", "--agent", "a"],
+                Some("p"),
+                None,
+            ),
+            (
+                &["taskcraft-cli", "task", "wait", "--agent", "a"],
+                None,
+                None,
+            ),
+            (
+                &[
+                    "taskcraft-cli",
+                    "task",
+                    "comment",
+                    "add",
+                    "p",
+                    "1",
+                    "--author",
+                    "a",
+                    "--role",
+                    "agent",
+                    "--text",
+                    "text",
+                ],
+                Some("p"),
+                Some("1"),
+            ),
+            (
+                &[
+                    "taskcraft-cli",
+                    "task",
+                    "comment",
+                    "add",
+                    "1",
+                    "--author",
+                    "a",
+                    "--role",
+                    "agent",
+                    "--text",
+                    "text",
+                ],
+                None,
+                Some("1"),
+            ),
+            (
+                &["taskcraft-cli", "task", "comment", "list", "p", "1"],
+                Some("p"),
+                Some("1"),
+            ),
+            (
+                &["taskcraft-cli", "task", "comment", "list", "1"],
+                None,
+                Some("1"),
+            ),
+            (
+                &["taskcraft-cli", "journal", "append", "p", "text"],
+                Some("p"),
+                Some("text"),
+            ),
+            (
+                &["taskcraft-cli", "journal", "append", "text"],
+                None,
+                Some("text"),
+            ),
+            (&["taskcraft-cli", "journal", "read", "p"], Some("p"), None),
+            (&["taskcraft-cli", "journal", "read"], None, None),
+        ];
+        for (args, project, operand) in cases {
+            let actual = normalized_project_operand(args);
+            assert_eq!(actual.0.as_deref(), *project, "project for {args:?}");
+            assert_eq!(actual.1.as_deref(), *operand, "operand for {args:?}");
+        }
+        for args in [
+            &["taskcraft-cli", "task", "create"][..],
+            &["taskcraft-cli", "task", "get"][..],
+            &["taskcraft-cli", "task", "import"][..],
+            &["taskcraft-cli", "journal", "append"][..],
+        ] {
+            assert!(
+                Cli::try_parse_from(args).is_err(),
+                "missing operand accepted: {args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn detects_project_at_root_and_nearest_matching_ancestor() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let root = temp.path().join("repo");
+        let nested = root.join("src/nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        Store::new(root.join("data"))
+            .project_create("repo")
+            .unwrap();
+
+        for cwd in [&root, &nested] {
+            let detected = detect_project(Path::new("data"), false, cwd).unwrap();
+            assert_eq!(detected.name, "repo");
+            assert_eq!(detected.data_dir, root.join("data"));
+        }
+
+        let nearer = root.join("src");
+        Store::new(nearer.join("data"))
+            .project_create("src")
+            .unwrap();
+        let detected = detect_project(Path::new("data"), false, &nested).unwrap();
+        assert_eq!(detected.name, "src");
+        assert_eq!(detected.data_dir, nearer.join("data"));
+    }
+
+    #[test]
+    fn explicit_data_dir_requires_basename_match_and_reports_ambiguity() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let data = temp.path().join("data");
+        let store = Store::new(&data);
+        store.project_create("alpha").unwrap();
+        store.project_create("beta").unwrap();
+        let alpha = temp.path().join("work/alpha");
+        let other = temp.path().join("work/other");
+        std::fs::create_dir_all(&alpha).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+
+        let detected = detect_project(&data, true, &alpha).unwrap();
+        assert_eq!(detected.name, "alpha");
+        assert_eq!(detected.data_dir, data);
+        let err = detect_project(&data, true, &other).unwrap_err();
+        assert!(
+            err.to_string().contains("ambiguous project detection"),
+            "{err}"
+        );
+        assert!(err.to_string().contains("alpha, beta"), "{err}");
+
+        let solo = temp.path().join("solo-data");
+        Store::new(&solo).project_create("solo").unwrap();
+        let err = detect_project(&solo, true, &other).unwrap_err();
+        assert!(
+            err.to_string().contains("project 'other' not found"),
+            "{err}"
+        );
+        assert!(
+            !err.to_string().contains("'solo'"),
+            "must not guess sole project: {err}"
+        );
+    }
+
+    #[test]
+    fn missing_detection_and_explicit_project_are_deterministic() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let cwd = temp.path().join("empty");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let err = detect_project(Path::new("data"), false, &cwd).unwrap_err();
+        assert!(err.to_string().contains("cannot detect project"), "{err}");
+        assert!(err.to_string().contains("no ancestor contains"), "{err}");
+
+        let mut project = Some("explicit".to_string());
+        let mut data = cwd.join("missing-data");
+        resolve_project_arg(&mut project, &mut data, true, &cwd).unwrap();
+        assert_eq!(project.as_deref(), Some("explicit"));
+        assert_eq!(data, cwd.join("missing-data"));
+    }
+
+    #[tokio::test]
+    async fn cli_e2e_explicit_root_and_nested_project_detection() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let root = temp.path().join("repo");
+        let nested = root.join("src/nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        let store = Store::new(root.join("data"));
+        store.project_create("repo").unwrap();
+        store.project_create("other").unwrap();
+
+        run_with_cwd(
+            Cli::try_parse_from(["taskcraft-cli", "task", "create", "other", "explicit"]).unwrap(),
+            &root,
+        )
+        .await
+        .unwrap();
+        run_with_cwd(
+            Cli::try_parse_from(["taskcraft-cli", "task", "create", "root task"]).unwrap(),
+            &root,
+        )
+        .await
+        .unwrap();
+        run_with_cwd(
+            Cli::try_parse_from(["taskcraft-cli", "task", "create", "nested task"]).unwrap(),
+            &nested,
+        )
+        .await
+        .unwrap();
+
+        let subjects = |project| {
+            let mut subjects: Vec<_> = store
+                .task_list(project, None, None, None)
+                .unwrap()
+                .into_iter()
+                .map(|v| v.task.subject)
+                .collect();
+            subjects.sort();
+            subjects
+        };
+        assert_eq!(subjects("other"), ["explicit"]);
+        assert_eq!(subjects("repo"), ["nested task", "root task"]);
+
+        let err = run_with_cwd(
+            Cli::try_parse_from(["taskcraft-cli", "task", "get", "999"]).unwrap(),
+            &nested,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.to_string(), "task not found: #999 in project 'repo'");
+
+        let err = run_with_cwd(
+            Cli::try_parse_from(["taskcraft-cli", "task", "list", "ghost"]).unwrap(),
+            &root,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string().starts_with(&format!(
+                "project 'ghost' not found in data dir '{}'",
+                root.join("data").display()
+            )),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn cli_e2e_missing_and_ambiguous_detection_fail_clearly() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let outside = temp.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let err = run_with_cwd(
+            Cli::try_parse_from(["taskcraft-cli", "task", "list"]).unwrap(),
+            &outside,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("no ancestor contains"), "{err}");
+
+        let data = temp.path().join("data");
+        let store = Store::new(&data);
+        store.project_create("alpha").unwrap();
+        store.project_create("beta").unwrap();
+        let err = run_with_cwd(
+            Cli::try_parse_from([
+                "taskcraft-cli",
+                "--data-dir",
+                data.to_str().unwrap(),
+                "task",
+                "list",
+            ])
+            .unwrap(),
+            &outside,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("ambiguous project detection"),
+            "{err}"
+        );
+        assert!(
+            err.to_string().contains("pass <project> explicitly"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn cli_e2e_taskcraft_data_dir_child() {
+        if std::env::var_os("TASKCRAFT_TEST_ENV_CHILD").is_none() {
+            return;
+        }
+        let cwd = PathBuf::from(std::env::var_os("TASKCRAFT_TEST_CWD").unwrap());
+        let data = PathBuf::from(std::env::var_os("TASKCRAFT_DATA_DIR").unwrap());
+        let cli = Cli::try_parse_from(["taskcraft-cli", "task", "create", "from env"]).unwrap();
+        assert_eq!(cli.data_dir.as_ref(), Some(&data));
+        run_with_cwd(cli, &cwd).await.unwrap();
+    }
+
+    #[test]
+    fn cli_e2e_uses_taskcraft_data_dir() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let root = temp.path().join("repo");
+        let data = root.join("custom-data");
+        std::fs::create_dir_all(&root).unwrap();
+        let store = Store::new(&data);
+        store.project_create("repo").unwrap();
+
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "tests::cli_e2e_taskcraft_data_dir_child",
+                "--exact",
+                "--nocapture",
+            ])
+            .env("TASKCRAFT_TEST_ENV_CHILD", "1")
+            .env("TASKCRAFT_TEST_CWD", &root)
+            .env("TASKCRAFT_DATA_DIR", &data)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "child stdout:\n{}\nchild stderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let tasks = store.task_list("repo", None, None, None).unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].task.subject, "from env");
+        assert!(!root.join("data").exists());
     }
 }

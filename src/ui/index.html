@@ -135,6 +135,7 @@ code { font-size: 12px; color: var(--text); }
 .drawer { position: absolute; top: 0; right: 0; bottom: 0; width: 400px; max-width: 100%; display: flex; flex-direction: column; background: var(--surface); border-left: 1px solid var(--border); }
 .drawer-head { flex: none; display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 16px 24px; border-bottom: 1px solid var(--border); }
 .drawer-title { margin: 0; font: 500 16px/1.4 var(--font); color: var(--text); }
+.drawer-actions { display: flex; align-items: center; gap: 8px; }
 .icon-btn { display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 28px; border-radius: var(--radius-chip); color: var(--text-2); }
 .icon-btn:hover { background: var(--bg); color: var(--text); }
 .drawer-body { flex: 1; min-height: 0; overflow-y: auto; padding: 24px; font-size: 14px; line-height: 1.55; color: var(--text); }
@@ -231,7 +232,7 @@ textarea.input.comment-input { min-height: 72px; }
       <span class="dot sync-dot" aria-hidden="true"></span>
       <span class="mono" id="sync-text" aria-live="polite">обновление</span>
     </button>
-    <span class="mode" title="Через доску пишет человек: создание таски, смена статуса выбором или перетаскиванием, передача в разработку, подтверждение приёмки. Агенты редактируют через CLI/MCP">запись: человек</span>
+    <span class="mode" title="Через доску пишет человек: создание и редактирование таски, смена статуса выбором или перетаскиванием, передача в разработку, подтверждение приёмки. Агенты редактируют через CLI/MCP">запись: человек</span>
   </header>
   <div class="banner" id="banner" role="status" hidden></div>
   <main class="content">
@@ -246,9 +247,12 @@ textarea.input.comment-input { min-height: 72px; }
   <aside class="drawer" role="dialog" aria-modal="true" aria-labelledby="drawer-title">
     <header class="drawer-head">
       <h2 class="drawer-title" id="drawer-title">Таска</h2>
-      <button type="button" class="icon-btn" id="drawer-close" aria-label="Закрыть">
-        <svg class="icon" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg>
-      </button>
+      <div class="drawer-actions">
+        <button type="button" class="btn btn-quiet" id="drawer-edit">Редактировать</button>
+        <button type="button" class="icon-btn" id="drawer-close" aria-label="Закрыть">
+          <svg class="icon" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg>
+        </button>
+      </div>
     </header>
     <div class="drawer-body" id="drawer-body"></div>
   </aside>
@@ -326,7 +330,7 @@ textarea.input.comment-input { min-height: 72px; }
     srcPath: $('src-path'), sync: $('sync'), syncText: $('sync-text'), banner: $('banner'),
     boardWrap: $('board-wrap'), board: $('board'), state: $('state'),
     drawerRoot: $('drawer-root'), drawerBackdrop: $('drawer-backdrop'), drawerTitle: $('drawer-title'),
-    drawerClose: $('drawer-close'), drawerBody: $('drawer-body'),
+    drawerClose: $('drawer-close'), drawerEdit: $('drawer-edit'), drawerBody: $('drawer-body'),
     newTaskBtn: $('new-task-btn'),
     formRoot: $('form-root'), formBackdrop: $('form-backdrop'), formClose: $('form-close'),
     formProject: $('form-project'), formSubject: $('form-subject'), formDescription: $('form-description'),
@@ -356,6 +360,8 @@ textarea.input.comment-input { min-height: 72px; }
   const drawerStack = [];    // open task ids, last = current
   let drawerReturnFocus = null;
   let drawerSnap = null;     // снимок данных открытой таски: перерисовка только при изменении
+  let editingTaskId = null;
+  let editSessionGeneration = 0;
   let selectorActive = 0;
 
   // ---------- helpers ----------
@@ -661,7 +667,7 @@ textarea.input.comment-input { min-height: 72px; }
     }
   }
 
-  function syncTasks(tasks, withFlash) {
+  function syncTasks(tasks, withFlash, skipDrawer = false) {
     state.tasks = tasks.slice().sort((a, b) => priorityInfo(a).rank - priorityInfo(b).rank || a.id - b.id);
     state.byId = new Map(state.tasks.map((t) => [t.id, t]));
     const seen = new Set();
@@ -702,7 +708,7 @@ textarea.input.comment-input { min-height: 72px; }
     }
     for (const [key, col] of ordered) reconcileColumn(columns.get(key).cards, col);
     updateColumns();
-    refreshDrawer();
+    if (!skipDrawer) refreshDrawer();
   }
 
   function resetBoard() {
@@ -1052,6 +1058,122 @@ textarea.input.comment-input { min-height: 72px; }
     if (ok) el.drawerClose.focus(); // успех: фокус остаётся в drawer (§8.3)
     else if (box.isConnected) box.focus();
   }
+  function parseBlockedByInput(value) {
+    const text = value.trim();
+    if (!text) return [];
+    const parts = text.split(/[\s,]+/).filter(Boolean);
+    if (parts.some((part) => !/^\d+$/.test(part) || !Number.isSafeInteger(Number(part)))) {
+      throw new Error('blocked_by: укажите числовые id через запятую');
+    }
+    return parts.map(Number);
+  }
+
+  function invalidateEditSession() {
+    editingTaskId = null;
+    editSessionGeneration += 1;
+  }
+
+  function editForm(t, session) {
+    const subject = h('input', { class: 'input', id: 'edit-subject', type: 'text', autocomplete: 'off' });
+    const description = h('textarea', { class: 'input', id: 'edit-description' });
+    const priority = h('select', { class: 'input', id: 'edit-priority' });
+    const owner = h('input', { class: 'input', id: 'edit-owner', type: 'text', autocomplete: 'off' });
+    const blocked_by_input = h('input', { class: 'input', id: 'edit-blocked-by', type: 'text', autocomplete: 'off' });
+    const submit = h('button', { type: 'submit', class: 'btn btn-primary', id: 'edit-submit', text: 'Сохранить' });
+    const cancel = h('button', { type: 'button', class: 'btn btn-quiet', id: 'edit-cancel', text: 'Отмена' });
+    const error = h('p', { class: 'form-error', id: 'edit-error', role: 'alert', hidden: true });
+    subject.value = t.subject;
+    description.value = t.description || '';
+    owner.value = t.owner || '';
+    blocked_by_input.value = Array.isArray(t.blocked_by) ? t.blocked_by.join(', ') : '';
+    for (const key of ['low', 'medium', 'high', 'critical']) {
+      priority.append(h('option', { value: key, selected: key === priorityInfo(t).key, text: key }));
+    }
+    const controls = [subject, description, priority, owner, blocked_by_input, submit, cancel];
+    let saving = false;
+    function syncSubmit() {
+      const empty = subject.value.trim() === '';
+      submit.disabled = saving || empty;
+      if (empty) submit.title = 'Заполните название';
+      else submit.removeAttribute('title');
+    }
+    subject.addEventListener('input', syncSubmit);
+    cancel.addEventListener('click', () => {
+      const current = state.byId.get(t.id);
+      invalidateEditSession();
+      if (current) renderDrawer(current);
+      el.drawerEdit.focus();
+    });
+    const form = h('form', { id: 'edit-form' },
+      h('div', { class: 'field' }, h('label', { class: 'field-label', for: 'edit-subject', text: 'Название' }), subject),
+      h('div', { class: 'field' }, h('label', { class: 'field-label', for: 'edit-description', text: 'Описание' }), description),
+      h('div', { class: 'field' }, h('label', { class: 'field-label', for: 'edit-priority', text: 'Приоритет' }), priority),
+      h('div', { class: 'field' }, h('label', { class: 'field-label', for: 'edit-owner', text: 'Исполнитель' }), owner),
+      h('div', { class: 'field' }, h('label', { class: 'field-label', for: 'edit-blocked-by', text: 'Ждёт (id через запятую)' }), blocked_by_input),
+      h('div', { class: 'form-footer' }, submit, cancel),
+      error);
+    form.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      if (saving || subject.value.trim() === '') return;
+      let blocked_by_ids;
+      try {
+        blocked_by_ids = parseBlockedByInput(blocked_by_input.value);
+      } catch (e) {
+        showFieldError(error, e);
+        blocked_by_input.focus();
+        return;
+      }
+      const project = state.project;
+      const generation = boardGeneration;
+      saving = true;
+      hideFieldError(error);
+      for (const control of controls) control.disabled = true;
+      submit.setAttribute('aria-busy', 'true');
+      try {
+        const updated = await postJson('/api/tasks/' + t.id + '/edit?project=' + encodeURIComponent(project), {
+          subject: subject.value.trim(),
+          description: description.value,
+          priority: priority.value,
+          owner: owner.value.trim() || null,
+          blocked_by: blocked_by_ids,
+        });
+        if (generation !== boardGeneration || project !== state.project) return;
+        const activeEdit = editSessionGeneration === session && editingTaskId === t.id
+          && !el.drawerRoot.hidden && drawerStack[drawerStack.length - 1] === t.id;
+        syncTasks(state.tasks.map((task) => task.id === t.id ? updated : task), true, !activeEdit);
+        schedule(0);
+        if (!activeEdit) return;
+        editingTaskId = null;
+        renderDrawer(updated);
+        el.drawerClose.focus();
+      } catch (e) {
+        if (generation !== boardGeneration || project !== state.project
+          || editSessionGeneration !== session) return;
+        showFieldError(error, e);
+      } finally {
+        saving = false;
+        submit.removeAttribute('aria-busy');
+        if (form.isConnected && editSessionGeneration === session) {
+          for (const control of controls) control.disabled = false;
+          syncSubmit();
+          if (!el.drawerRoot.hidden && editingTaskId === t.id) submit.focus();
+        }
+      }
+    });
+    syncSubmit();
+    return form;
+  }
+
+  function startEdit(id) {
+    const t = state.byId.get(id);
+    if (!t) return;
+    editSessionGeneration += 1;
+    editingTaskId = id;
+    renderDrawer(t);
+    const subject = $('edit-subject');
+    if (subject) subject.focus();
+  }
+
   // §13/#35: поле «Статус» в drawer (7 значений, кроме deleted).
   function statusField(t) {
     const select = h('select', { class: 'input', 'aria-label': 'Статус задачи #' + t.id });
@@ -1120,6 +1242,7 @@ textarea.input.comment-input { min-height: 72px; }
   }
   function renderDrawerWithTransfer(t) {
     el.drawerTitle.textContent = 'Таска #' + t.id;
+    el.drawerEdit.hidden = false;
     const prio = priorityInfo(t);
     el.drawerBody.replaceChildren(
       h('div', { class: 'drawer-meta' },
@@ -1318,12 +1441,19 @@ textarea.input.comment-input { min-height: 72px; }
   }
   function renderDrawer(t) {
     el.drawerTitle.textContent = 'Таска #' + t.id;
+    el.drawerEdit.hidden = editingTaskId === t.id;
     const prio = priorityInfo(t);
+    const meta = h('div', { class: 'drawer-meta' },
+      h('span', { class: 'mono', text: '#' + t.id }),
+      h('span', { class: 'drawer-status' }, h('span', { class: 'dot ' + statusDot(t), 'aria-hidden': 'true' }), statusLabel(t)),
+      h('span', { class: 'card-priority' + (prio.key === 'critical' ? ' is-critical' : ''), text: prio.key }));
+    if (editingTaskId === t.id) {
+      el.drawerBody.replaceChildren(meta, editForm(t, editSessionGeneration));
+      drawerSnap = drawerSnapshot(t.id);
+      return;
+    }
     el.drawerBody.replaceChildren(
-      h('div', { class: 'drawer-meta' },
-        h('span', { class: 'mono', text: '#' + t.id }),
-        h('span', { class: 'drawer-status' }, h('span', { class: 'dot ' + statusDot(t), 'aria-hidden': 'true' }), statusLabel(t)),
-        h('span', { class: 'card-priority' + (prio.key === 'critical' ? ' is-critical' : ''), text: prio.key })),
+      meta,
       h('h3', { class: 'drawer-subject', text: t.subject }),
       field('Исполнитель', t.owner ? h('span', { text: t.owner }) : h('span', { class: 'chip-none', text: 'не назначен' })),
       statusField(t),
@@ -1350,6 +1480,7 @@ textarea.input.comment-input { min-height: 72px; }
     // Форма и drawer взаимоисключащи (§8.2).
     closeForm();
     pendingTransferForStatus = null; // clear any pending transfer state
+    invalidateEditSession();
     if (drawerStack.length === 0) {
       const entry = cards.get(id);
       // v0.4 (§4.1): фокус возвращается на subject-кнопку карточки (origin).
@@ -1369,6 +1500,7 @@ textarea.input.comment-input { min-height: 72px; }
     drawerReturnFocus = null;
     drawerSnap = null;
     pendingTransferForStatus = null;
+    invalidateEditSession();
     markOpen(null);
     if (!wasOpen) return;
     if (returnTo && returnTo.isConnected) { returnTo.focus(); return; }
@@ -1382,6 +1514,7 @@ textarea.input.comment-input { min-height: 72px; }
       const id = drawerStack[drawerStack.length - 1];
       const t = state.byId.get(id);
       if (t) {
+        invalidateEditSession();
         renderDrawer(t);
         markOpen(id);
         el.drawerClose.focus();
@@ -1395,6 +1528,7 @@ textarea.input.comment-input { min-height: 72px; }
     while (drawerStack.length && !state.byId.has(drawerStack[drawerStack.length - 1])) drawerStack.pop();
     if (!drawerStack.length) { closeDrawer(); return; }
     const id = drawerStack[drawerStack.length - 1];
+    if (editingTaskId === id) { markOpen(id); return; }
     // Данные таски не менялись — не перерисовываем: polling не должен сбрасывать
     // ввод в блоке передачи (§8.3) и уводить фокус из drawerBody.
     const snap = drawerSnapshot(id);
@@ -1491,13 +1625,17 @@ textarea.input.comment-input { min-height: 72px; }
   el.selectorBtn.addEventListener('blur', () => { setTimeout(() => { if (!el.selector.contains(document.activeElement)) closeSelector(); }, 0); });
 
   el.drawerClose.addEventListener('click', closeDrawer);
+  el.drawerEdit.addEventListener('click', () => {
+    const id = drawerStack[drawerStack.length - 1];
+    if (id !== undefined) startEdit(id);
+  });
   el.drawerBackdrop.addEventListener('click', closeDrawer);
   el.drawerRoot.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') { e.preventDefault(); goBack(); return; }
     if (e.key !== 'Tab') return;
     // В drawer v0.4 есть поля ввода (§8.3, §8.4) — trap держит и их; select/textarea нужны
     // ленте комментариев и блоку передачи (#65/D4), иначе Tab глотается на единственном «×».
-    const focusables = el.drawerRoot.querySelectorAll('button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled])');
+    const focusables = el.drawerRoot.querySelectorAll('button:not([disabled]):not([hidden]), input:not([disabled]), select:not([disabled]), textarea:not([disabled])');
     if (!focusables.length) return;
     const first = focusables[0];
     const last = focusables[focusables.length - 1];
