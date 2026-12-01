@@ -1,0 +1,42 @@
+{
+  "project": "bar",
+  "next_id": 3,
+  "tasks": [
+    {
+      "id": 1,
+      "project": "bar",
+      "subject": "Исследовать проект bar и актуализировать документацию",
+      "description": "Цель: исследование кодовой базы B:\\code\\bar и актуализация документации. Объект: Python-проект (app, docs, Makefile, docker-compose, .gitlab-ci.yml), коммиты в нотации CAP-NNN. Шаги: 1) изучить README.md, docs, pyproject.toml, Makefile, структуру app и последние 20 коммитов; 2) сопоставить фактическое состояние проекта с документацией, найти устаревшее и пробелы; 3) обновить существующие доки или дополнить обзорным документом в docs (архитектура, стек, команды запуска, текущий статус). Ограничения: НЕ читать .env и .env.stand (креды); НЕ менять код; в B:\\code\\bar никаких git-операций (commit, add, checkout) — только правки docs; UTF-8. Результат: актуализированные doc-файлы в B:\\code\\bar\\docs и закрытая таска с result-описанием.",
+      "result": "Актуализированы 5 док-файлов в B:\\code\\bar (код не менялся, git-операций не было — правки в рабочем дереве, пользователь коммитит сам). 1) README.md: статус переписан (CAP-001…036 кроме 007, 2067 тестов / 98.14% на 2026-10-31, CAP-037 planned); «Структура» заменена фактической (6 доменных приложений + backoffice, приложения kds нет); таблица документации дополнена (api_contracts, usecases, ui_principles, manage_ui_brief, capabilities, 99_cross_cutting, manual, project_structure); таблица команд дополнена (format-check, slots с оговоркой «область core+utils», up/down/logs, seed_demo, close_stale_venue_shifts). 2) docs/architecture.md: снят заголовок «кода нет, всё Planned»; таблица стека приведена к pyproject (убраны OpenTelemetry и django-silk — их нет в зависимостях, и msgspec — не используется; добавлены django-storages[s3], segno, pillow, simplejwt, cors); решение по QR зафиксировано (segno); таблица «Статусы крупных блоков» переписана как Implemented с указанием фактических границ (оплата без эквайринга, .gitlab-ci.yml — Stub). 3) docs/project_structure.md: переписан полностью — раскладка репозитория, core/ по файлам, доменные приложения с реальными классами моделей (venues/menu/tables/orders/staff/backoffice; VenueShift живёт в staff), структура доменного приложения, ответственность каталогов, санкционированные исключения, наборы тестов, закрытые вопросы плана (kds, гостевые сессии, humanize). 4) docs/tasks.md: сводка в шапке приведена к хвосту файла (2067 тестов, 98.14%, P0 закрыт, фаза 5), Обновлено 2026-12-01. 5) docs/bootstrap.md: в индекс чтения добавлены manual/ и 99_cross_cutting/testing.md + browser_harness.md. Проверка: git status — изменены только README.md и 4 файла docs; UTF-8 без мохнатых символов; .env и .env.stand не открывались.",
+      "status": "completed",
+      "work_type": "general",
+      "priority": "high",
+      "human_accepted": false,
+      "owner": "manager",
+      "claimed_by": null,
+      "claimed_at": null,
+      "lease_until": null,
+      "blocked_by": [],
+      "created_at": "2026-12-01T15:42:51Z",
+      "updated_at": "2026-12-01T15:49:57Z"
+    },
+    {
+      "id": 2,
+      "project": "bar",
+      "subject": "Обновить меню на стенде по фото",
+      "description": "Цель: наполнить меню на стенде содержимым с 5 фотографий. Источник: B:\\code\\bar\\photo_2026-09-22_22-19-35.jpg плюс 4 фото с тем же префиксом (45, 49, 53, 57). Ограничение среды: агенты НЕ видят изображения, выдумывать содержимое фото ЗАПРЕЩЕНО. Проверенный маршрут извлечения: Windows OCR, скрипт C:\\Users\\109\\.qwen\\scripts\\ocr_photo.ps1, вызов: powershell -NoProfile -ExecutionPolicy Bypass -File скрипт -ImagePath фото.jpg -OutPath out.txt (лидер проверил, язык ru). Стенд: docker-compose-stand.yml, Makefile (up, down, ps, migrate, superuser); контейнеры сейчас не запущены — подними нужный стек. Механизм обновления меню на твоё усмотрение: изучи app\\menu, seed_demo, админку backoffice, Django shell; главное — позиции и объёмы меню на стенде соответствуют извлечённому тексту. Проверка: меню доступно на стенде (API или админка). Ограничения: НЕ открывать .env и .env.stand (docker compose читает их сам — это допустимо); git-операции записи в B:\\code\\bar запрещены, правки остаются в рабочем дереве; править код и скрипты при необходимости можно. Делегирование: если задача распадается на части — заведи подзадачи в taskcraft (owner — конкретный агент, полное описание) и запусти исполнителей вложенными агентами (developer, tester); если вложенный запуск невозможен — перечисли готовые подзадачи в отчёте лидеру. Результат: меню на стенде обновлено, result описывает чем наполнено и как проверено.",
+      "result": "Меню на стенде наполнено содержимым 5 фото (OCR, без домыслов). Извлечение: Windows OCR через C:\\Users\\109\\.qwen\\scripts\\ocr_photo.ps1 (ru) -> B:\\code\\bar\\ocr\\photo-35/45/49/53/57.txt, 5068 символов. Структурирование: B:\\code\\bar\\ocr\\menu_ndjson.txt (76 записей: категория, станция, название, цена, порция, состав). Загрузчик: app\\menu\\management\\commands\\seed_menu_ocr.py — update_or_create по venue slug lenina, станции bar/kitchen, посторонние категории деактивируются. Стенд: docker compose -f docker-compose-local.yml up -d (миграции применились, seed_demo выполнен: Бар на Ленина, станции, персонал). Внимание: образ minio/minio недоступен в реестрах (pull denied), S3 заменён на bitnamilegacy/minio через временный override вне репозитория (C:\\Users\\109\\AppData\\Local\\Temp\\bar-stand-override.yml), бакет создан через mc; compose-файлы проекта не менялись. Меню (12 категорий, 76 позиций): бар 61 — БЕЗАЛКО ЛИМОНАДЫ 6, КОФЕ 5, ЧАЙ 5, КОКТЕЙЛИ 22, ИЗИ-МИКСЫ 6, ГОРЯЧИЕ НАПИТКИ 3, ШОТЫ 6, ПИВО НА КРАНЕ 8; кухня 15 — БУРГЕРЫ 3, ПИЦЦА 3, САЛАТЫ 2, ЗАКУСКИ 7. Проверка: http://localhost:8000/health -> 200; гостевое меню столика 12 (API /api/v1/t/k5UC-6ffif9CUrL0iiGEXQ) вернуло 76 позиций, сверка с OCR-источником: missing 0, extra 0, расхождений цен 0; docker compose ps — postgres/redis/minio/web healthy. Риски: (1) цены лимонадов в OCR не отделимы от объёмов «250 450 мл» — выставлены 0.00, нужна ручная правка; (2) у пива 8 цен и 7 объёмов — цена КВАС (250) сопоставлена по порядку; (3) в блоке изи-миксов и горячих порядок «цена-объём» восстановлен по последовательности OCR, у ВИСКИ-КОЛА/ДЖИН-ТОНИК/КУБА ЛИБРЕ/ЕГОР объём не распознан; (4) описание МЕКСИКАНСКИЙ ЛАГЕР в OCR обрезано. Git-операций записи не было, .env/.env.stand не открывались, изменения только в рабочем дереве (app/menu/management/, ocr/). Вложенный спавн исполнителей в этой сессии недоступен — работу выполнил менеджер сам, подзадачи не заводились.",
+      "status": "completed",
+      "work_type": "general",
+      "priority": "high",
+      "human_accepted": false,
+      "owner": "manager",
+      "claimed_by": null,
+      "claimed_at": null,
+      "lease_until": null,
+      "blocked_by": [],
+      "created_at": "2026-12-01T15:57:41Z",
+      "updated_at": "2026-12-01T16:10:12Z"
+    }
+  ]
+}

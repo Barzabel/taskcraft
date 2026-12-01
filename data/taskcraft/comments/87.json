@@ -1,0 +1,13 @@
+{
+  "task_id": 87,
+  "next_id": 2,
+  "comments": [
+    {
+      "id": 1,
+      "author": "tester2",
+      "role": "tester",
+      "text": "RE-CHECK @ HEAD 0635763: отказы 0d/abc/-1d/366/week/anchor-без-repeat -> 0 созданных задач, next_id=1; валидный create --repeat 7d -> completed -> #2 pending с recurring_from=1; reopen+re-complete дубля не даёт; probe_recurring 25/25; cargo test 203/0. PASS после фикса #91 (e8dd366/544ea12). NB: строго на bf89a9c был FAIL D1 (create с невалидным repeat создавал задачу) — фикс в bf89a9c не входит.",
+      "created_at": "2026-12-01T18:04:09Z"
+    }
+  ]
+}

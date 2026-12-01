@@ -1,0 +1,20 @@
+{
+  "task_id": 1,
+  "next_id": 3,
+  "comments": [
+    {
+      "id": 1,
+      "author": "manager",
+      "role": "manager",
+      "text": "взял в работу: изучаю README/docs/pyproject/Makefile/app и историю коммитов, затем актуализирую docs",
+      "created_at": "2026-12-01T15:44:20Z"
+    },
+    {
+      "id": 2,
+      "author": "manager",
+      "role": "manager",
+      "text": "исследование закончено: документация проекта богатая и свежая (tasks/todos/capabilities до 2026-10-31), но корневые README/docs/architecture/project_structure описывали проект дореализационного этапа («каталогов нет», «всё Planned», «549 тестов», app kds). Актуализирую эти файлы; новые обзорные документы не создаю — дублировать нечего.",
+      "created_at": "2026-12-01T15:49:32Z"
+    }
+  ]
+}

@@ -1,0 +1,13 @@
+{
+  "task_id": 86,
+  "next_id": 2,
+  "comments": [
+    {
+      "id": 1,
+      "author": "tester2",
+      "role": "tester",
+      "text": "RE-CHECK @ HEAD 06357632cd8790d4a926fbd979804182ad01780f (сборка TEMP tc-t86b-target): cargo test --release 203 passed/0 failed; probe_attachments 26/26; probe_ui 200/200; probe_mcp OK. MCP task_get: 5 вложений, path и text_extract_path абсолютные, инлайн 27 симв. и 4000+truncated, sha256 всех == hashlib файлов; UI route 200 image/png + nosniff, traversal 404, на доске есть Вложения и Текст (обрезан). Вердикт PASS подтверждён. Первичная приёмка была на bf89a9c4e06f.",
+      "created_at": "2026-12-01T18:04:09Z"
+    }
+  ]
+}

@@ -1,0 +1,101 @@
+{
+  "project": "taskcraft",
+  "agents": [
+    {
+      "agent_id": "analyst",
+      "session_id": "52f56b19-8a78-46ce-b43e-210cf4f5dbc0",
+      "roles": [
+        "analyst"
+      ],
+      "capabilities": [],
+      "state": "active",
+      "registered_at": "2026-12-01T16:33:03Z",
+      "last_seen_at": "2026-12-01T16:33:03Z",
+      "registration_expires_at": "2026-12-02T16:33:03Z"
+    },
+    {
+      "agent_id": "analyst2",
+      "session_id": "7d458a8b-70a7-4d99-a6a1-554954216f81",
+      "roles": [
+        "analyst"
+      ],
+      "capabilities": [],
+      "state": "active",
+      "registered_at": "2026-12-01T17:02:04Z",
+      "last_seen_at": "2026-12-01T17:02:04Z",
+      "registration_expires_at": "2026-12-02T17:02:04Z"
+    },
+    {
+      "agent_id": "designer",
+      "session_id": "6bd0e9c6-c44e-462b-ad26-df1a6ac223cd",
+      "roles": [
+        "designer"
+      ],
+      "capabilities": [],
+      "state": "active",
+      "registered_at": "2026-12-01T16:33:03Z",
+      "last_seen_at": "2026-12-01T16:33:03Z",
+      "registration_expires_at": "2026-12-02T16:33:03Z"
+    },
+    {
+      "agent_id": "designer2",
+      "session_id": "81cb5c78-a36e-4f0c-ab3f-e3755db300ff",
+      "roles": [
+        "designer"
+      ],
+      "capabilities": [],
+      "state": "active",
+      "registered_at": "2026-12-01T16:53:06Z",
+      "last_seen_at": "2026-12-01T16:53:06Z",
+      "registration_expires_at": "2026-12-02T16:53:06Z"
+    },
+    {
+      "agent_id": "developer",
+      "session_id": "ead1926f-169a-4d76-963f-274a91dd09d3",
+      "roles": [
+        "developer"
+      ],
+      "capabilities": [],
+      "state": "active",
+      "registered_at": "2026-12-01T16:33:03Z",
+      "last_seen_at": "2026-12-01T16:33:03Z",
+      "registration_expires_at": "2026-12-02T16:33:03Z"
+    },
+    {
+      "agent_id": "manager",
+      "session_id": "a0214415-f2e4-41ff-a4ff-be025e05d412",
+      "roles": [
+        "manager"
+      ],
+      "capabilities": [],
+      "state": "active",
+      "registered_at": "2026-12-01T16:33:03Z",
+      "last_seen_at": "2026-12-01T16:33:03Z",
+      "registration_expires_at": "2026-12-02T16:33:03Z"
+    },
+    {
+      "agent_id": "tester",
+      "session_id": "05fafe61-3070-407f-ab74-c162bf733942",
+      "roles": [
+        "tester"
+      ],
+      "capabilities": [],
+      "state": "active",
+      "registered_at": "2026-12-01T16:33:03Z",
+      "last_seen_at": "2026-12-01T16:33:03Z",
+      "registration_expires_at": "2026-12-02T16:33:03Z"
+    },
+    {
+      "agent_id": "tester2",
+      "session_id": "78e0996b-7202-44fd-99c1-39fa96e8f009",
+      "roles": [
+        "tester"
+      ],
+      "capabilities": [],
+      "state": "active",
+      "registered_at": "2026-12-01T17:36:09Z",
+      "last_seen_at": "2026-12-01T17:36:09Z",
+      "registration_expires_at": "2026-12-02T17:36:09Z"
+    }
+  ]
+}
