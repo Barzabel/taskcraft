@@ -42,7 +42,7 @@ data/<project>/
 
 The project page is available through **О проекте** in the board. A human edits its description, absolute HTTP(S) links and `ABOUT.md` through the UI; an agent reads it with `project_get` and can edit it with `project_update` only when `role="manager"`. Actual changes record `author` and server-side `updated_at`; legacy projects need no migration. This editable state is separate from the append-only journal.
 
-**Task fields (key order is part of the file format):** `id`, `project`, `subject`, `description`, `result`, `attachments` (light records of attached files, `[]` by default), `status`, `work_type` (`general|analysis|design|development|testing|coordination|acceptance`, default `general`), `priority` (`low|medium|high|critical`, default `medium`), `human_accepted` (bool, default `false`), `owner` (nullable), `claimed_by`, `claimed_at`, `lease_until`, `blocked_by` (stored), `created_at`, `updated_at`. Responses add computed `blocks` and the attachment read view. Fields introduced in later versions carry `#[serde(default)]`, so older files keep reading cleanly. There is no separately editable `required_role`: the role mapping is derived from `work_type`.
+**Task fields (key order is part of the file format):** `id`, `project`, `subject`, `description`, `result`, `attachments` (light records of attached files, `[]` by default), `status`, `work_type` (`general|analysis|design|development|testing|coordination|acceptance`, default `general`), `priority` (`low|medium|high|critical`, default `medium`), `human_accepted` (bool, default `false`), `owner` (nullable), `claimed_by`, `claimed_at`, `lease_until`, `repeat` (recurrence rule or `null`), `recurring_from` (id of the completed instance this one was generated from), `blocked_by` (stored), `created_at`, `updated_at`. Responses add computed `blocks` and the attachment read view. Fields introduced in later versions carry `#[serde(default)]`, so older files keep reading cleanly. There is no separately editable `required_role`: the role mapping is derived from `work_type`.
 
 **Statuses:** `backlog → refinement → pending → in_progress → testing → blocked → completed`, plus hidden `deleted` (visible via `task_get` or explicit filter). Ids are sequential per project and never reused.
 
@@ -53,9 +53,9 @@ The project page is available through **О проекте** in the board. A huma
 ```sh
 taskcraft-cli project list
 taskcraft-cli project create <name>
-taskcraft-cli task create [<project>] <subject> [--status <st>] [--work-type <type>] [--priority <p>] [--description <text>] [--owner <name>] [--blocked-by <id,id>]
-taskcraft-cli task update [<project>] <id> [--subject ...] [--description ...] [--status ...] [--work-type <type>] [--priority ...] [--owner ...] [--blocked-by ...]
-taskcraft-cli task list [<project>] [--status <st>] [--priority <p>] [--owner <name>] [--markdown]
+taskcraft-cli task create [<project>] <subject> [--status <st>] [--work-type <type>] [--priority <p>] [--description <text>] [--owner <name>] [--blocked-by <id,id>] [--repeat <days>d|off] [--repeat-anchor completion|scheduled]
+taskcraft-cli task update [<project>] <id> [--subject ...] [--description ...] [--status ...] [--work-type <type>] [--priority ...] [--owner ...] [--blocked-by ...] [--repeat <days>d|off] [--repeat-anchor completion|scheduled]
+taskcraft-cli task list [<project>] [--status <st>] [--priority <p>] [--owner <name>] [--recurring] [--markdown]
 taskcraft-cli task get [<project>] <id>
 taskcraft-cli task export [<project>] --markdown [--status <st> ...]
 taskcraft-cli task import [<project>] <file|-> [--status <st>] [--work-type <type>] [--owner <name>] [--author <name>] [--dry-run] [--no-skip-duplicates]
@@ -228,6 +228,36 @@ collapsible block, served by `GET /attachments/<task_id>/<name>?project=<p>`; on
 are reachable, everything else (including `..` traversal) answers 404. No new MCP tool is added —
 the tool count stays 23.
 
+### Recurring tasks: `repeat` and the spawned instance (#80)
+
+`repeat` turns a task into a routine (weekly audit, daily backup, regular re-check). There is no
+daemon and no cron: the next instance is generated **event-driven**, exactly when the current one
+reaches `completed`.
+
+```sh
+taskcraft-cli task create ops "weekly log audit" --repeat 7d
+taskcraft-cli task list ops --recurring              # only recurring tasks, marked [repeat 7d]
+taskcraft-cli task update ops 12 --status completed  # spawns #13 in the same atomic write
+taskcraft-cli task update ops 13 --repeat off        # pause the routine
+```
+
+The rule is `{ interval_days: 1..365, anchor: completion|scheduled }`; `--repeat 7` and
+`--repeat 1 day` mean the same as `7d`, `off`/`none` clears it, `--repeat-anchor` needs
+`--repeat`. `--repeat` on `task update` is applied before the status change, so
+`--repeat 7d --status completed` closes the cycle with the new rule.
+
+The spawned instance copies `subject`, `description`, `owner`, `work_type`, `priority` and
+`repeat`; it starts `pending` and unclaimed with an empty `result`, no attachment records and
+`recurring_from` pointing at the closed instance. `blocked_by` is deliberately **not** copied —
+those ids belong to the previous cycle and would block the new instance forever. The closed cycle
+keeps its own result, comments, attachments and journal lines, and one journal entry records the
+generation. Closing again after a reopen never duplicates the instance: an existing
+`recurring_from == <closed id>` (in any status) suppresses a second spawn.
+
+MCP adds no tool (still 23) — `task_get`/`task_list` return `repeat` and `recurring_from` as part
+of the task shape; MCP `task_get` is the read path an agent uses to see that a task is a routine.
+
+
 
 ## MCP server
 
@@ -312,6 +342,7 @@ python scripts/probe_mcp.py      # MCP stdio end-to-end probe → PROBE OK
 python scripts/probe_parallel.py # concurrent writers: 2 processes × 5 creates × 10 rounds → PARALLEL OK
 python scripts/probe_ui.py       # board HTTP contract + human write actions → UI PROBE OK
 python scripts/probe_attachments.py # attachments: CLI + MCP task_get + preview route → PROBE ATTACHMENTS OK
+python scripts/probe_recurring.py   # repeat + spawned instance + reopen safety → PROBE RECURRING OK
 python scripts/probe_bus_agent.py# bus agent POC: 2 agents × task_wait/claim/complete → BUS AGENT POC OK
 ```
 

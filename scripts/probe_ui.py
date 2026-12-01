@@ -42,6 +42,8 @@ TASK_KEYS = {
     "claimed_by", "claimed_at", "lease_until",
     # #79 вложения: read-view (path + inline text_extract), у задачи без файлов = []
     "attachments",
+    # #80 периодические: правило повтора и ссылка на закрытый цикл (null у обычных задач)
+    "repeat", "recurring_from",
 }
 RES_TEXT = "Итог: строка 1\nстрока 2"
 # §11: точные тексты security-ошибок (assert'ы на полное равенство)

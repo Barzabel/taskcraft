@@ -186,6 +186,12 @@ enum TaskCmd {
         /// Comma-separated task ids, e.g. 1,2
         #[arg(long)]
         blocked_by: Option<String>,
+        /// Recurrence (#80): <days>d (1..365) or off; completing the task spawns the next one
+        #[arg(long)]
+        repeat: Option<String>,
+        /// What the interval counts from: completion (default) | scheduled
+        #[arg(long)]
+        repeat_anchor: Option<String>,
     },
     /// Update a task (absent flags = unchanged; --owner "" unassigns).
     Update {
@@ -213,6 +219,12 @@ enum TaskCmd {
         /// Comma-separated task ids; empty string clears the list
         #[arg(long)]
         blocked_by: Option<String>,
+        /// Recurrence (#80): <days>d (1..365) sets it, off clears it
+        #[arg(long)]
+        repeat: Option<String>,
+        /// What the interval counts from: completion (default) | scheduled
+        #[arg(long)]
+        repeat_anchor: Option<String>,
     },
     /// List tasks (deleted hidden unless --status deleted).
     List {
@@ -224,6 +236,9 @@ enum TaskCmd {
         /// Filter: low | medium | high | critical
         #[arg(long)]
         priority: Option<String>,
+        /// Show only recurring tasks (#80)
+        #[arg(long)]
+        recurring: bool,
         /// Print a Markdown checklist (§8) instead of the short list
         #[arg(long)]
         markdown: bool,
@@ -441,6 +456,33 @@ enum JournalCmd {
     },
 }
 
+/// `--repeat` / `--repeat-anchor` (#80): `None` = flag absent (rule untouched); `Some(rule)`
+/// with `rule = None` = `off` (clear the rule, no longer recurring).
+fn repeat_rule(
+    repeat: Option<&str>,
+    anchor: Option<&str>,
+) -> anyhow::Result<Option<Option<store::Repeat>>> {
+    let Some(raw) = repeat else {
+        if anchor.is_some() {
+            return Err(anyhow::anyhow!("--repeat-anchor requires --repeat"));
+        }
+        return Ok(None);
+    };
+    let mut rule = store::parse_repeat_arg(raw)?;
+    match rule.as_mut() {
+        Some(rule) => {
+            if let Some(anchor) = anchor {
+                rule.anchor = store::parse_repeat_anchor(anchor)?;
+            }
+        }
+        None if anchor.is_some() => {
+            return Err(anyhow::anyhow!("--repeat-anchor requires --repeat <days>d"));
+        }
+        None => {}
+    }
+    Ok(Some(rule))
+}
+
 fn parse_blocked_by(s: &str) -> anyhow::Result<Vec<u64>> {
     s.split(',')
         .map(str::trim)
@@ -459,9 +501,15 @@ fn print_task_short(v: &TaskView) {
         .as_deref()
         .map(|o| format!(" (owner: {o})"))
         .unwrap_or_default();
+    // #80: recurring tasks are marked in the short list.
+    let repeat = v
+        .task
+        .repeat
+        .map(|r| format!(" [repeat {}d]", r.interval_days))
+        .unwrap_or_default();
     println!(
-        "#{} [{}] {}{}",
-        v.task.id, v.task.status, v.task.subject, owner
+        "#{} [{}] {}{}{}",
+        v.task.id, v.task.status, v.task.subject, owner, repeat
     );
 }
 
@@ -524,6 +572,17 @@ fn format_task_full(v: &TaskView) -> String {
         let _ = writeln!(out, "  work_type: {}", t.work_type);
     }
     let _ = writeln!(out, "  human_accepted: {}", t.human_accepted);
+    // #80: schedule lines appear only when set, so legacy output stays unchanged.
+    if let Some(rule) = t.repeat {
+        let _ = writeln!(
+            out,
+            "  repeat: {}d (anchor {})",
+            rule.interval_days, rule.anchor
+        );
+    }
+    if let Some(source) = t.recurring_from {
+        let _ = writeln!(out, "  recurring_from: #{source}");
+    }
     // v0.5 claim fields (§12.1): printed ONLY when the task is claimed, so the output for
     // unclaimed tasks stays byte-identical to the pre-v0.5 CLI contract.
     if let Some(claimer) = &t.claimed_by {
@@ -876,9 +935,11 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
                 description,
                 owner,
                 blocked_by,
+                repeat,
+                repeat_anchor,
             } => {
                 let blocked_by = blocked_by.as_deref().map(parse_blocked_by).transpose()?;
-                let v = store.task_create_with_work_type(
+                let mut v = store.task_create_with_work_type(
                     project
                         .as_deref()
                         .expect("project resolved before dispatch"),
@@ -892,6 +953,15 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
                     blocked_by,
                     work_type.as_deref(),
                 )?;
+                if let Some(rule) = repeat_rule(repeat.as_deref(), repeat_anchor.as_deref())? {
+                    v = store.task_set_repeat(
+                        project
+                            .as_deref()
+                            .expect("project resolved before dispatch"),
+                        v.task.id,
+                        rule,
+                    )?;
+                }
                 print_task_full(&v);
             }
             TaskCmd::Update {
@@ -905,14 +975,24 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
                 priority,
                 owner,
                 blocked_by,
+                repeat,
+                repeat_anchor,
             } => {
                 // --owner "" unassigns; absent flag leaves owner unchanged.
                 let owner = owner.map(|o| if o.is_empty() { None } else { Some(o) });
                 let blocked_by = blocked_by.as_deref().map(parse_blocked_by).transpose()?;
+                let project_name = project
+                    .as_deref()
+                    .expect("project resolved before dispatch")
+                    .to_string();
+                let task_id = id.expect("id normalized before dispatch");
+                // #80: the rule is applied BEFORE the status change, so a command that sets
+                // `--repeat 7d --status completed` closes a recurring cycle with the new rule.
+                if let Some(rule) = repeat_rule(repeat.as_deref(), repeat_anchor.as_deref())? {
+                    store.task_set_repeat(&project_name, task_id, rule)?;
+                }
                 let v = store.task_update_with_work_type(
-                    project
-                        .as_deref()
-                        .expect("project resolved before dispatch"),
+                    &project_name,
                     id.expect("id normalized before dispatch"),
                     subject.as_deref(),
                     description.as_deref(),
@@ -930,9 +1010,10 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
                 status,
                 owner,
                 priority,
+                recurring,
                 markdown,
             } => {
-                let views = store.task_list(
+                let mut views = store.task_list(
                     project
                         .as_deref()
                         .expect("project resolved before dispatch"),
@@ -940,6 +1021,10 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
                     owner.as_deref(),
                     priority.as_deref(),
                 )?;
+                // #80: `--recurring` narrows the list to tasks that will spawn the next instance.
+                if recurring {
+                    views.retain(|v| v.task.repeat.is_some());
+                }
                 if markdown {
                     print!(
                         "{}",
@@ -1415,6 +1500,8 @@ mod tests {
                 claimed_at: None,
                 workflow: None,
                 lease_until: None,
+                repeat: None,
+                recurring_from: None,
                 blocked_by: vec![],
                 created_at: "2026-11-29T12:00:00Z".into(),
                 updated_at: "2026-11-29T12:00:00Z".into(),
