@@ -20,7 +20,7 @@ mod workflow;
 pub use workflow::{Report, Worker, Workflow, WorkflowAction};
 
 pub const ALLOWED_STATUSES: &str =
-    "backlog, refinement, pending, in_progress, testing, blocked, completed, deleted";
+    "backlog, refinement, pending, in_progress, review, testing, blocked, completed, deleted";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -29,6 +29,8 @@ pub enum Status {
     Refinement,
     Pending,
     InProgress,
+    /// #85: review stage after development, orthogonal to the verified workflow.
+    Review,
     Testing,
     Blocked,
     Completed,
@@ -42,6 +44,7 @@ impl Status {
             Status::Refinement => "refinement",
             Status::Pending => "pending",
             Status::InProgress => "in_progress",
+            Status::Review => "review",
             Status::Testing => "testing",
             Status::Blocked => "blocked",
             Status::Completed => "completed",
@@ -55,6 +58,7 @@ impl Status {
             "refinement" => Ok(Status::Refinement),
             "pending" => Ok(Status::Pending),
             "in_progress" => Ok(Status::InProgress),
+            "review" => Ok(Status::Review),
             "testing" => Ok(Status::Testing),
             "blocked" => Ok(Status::Blocked),
             "completed" => Ok(Status::Completed),
@@ -314,6 +318,44 @@ pub fn parse_repeat_anchor(raw: &str) -> Result<RepeatAnchor> {
     RepeatAnchor::parse(raw)
 }
 
+/// Allowed review actions (#85). Extension only via a spec delta.
+pub const ALLOWED_REVIEW_ACTIONS: &str = "request, approve, return";
+
+/// One review operation (#85). The store exposes them as separate methods; the enum exists for
+/// the MCP/CLI/UI argument surfaces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewAction {
+    Request,
+    Approve,
+    Return,
+}
+
+impl ReviewAction {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ReviewAction::Request => "request",
+            ReviewAction::Approve => "approve",
+            ReviewAction::Return => "return",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<ReviewAction> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "request" => Ok(ReviewAction::Request),
+            "approve" => Ok(ReviewAction::Approve),
+            "return" => Ok(ReviewAction::Return),
+            _ => Err(StoreError::InvalidReviewAction(s.to_string())),
+        }
+    }
+}
+
+impl fmt::Display for ReviewAction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Task as stored in tasks.json (key order is part of the file format).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Task {
@@ -342,6 +384,10 @@ pub struct Task {
     #[serde(default)]
     pub human_accepted: bool,
     pub owner: Option<String>,
+    /// #85: reviewer that requested/approved/returned the current review round. Same update
+    /// semantics as `owner`; the key is omitted from the file while unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewer: Option<String>,
     /// Agent that actually CLAIMED the task (bus-spec §2.2, Д20). Not the same as `owner`
     /// (assignment). Absent in pre-v0.5 files — serde(default) reads null.
     #[serde(default)]
@@ -480,6 +526,10 @@ impl Serialize for TaskView {
         use serde::ser::Error as _;
         let mut value = serde_json::to_value(&self.task).map_err(S::Error::custom)?;
         if let Some(obj) = value.as_object_mut() {
+            // #85: the FILE omits `reviewer` while unset (spec #83), but the read shape always
+            // carries the key so clients can rely on `reviewer: null` (like claimed_*).
+            obj.entry("reviewer".to_string())
+                .or_insert(serde_json::Value::Null);
             obj.insert(
                 "attachments".to_string(),
                 serde_json::to_value(&self.attachments).map_err(S::Error::custom)?,
@@ -636,6 +686,24 @@ pub enum StoreError {
     RepeatAnchorInvalid(String),
     /// #80: a deleted task cannot become recurring (or stop being it).
     RepeatDeletedTask(u64),
+    /// #85: return/approve require the task to be in `review`.
+    ReviewStatusWrong {
+        id: u64,
+        status: Status,
+    },
+    /// #85: request requires the task to be `in_progress`.
+    ReviewRequestStatusWrong {
+        id: u64,
+        status: Status,
+    },
+    /// #85: a return must explain itself.
+    EmptyReviewReason,
+    /// #85: approve target must come from the allowed set.
+    InvalidReviewTarget(String),
+    /// #85: review action must come from ALLOWED_REVIEW_ACTIONS.
+    InvalidReviewAction(String),
+    /// #85: request/return/approve must name the acting reviewer.
+    EmptyReviewActor,
 }
 
 impl fmt::Display for StoreError {
@@ -828,6 +896,26 @@ impl fmt::Display for StoreError {
             StoreError::RepeatDeletedTask(id) => {
                 write!(f, "task #{id} is deleted: repeat cannot be changed")
             }
+            StoreError::ReviewStatusWrong { id, status } => {
+                write!(f, "task #{id} must be in review (current status: {status})")
+            }
+            StoreError::ReviewRequestStatusWrong { id, status } => {
+                write!(
+                    f,
+                    "task #{id} must be in progress (current status: {status})"
+                )
+            }
+            StoreError::EmptyReviewReason => write!(f, "review reason must not be empty"),
+            StoreError::InvalidReviewTarget(v) => {
+                write!(f, "invalid review target: '{v}' (allowed: testing)")
+            }
+            StoreError::InvalidReviewAction(v) => {
+                write!(
+                    f,
+                    "invalid review action: '{v}' (allowed: {ALLOWED_REVIEW_ACTIONS})"
+                )
+            }
+            StoreError::EmptyReviewActor => write!(f, "review actor must not be empty"),
         }
     }
 }
@@ -1234,6 +1322,28 @@ fn clear_claim_if_finished(task: &mut Task) {
         task.claimed_at = None;
         task.lease_until = None;
     }
+}
+
+/// #85 (уточнение A5): review-операции — только для обычных (unrouted) карточек. Задача, идущая
+/// по verified-workflow, сохраняет свою семантику development→testing→acceptance; смешивать две
+/// модели на одной карточке нельзя (тот же отказ, что у `task_set_status`).
+fn reject_routed_review(task: &Task) -> Result<()> {
+    if task.workflow.is_some() {
+        return Err(StoreError::Workflow(
+            "use task workflow to change a routed task".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// #85: the acting reviewer must name itself (it is recorded in `reviewer` and in the reason
+/// comment); empty after trim is refused.
+fn validate_review_actor(actor: &str) -> Result<&str> {
+    let trimmed = actor.trim();
+    if trimmed.is_empty() {
+        return Err(StoreError::EmptyReviewActor);
+    }
+    Ok(trimmed)
 }
 
 /// #80: spawn the next instance of a recurring task on the transition INTO `completed`.
@@ -1995,6 +2105,7 @@ impl Store {
             priority,
             human_accepted: false,
             owner,
+            reviewer: None,
             // §12.1: a fresh task is never claimed; the keys are written as null.
             claimed_by: None,
             claimed_at: None,
@@ -2137,6 +2248,7 @@ impl Store {
                     priority,
                     human_accepted: false,
                     owner,
+                    reviewer: None,
                     // §12.1: imported tasks are never claimed; keys are written as null.
                     claimed_by: None,
                     claimed_at: None,
@@ -2224,6 +2336,69 @@ impl Store {
         blocked_by: Option<Vec<u64>>,
         work_type: Option<&str>,
     ) -> Result<TaskView> {
+        self.apply_task_update(
+            project,
+            id,
+            subject,
+            description,
+            result,
+            status,
+            priority,
+            owner,
+            blocked_by,
+            work_type,
+            None,
+        )
+    }
+
+    /// #85: the same update with the `reviewer` field (semantics of `owner`: absent field =
+    /// unchanged, `Some(None)` = clear, `Some(Some(v))` = set). Kept as a separate entry point so
+    /// every existing caller of `task_update` keeps its signature.
+    #[allow(clippy::too_many_arguments)]
+    pub fn task_update_with_reviewer(
+        &self,
+        project: &str,
+        id: u64,
+        subject: Option<&str>,
+        description: Option<&str>,
+        result: Option<&str>,
+        status: Option<&str>,
+        priority: Option<&str>,
+        owner: Option<Option<String>>,
+        blocked_by: Option<Vec<u64>>,
+        work_type: Option<&str>,
+        reviewer: Option<Option<String>>,
+    ) -> Result<TaskView> {
+        self.apply_task_update(
+            project,
+            id,
+            subject,
+            description,
+            result,
+            status,
+            priority,
+            owner,
+            blocked_by,
+            work_type,
+            reviewer,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_task_update(
+        &self,
+        project: &str,
+        id: u64,
+        subject: Option<&str>,
+        description: Option<&str>,
+        result: Option<&str>,
+        status: Option<&str>,
+        priority: Option<&str>,
+        owner: Option<Option<String>>,
+        blocked_by: Option<Vec<u64>>,
+        work_type: Option<&str>,
+        reviewer: Option<Option<String>>,
+    ) -> Result<TaskView> {
         if let Some(s) = subject {
             if s.trim().is_empty() {
                 return Err(StoreError::EmptySubject);
@@ -2275,6 +2450,10 @@ impl Store {
         }
         if let Some(o) = owner {
             updated.owner = o;
+        }
+        // #85: reviewer follows the same rules as owner — absent = unchanged.
+        if let Some(r) = reviewer {
+            updated.reviewer = r;
         }
         if let Some(ids) = new_blocked_by {
             updated.blocked_by = ids;
@@ -2525,8 +2704,143 @@ impl Store {
         Ok(self.view(&data, &updated))
     }
 
-    /// bus-spec §3.1: atomic claim of a task by an agent (Д13 — claim is free and atomic,
-    /// `owner` is a separate assignment).
+    // ── #85 review stage ────────────────────────────────────────────────────
+
+    /// `request`: `in_progress → review`, `reviewer` = actor. Idempotent while the task is
+    /// already in review: nothing is written and `updated_at` stays.
+    pub fn task_review_request(&self, project: &str, id: u64, actor: &str) -> Result<TaskView> {
+        let actor = validate_review_actor(actor)?;
+        let dir = self.project_dir(project)?;
+        let _lock = acquire_lock(&dir)?;
+        let mut data = self.load_tasks(&dir, project)?;
+        let idx = data
+            .tasks
+            .iter()
+            .position(|t| t.id == id)
+            .ok_or_else(|| StoreError::TaskNotFound(id, project.to_string()))?;
+        let original = data.tasks[idx].clone();
+        reject_routed_review(&original)?;
+        if original.status == Status::Review {
+            return Ok(self.view(&data, &original));
+        }
+        if original.status != Status::InProgress {
+            return Err(StoreError::ReviewRequestStatusWrong {
+                id,
+                status: original.status,
+            });
+        }
+        let mut updated = original;
+        updated.status = Status::Review;
+        updated.reviewer = Some(actor.to_string());
+        updated.updated_at = now();
+        data.tasks[idx] = updated.clone();
+        write_json_atomic(&dir, "tasks.json", &data)?;
+        Ok(self.view(&data, &updated))
+    }
+
+    /// `return`: `review → in_progress` with a mandatory reason. The status change and the
+    /// append-only comment are TWO atomic writes under ONE project lock (not a transaction) —
+    /// on any validation error neither `tasks.json` nor `comments/<id>.json` changes.
+    pub fn task_review_return(
+        &self,
+        project: &str,
+        id: u64,
+        actor: &str,
+        role: &str,
+        reason: &str,
+    ) -> Result<TaskView> {
+        let actor = validate_review_actor(actor)?;
+        let reason = reason.trim();
+        if reason.is_empty() {
+            return Err(StoreError::EmptyReviewReason);
+        }
+        validate_role(role)?;
+        let dir = self.project_dir(project)?;
+        let _lock = acquire_lock(&dir)?;
+        let mut data = self.load_tasks(&dir, project)?;
+        let idx = data
+            .tasks
+            .iter()
+            .position(|t| t.id == id)
+            .ok_or_else(|| StoreError::TaskNotFound(id, project.to_string()))?;
+        let original = data.tasks[idx].clone();
+        reject_routed_review(&original)?;
+        if original.status != Status::Review {
+            return Err(StoreError::ReviewStatusWrong {
+                id,
+                status: original.status,
+            });
+        }
+        let mut updated = original;
+        updated.status = Status::InProgress;
+        updated.reviewer = Some(actor.to_string());
+        updated.updated_at = now();
+        // Comment first, tasks.json second: a failure of the second write leaves an orphan
+        // comment, never a task without its review reason.
+        self.comment_add_locked(&dir, id, actor, role, reason)?;
+        data.tasks[idx] = updated.clone();
+        write_json_atomic(&dir, "tasks.json", &data)?;
+        Ok(self.view(&data, &updated))
+    }
+
+    /// `approve`: `review → completed` by default, `review → testing` with `to = "testing"`.
+    /// `human_accepted` is untouched (approval is not human acceptance); closing a recurring
+    /// cycle here spawns the next instance exactly like any other completion (#80).
+    pub fn task_review_approve(
+        &self,
+        project: &str,
+        id: u64,
+        actor: &str,
+        to: Option<&str>,
+    ) -> Result<TaskView> {
+        let actor = validate_review_actor(actor)?;
+        let target = match to.map(str::trim) {
+            None | Some("") => Status::Completed,
+            Some("testing") => Status::Testing,
+            Some(other) => return Err(StoreError::InvalidReviewTarget(other.to_string())),
+        };
+        let dir = self.project_dir(project)?;
+        let lock = acquire_lock(&dir)?;
+        let mut data = self.load_tasks(&dir, project)?;
+        let idx = data
+            .tasks
+            .iter()
+            .position(|t| t.id == id)
+            .ok_or_else(|| StoreError::TaskNotFound(id, project.to_string()))?;
+        let original = data.tasks[idx].clone();
+        reject_routed_review(&original)?;
+        if original.status != Status::Review {
+            return Err(StoreError::ReviewStatusWrong {
+                id,
+                status: original.status,
+            });
+        }
+        let ts = now();
+        let mut updated = original;
+        updated.status = target;
+        updated.reviewer = Some(actor.to_string());
+        updated.updated_at = ts.clone();
+        clear_claim_if_finished(&mut updated);
+        data.tasks[idx] = updated.clone();
+        let spawned = if target == Status::Completed {
+            spawn_next_instance(&mut data, idx, &ts)
+        } else {
+            None
+        };
+        write_json_atomic(&dir, "tasks.json", &data)?;
+        let view = self.view(&data, &updated);
+        if let Some(next_id) = spawned {
+            drop(lock);
+            self.journal_append(
+                project,
+                &recurring_journal_entry(updated.repeat, id, next_id),
+                None,
+            )?;
+        }
+        Ok(view)
+    }
+
+    /// bus-spec §3.1: atomic claim of a task by an agent (Д13 — claim is free and atomic,    /// `owner` is a separate assignment).
     ///
     /// Only from `pending`. Re-claim by the SAME agent is a no-op: the task is returned
     /// unchanged, nothing is written, `updated_at` is untouched. Another agent gets
@@ -3629,7 +3943,7 @@ mod tests {
                 .task_create("p", "t", "", Some("done"), None, None, None)
                 .unwrap_err()
                 .to_string(),
-            "invalid status: 'done' (allowed: backlog, refinement, pending, in_progress, testing, blocked, completed, deleted)"
+            "invalid status: 'done' (allowed: backlog, refinement, pending, in_progress, review, testing, blocked, completed, deleted)"
         );
         assert_eq!(
             store
@@ -4787,6 +5101,7 @@ mod tests {
             priority: Priority::default(),
             human_accepted: false,
             owner: None,
+            reviewer: None,
             claimed_by: Some("dev-a".to_string()),
             claimed_at: Some("2026-01-01T00:00:00Z".to_string()),
             workflow: None,
@@ -7295,5 +7610,436 @@ mod tests {
         assert_eq!(tasks[1].task.recurring_from, Some(1));
         assert_eq!(tasks[1].task.status, Status::Pending);
         assert_eq!(tasks[1].task.repeat, Some(weekly()));
+    }
+
+    // ── #85 стадия ревью: статус review, reviewer, request/return/approve ───
+
+    fn in_review(store: &Store) -> TaskView {
+        store
+            .task_update(
+                "p",
+                1,
+                None,
+                None,
+                None,
+                Some("in_progress"),
+                None,
+                Some(Some("dev".into())),
+                None,
+            )
+            .unwrap();
+        store.task_review_request("p", 1, "lead").unwrap()
+    }
+
+    #[test]
+    fn review_status_parse_and_allowed_list() {
+        assert_eq!(Status::Review.as_str(), "review");
+        assert_eq!(Status::parse("review").unwrap(), Status::Review);
+        assert_eq!(Status::Review.to_string(), "review");
+        assert!(ALLOWED_STATUSES.contains("in_progress, review, testing"));
+        // the exact error text lists the 9th status as well
+        assert_eq!(
+            StoreError::InvalidStatus("done".into()).to_string(),
+            "invalid status: 'done' (allowed: backlog, refinement, pending, in_progress, review, testing, blocked, completed, deleted)"
+        );
+    }
+
+    #[test]
+    fn reviewer_field_is_additive_and_skipped_when_absent() {
+        let (dir, store) = setup();
+        store.project_create("p").unwrap();
+        create_task(&store, "p", "t");
+        let path = dir.path().join("p/tasks.json");
+        // legacy file without the key reads as None and is not rewritten
+        let mut data: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        data["tasks"][0].as_object_mut().unwrap().remove("reviewer");
+        fs::write(&path, serde_json::to_vec_pretty(&data).unwrap()).unwrap();
+        let before = fs::read(&path).unwrap();
+        assert_eq!(store.task_get("p", 1).unwrap().task.reviewer, None);
+        assert_eq!(fs::read(&path).unwrap(), before, "read must not rewrite");
+        // an unrelated write leaves the key absent (skip_serializing_if none)
+        store
+            .task_update("p", 1, None, Some("desc"), None, None, None, None, None)
+            .unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("\"reviewer\""), "{text}");
+        // set → key present right after owner; clear → key gone again
+        let set = store
+            .task_update_with_reviewer(
+                "p",
+                1,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(Some("lead".into())),
+            )
+            .unwrap();
+        assert_eq!(set.task.reviewer.as_deref(), Some("lead"));
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(
+            text.find("\"owner\"").unwrap() < text.find("\"reviewer\"").unwrap(),
+            "{text}"
+        );
+        let cleared = store
+            .task_update_with_reviewer(
+                "p",
+                1,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(None),
+            )
+            .unwrap();
+        assert_eq!(cleared.task.reviewer, None);
+        assert!(!fs::read_to_string(&path).unwrap().contains("\"reviewer\""));
+        // absent field = unchanged (semantics of owner)
+        store
+            .task_update_with_reviewer(
+                "p",
+                1,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(Some("qa".into())),
+            )
+            .unwrap();
+        let same = store
+            .task_update_with_reviewer("p", 1, None, None, None, None, None, None, None, None, None)
+            .unwrap();
+        assert_eq!(same.task.reviewer.as_deref(), Some("qa"));
+        // no-op on the same value does not bump updated_at
+        let bytes = fs::read(&path).unwrap();
+        let noop = store
+            .task_update_with_reviewer(
+                "p",
+                1,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(Some("qa".into())),
+            )
+            .unwrap();
+        assert_eq!(noop.task.updated_at, same.task.updated_at);
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn review_request_is_idempotent_and_records_the_actor() {
+        let (dir, store) = setup();
+        store.project_create("p").unwrap();
+        create_task(&store, "p", "dev work");
+        // request needs in_progress
+        assert_eq!(
+            store
+                .task_review_request("p", 1, "lead")
+                .unwrap_err()
+                .to_string(),
+            "task #1 must be in progress (current status: pending)"
+        );
+        store
+            .task_update(
+                "p",
+                1,
+                None,
+                None,
+                None,
+                Some("in_progress"),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        let review = store.task_review_request("p", 1, "lead").unwrap();
+        assert_eq!(review.task.status, Status::Review);
+        assert_eq!(review.task.reviewer.as_deref(), Some("lead"));
+        // idempotent: the second request writes nothing and keeps updated_at
+        let bytes = fs::read(dir.path().join("p/tasks.json")).unwrap();
+        let again = store.task_review_request("p", 1, "lead").unwrap();
+        assert_eq!(again.task.status, Status::Review);
+        assert_eq!(again.task.updated_at, review.task.updated_at);
+        assert_eq!(fs::read(dir.path().join("p/tasks.json")).unwrap(), bytes);
+        // review is neither claimable nor offered by next
+        assert!(store.task_claim("p", 1, "dev-a", false, None).is_err());
+        assert!(
+            store
+                .task_next("p", "dev-a", None, false)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn review_return_needs_a_reason_and_appends_exactly_one_comment() {
+        let (dir, store) = setup();
+        store.project_create("p").unwrap();
+        create_task(&store, "p", "dev work");
+        in_review(&store);
+        store
+            .comment_add("p", 1, "human", "человек", "прошлый комментарий")
+            .unwrap();
+        let tasks_path = dir.path().join("p/tasks.json");
+        let comments_path = dir.path().join("p/comments/1.json");
+        let tasks_before = fs::read(&tasks_path).unwrap();
+        let comments_before = fs::read(&comments_path).unwrap();
+
+        for empty in ["", "   "] {
+            assert_eq!(
+                store
+                    .task_review_return("p", 1, "lead", "agent", empty)
+                    .unwrap_err()
+                    .to_string(),
+                "review reason must not be empty"
+            );
+            assert_eq!(fs::read(&tasks_path).unwrap(), tasks_before);
+            assert_eq!(fs::read(&comments_path).unwrap(), comments_before);
+        }
+        // wrong status → exact text, nothing mutated
+        store
+            .task_update(
+                "p",
+                1,
+                None,
+                None,
+                None,
+                Some("in_progress"),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .task_review_return("p", 1, "lead", "agent", "почему-то")
+                .unwrap_err()
+                .to_string(),
+            "task #1 must be in review (current status: in_progress)"
+        );
+        store.task_review_request("p", 1, "lead").unwrap();
+        let commented = store
+            .task_review_return("p", 1, "lead", "agent", "  нужен тест на пустой ответ  ")
+            .unwrap();
+        assert_eq!(commented.task.status, Status::InProgress);
+        assert_eq!(commented.task.reviewer.as_deref(), Some("lead"));
+        let comments = store.comments_read("p", 1, None).unwrap().comments;
+        assert_eq!(comments.len(), 2, "exactly one new comment");
+        let last = comments.last().unwrap();
+        assert_eq!(last.author, "lead");
+        assert_eq!(last.role, "agent");
+        assert_eq!(last.text, "нужен тест на пустой ответ", "reason is trimmed");
+        assert_eq!(comments[0].text, "прошлый комментарий");
+        // next_id advanced, both files valid JSON
+        let raw: serde_json::Value =
+            serde_json::from_slice(&fs::read(&comments_path).unwrap()).unwrap();
+        assert_eq!(raw["next_id"], 3);
+    }
+
+    #[test]
+    fn review_approve_goes_to_completed_or_testing() {
+        let (dir, store) = setup();
+        store.project_create("p").unwrap();
+        create_task(&store, "p", "dev work");
+        // wrong status → exact text
+        assert_eq!(
+            store
+                .task_review_approve("p", 1, "lead", None)
+                .unwrap_err()
+                .to_string(),
+            "task #1 must be in review (current status: pending)"
+        );
+        in_review(&store);
+        let approved = store.task_review_approve("p", 1, "qa", None).unwrap();
+        assert_eq!(approved.task.status, Status::Completed);
+        assert_eq!(approved.task.reviewer.as_deref(), Some("qa"));
+        assert!(
+            !approved.task.human_accepted,
+            "approval is not human acceptance"
+        );
+        // --to testing
+        store
+            .task_update(
+                "p",
+                1,
+                None,
+                None,
+                None,
+                Some("in_progress"),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        store.task_review_request("p", 1, "lead").unwrap();
+        let testing = store
+            .task_review_approve("p", 1, "lead", Some("testing"))
+            .unwrap();
+        assert_eq!(testing.task.status, Status::Testing);
+        // invalid target refused without mutation
+        store.task_review_request("p", 1, "lead").ok();
+        store
+            .task_update(
+                "p",
+                1,
+                None,
+                None,
+                None,
+                Some("in_progress"),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        store.task_review_request("p", 1, "lead").unwrap();
+        let before = fs::read(dir.path().join("p/tasks.json")).unwrap();
+        assert_eq!(
+            store
+                .task_review_approve("p", 1, "lead", Some("done"))
+                .unwrap_err()
+                .to_string(),
+            "invalid review target: 'done' (allowed: testing)"
+        );
+        assert_eq!(fs::read(dir.path().join("p/tasks.json")).unwrap(), before);
+    }
+
+    #[test]
+    fn review_approve_to_completed_spawns_the_recurring_instance() {
+        let (_dir, store) = setup();
+        store.project_create("p").unwrap();
+        create_task(&store, "p", "routine");
+        store.task_set_repeat("p", 1, Some(weekly())).unwrap();
+        in_review(&store);
+        store.task_review_approve("p", 1, "lead", None).unwrap();
+        let tasks = store.task_list("p", None, None, None).unwrap();
+        assert_eq!(tasks.len(), 2, "approval closes the cycle → next instance");
+        assert_eq!(tasks[1].task.recurring_from, Some(1));
+    }
+
+    #[test]
+    fn reviewer_read_shape_always_has_the_key() {
+        // #84: the board reads `reviewer` from the view, so the JSON carries null while the
+        // file stays clean (skip_serializing_if none, §83).
+        let (dir, store) = setup();
+        store.project_create("p").unwrap();
+        create_task(&store, "p", "t");
+        let view = store.task_get("p", 1).unwrap();
+        let json = serde_json::to_value(&view).unwrap();
+        assert_eq!(json["reviewer"], serde_json::Value::Null);
+        assert!(
+            !fs::read_to_string(dir.path().join("p/tasks.json"))
+                .unwrap()
+                .contains("\"reviewer\"")
+        );
+        // after a review round the same key carries the value in both shapes
+        store
+            .task_update(
+                "p",
+                1,
+                None,
+                None,
+                None,
+                Some("in_progress"),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        store.task_review_request("p", 1, "lead").unwrap();
+        let json = serde_json::to_value(store.task_get("p", 1).unwrap()).unwrap();
+        assert_eq!(json["reviewer"], "lead");
+        assert!(
+            fs::read_to_string(dir.path().join("p/tasks.json"))
+                .unwrap()
+                .contains("\"reviewer\": \"lead\"")
+        );
+    }
+
+    #[test]
+    fn review_operations_refuse_routed_tasks() {
+        // A5: a verified-workflow card keeps its own semantics — review ops must refuse it.
+        let (_dir, store) = bus_setup();
+        store
+            .task_create("p", "routed", "", Some("pending"), None, None, None)
+            .unwrap();
+        store
+            .task_workflow(
+                "p",
+                1,
+                WorkflowAction::Start {
+                    expected: "ok".into(),
+                },
+            )
+            .unwrap();
+        let refused = "use task workflow to change a routed task";
+        for result in [
+            store.task_review_request("p", 1, "lead").map(|_| ()),
+            store
+                .task_review_return("p", 1, "lead", "agent", "причина")
+                .map(|_| ()),
+            store.task_review_approve("p", 1, "lead", None).map(|_| ()),
+        ] {
+            assert_eq!(result.unwrap_err().to_string(), refused);
+        }
+        // the routed task is untouched: still queued for development with no review fields
+        let routed = store.task_get("p", 1).unwrap();
+        assert!(routed.task.workflow.is_some());
+        assert_eq!(routed.task.status, Status::Pending);
+        assert_eq!(routed.task.reviewer, None);
+        // an unrouted card with the same subject keeps working
+        store
+            .task_create("p", "plain", "", Some("in_progress"), None, None, None)
+            .unwrap();
+        let plain = store.task_review_request("p", 2, "lead").unwrap();
+        assert_eq!(plain.task.status, Status::Review);
+    }
+
+    #[test]
+    fn any_to_any_transitions_stay_allowed() {
+        // AC12: the review stage adds no gate — in_progress → completed still works.
+        let (_dir, store) = setup();
+        store.project_create("p").unwrap();
+        create_task(&store, "p", "direct close");
+        let via_update = store
+            .task_update(
+                "p",
+                1,
+                None,
+                None,
+                None,
+                Some("completed"),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(via_update.task.status, Status::Completed);
+        create_task(&store, "p", "direct close via board");
+        let via_route = store.task_set_status("p", 2, "completed", None).unwrap();
+        assert_eq!(via_route.task.status, Status::Completed);
+        // review itself is reachable from any status through the plain update path
+        create_task(&store, "p", "manual review");
+        let manual = store
+            .task_update("p", 3, None, None, None, Some("review"), None, None, None)
+            .unwrap();
+        assert_eq!(manual.task.status, Status::Review);
     }
 }

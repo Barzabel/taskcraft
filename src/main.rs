@@ -170,7 +170,7 @@ enum TaskCmd {
         project: Option<String>,
         #[arg(required_unless_present = "project")]
         subject: Option<String>,
-        /// backlog | refinement | pending | in_progress | testing | blocked | completed
+        /// backlog | refinement | pending | in_progress | review | testing | blocked | completed
         #[arg(long)]
         status: Option<String>,
         /// general | analysis | design | development | testing | coordination | acceptance
@@ -205,7 +205,7 @@ enum TaskCmd {
         /// Executor's final answer (absent = unchanged, "" = clear)
         #[arg(long)]
         result: Option<String>,
-        /// Any of the 8 statuses, including deleted
+        /// Any of the 9 statuses, including deleted
         #[arg(long)]
         status: Option<String>,
         /// New work type; final work_type + owner must be compatible
@@ -225,6 +225,9 @@ enum TaskCmd {
         /// What the interval counts from: completion (default) | scheduled
         #[arg(long)]
         repeat_anchor: Option<String>,
+        /// Reviewer recorded on the task (#85): absent = unchanged, "" = clear
+        #[arg(long)]
+        reviewer: Option<String>,
     },
     /// List tasks (deleted hidden unless --status deleted).
     List {
@@ -276,6 +279,42 @@ enum TaskCmd {
         #[command(subcommand)]
         cmd: AttachmentCmd,
     },
+    /// Send a task to review: in_progress → review (#85, idempotent).
+    Review {
+        project: Option<String>,
+        #[arg(required_unless_present = "project")]
+        id: Option<u64>,
+        /// Reviewer recorded in the task (default: agent)
+        #[arg(long)]
+        agent: Option<String>,
+    },
+    /// Approve a task under review: review → completed, or → testing with --to testing (#85).
+    Approve {
+        project: Option<String>,
+        #[arg(required_unless_present = "project")]
+        id: Option<u64>,
+        /// Target status of the approval: absent = completed, testing = testing
+        #[arg(long)]
+        to: Option<String>,
+        /// Reviewer recorded in the task (default: agent)
+        #[arg(long)]
+        agent: Option<String>,
+    },
+    /// Return a task from review to development with a mandatory reason comment (#85).
+    Return {
+        project: Option<String>,
+        #[arg(required_unless_present = "project")]
+        id: Option<u64>,
+        /// Review reason; it is appended as a comment and required (non-empty)
+        #[arg(long)]
+        reason: String,
+        /// Reviewer recorded in the task and in the comment (default: agent)
+        #[arg(long)]
+        agent: Option<String>,
+        /// Comment author role: человек|leader|manager|analyst|designer|developer|tester|agent|system
+        #[arg(long)]
+        role: Option<String>,
+    },
     /// Export tasks as a Markdown checklist (§8) — import-compatible round-trip.
     Export {
         project: Option<String>,
@@ -292,7 +331,7 @@ enum TaskCmd {
         /// Path to the markdown checklist, or `-` for stdin
         #[arg(required_unless_present = "project")]
         file: Option<String>,
-        /// backlog | refinement | pending | in_progress | testing | blocked | completed (default backlog)
+        /// backlog | refinement | pending | in_progress | review | testing | blocked | completed (default backlog)
         #[arg(long)]
         status: Option<String>,
         /// general | analysis | design | development | testing | coordination | acceptance
@@ -456,6 +495,9 @@ enum JournalCmd {
     },
 }
 
+/// `--agent` default of the review commands (#85): the reviewer is always recorded.
+const DEFAULT_REVIEW_ACTOR: &str = "agent";
+
 /// `--repeat` / `--repeat-anchor` (#80): `None` = flag absent (rule untouched); `Some(rule)`
 /// with `rule = None` = `off` (clear the rule, no longer recurring).
 fn repeat_rule(
@@ -582,6 +624,10 @@ fn format_task_full(v: &TaskView) -> String {
     }
     if let Some(source) = t.recurring_from {
         let _ = writeln!(out, "  recurring_from: #{source}");
+    }
+    // #85: the reviewer line appears only when set.
+    if let Some(reviewer) = &t.reviewer {
+        let _ = writeln!(out, "  reviewer: {reviewer}");
     }
     // v0.5 claim fields (§12.1): printed ONLY when the task is claimed, so the output for
     // unclaimed tasks stays byte-identical to the pre-v0.5 CLI contract.
@@ -812,6 +858,9 @@ fn normalize_omitted_project_args(command: &mut Command) -> anyhow::Result<()> {
             TaskCmd::Update { project, id, .. }
             | TaskCmd::Get { project, id }
             | TaskCmd::Attach { project, id, .. }
+            | TaskCmd::Review { project, id, .. }
+            | TaskCmd::Approve { project, id, .. }
+            | TaskCmd::Return { project, id, .. }
             | TaskCmd::Claim { project, id, .. }
             | TaskCmd::Release { project, id, .. }
             | TaskCmd::Heartbeat { project, id, .. } => {
@@ -866,6 +915,9 @@ fn resolve_command_project(
             | TaskCmd::List { project, .. }
             | TaskCmd::Get { project, .. }
             | TaskCmd::Attach { project, .. }
+            | TaskCmd::Review { project, .. }
+            | TaskCmd::Approve { project, .. }
+            | TaskCmd::Return { project, .. }
             | TaskCmd::Export { project, .. }
             | TaskCmd::Import { project, .. }
             | TaskCmd::Claim { project, .. }
@@ -977,9 +1029,12 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
                 blocked_by,
                 repeat,
                 repeat_anchor,
+                reviewer,
             } => {
                 // --owner "" unassigns; absent flag leaves owner unchanged.
                 let owner = owner.map(|o| if o.is_empty() { None } else { Some(o) });
+                // #85: same rule for the reviewer (absent = unchanged, "" = clear).
+                let reviewer = reviewer.map(|r| if r.is_empty() { None } else { Some(r) });
                 let blocked_by = blocked_by.as_deref().map(parse_blocked_by).transpose()?;
                 let project_name = project
                     .as_deref()
@@ -991,9 +1046,9 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
                 if let Some(rule) = repeat_rule(repeat.as_deref(), repeat_anchor.as_deref())? {
                     store.task_set_repeat(&project_name, task_id, rule)?;
                 }
-                let v = store.task_update_with_work_type(
+                let v = store.task_update_with_reviewer(
                     &project_name,
-                    id.expect("id normalized before dispatch"),
+                    task_id,
                     subject.as_deref(),
                     description.as_deref(),
                     result.as_deref(),
@@ -1002,6 +1057,7 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
                     owner,
                     blocked_by,
                     work_type.as_deref(),
+                    reviewer,
                 )?;
                 print_task_full(&v);
             }
@@ -1134,6 +1190,50 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
                     print_attachment_text(&view);
                 }
             },
+            TaskCmd::Review { project, id, agent } => {
+                let v = store.task_review_request(
+                    project
+                        .as_deref()
+                        .expect("project resolved before dispatch"),
+                    id.expect("id normalized before dispatch"),
+                    agent.as_deref().unwrap_or(DEFAULT_REVIEW_ACTOR),
+                )?;
+                print_task_full(&v);
+            }
+            TaskCmd::Approve {
+                project,
+                id,
+                to,
+                agent,
+            } => {
+                let v = store.task_review_approve(
+                    project
+                        .as_deref()
+                        .expect("project resolved before dispatch"),
+                    id.expect("id normalized before dispatch"),
+                    agent.as_deref().unwrap_or(DEFAULT_REVIEW_ACTOR),
+                    to.as_deref(),
+                )?;
+                print_task_full(&v);
+            }
+            TaskCmd::Return {
+                project,
+                id,
+                reason,
+                agent,
+                role,
+            } => {
+                let v = store.task_review_return(
+                    project
+                        .as_deref()
+                        .expect("project resolved before dispatch"),
+                    id.expect("id normalized before dispatch"),
+                    agent.as_deref().unwrap_or(DEFAULT_REVIEW_ACTOR),
+                    role.as_deref().unwrap_or(DEFAULT_REVIEW_ACTOR),
+                    &reason,
+                )?;
+                print_task_full(&v);
+            }
             TaskCmd::Import {
                 project,
                 file,
@@ -1496,6 +1596,7 @@ mod tests {
                 priority: Priority::Medium,
                 human_accepted,
                 owner: None,
+                reviewer: None,
                 claimed_by: None,
                 claimed_at: None,
                 workflow: None,
@@ -1574,6 +1675,9 @@ mod tests {
                 TaskCmd::Update { project, id, .. }
                 | TaskCmd::Get { project, id }
                 | TaskCmd::Attach { project, id, .. }
+                | TaskCmd::Review { project, id, .. }
+                | TaskCmd::Approve { project, id, .. }
+                | TaskCmd::Return { project, id, .. }
                 | TaskCmd::Claim { project, id, .. }
                 | TaskCmd::Release { project, id, .. }
                 | TaskCmd::Heartbeat { project, id, .. } => {

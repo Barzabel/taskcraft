@@ -39,7 +39,7 @@ from pathlib import Path
 DEFAULT_EXE = str(
     Path(__file__).resolve().parent.parent / "target" / "release" / "taskcraft-cli.exe"
 )
-EXPECTED_TOOLS = 23  # #79 adds no MCP tool: task_get carries the attachments
+EXPECTED_TOOLS = 24  # #79 adds no MCP tool (task_get carries attachments); #85 added task_review
 JPEG_BYTES = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01 menu photo payload \xff\xd9"
 OCR_TEXT = "\ufeffменю на неделю:\r\n- борщ 250\r\n- салат 180"
 OCR_NORMALIZED = "меню на неделю:\n- борщ 250\n- салат 180\n"
@@ -360,7 +360,7 @@ def main() -> int:
         store.notify("notifications/initialized")
         tools = store.request("tools/list").get("tools", [])
         check(
-            f"tools/list: still {EXPECTED_TOOLS} tools (#79 adds none)",
+            f"tools/list: {EXPECTED_TOOLS} tools (#79 adds none; #85 added task_review)",
             len(tools) == EXPECTED_TOOLS,
             str(sorted(t["name"] for t in tools)),
         )

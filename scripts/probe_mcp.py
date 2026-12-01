@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """MCP stdio probe for taskcraft-cli (docs/storage-and-tools-spec.md §5, Р.2–Р.7).
 
-Scenario: initialize -> tools/list (exactly 23) -> project_create -> project page
+Scenario: initialize -> tools/list (exactly 24) -> project_create -> project page
 legacy read/manager update/role and strict refusals -> identity lifecycle
 -> work_type owner/session/claim/next/wait matrix -> task_create -> task_get -> task_list
 -> §11 human_accepted read-only checks
@@ -59,6 +59,8 @@ EXPECTED_TOOLS = {
     "task_wait",
     # v0.5 шина, фаза #50 (Д19: 14 → 15)
     "task_heartbeat",
+    # #85 стадия ревью: один новый инструмент task_review (23 → 24)
+    "task_review",
     # #70 этап 1, #73: identity registry (15 → 20), прежние tools не изменены
     "agent_register",
     "agent_heartbeat",

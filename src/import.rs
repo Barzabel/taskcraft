@@ -487,7 +487,7 @@ mod tests {
         assert_eq!(err.line, 1);
         assert_eq!(
             err.reason,
-            "taskcraft metadata: invalid status: 'nope' (allowed: backlog, refinement, pending, in_progress, testing, blocked, completed, deleted)"
+            "taskcraft metadata: invalid status: 'nope' (allowed: backlog, refinement, pending, in_progress, review, testing, blocked, completed, deleted)"
         );
         let err = parse_checklist("<!-- не закрыт\n- [ ] t\n").unwrap_err();
         assert_eq!(err.line, 1);

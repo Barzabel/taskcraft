@@ -33,7 +33,7 @@ from pathlib import Path
 DEFAULT_EXE = str(
     Path(__file__).resolve().parent.parent / "target" / "release" / "taskcraft-cli.exe"
 )
-EXPECTED_TOOLS = 23  # #80 adds no MCP tool: `repeat` rides on the task shape
+EXPECTED_TOOLS = 24  # #80 adds no MCP tool (`repeat` rides on the task shape); #85 added task_review
 WEEKLY = {"interval_days": 7, "anchor": "completion"}
 
 results: list[tuple[bool, str]] = []
@@ -372,7 +372,7 @@ def main() -> int:
         store.notify("notifications/initialized")
         tools = store.request("tools/list").get("tools", [])
         check(
-            f"tools/list: still {EXPECTED_TOOLS} tools (#80 adds none)",
+            f"tools/list: {EXPECTED_TOOLS} tools (#80 adds none; #85 added task_review)",
             len(tools) == EXPECTED_TOOLS,
             str(sorted(t["name"] for t in tools)),
         )

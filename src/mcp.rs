@@ -98,7 +98,7 @@ pub struct TaskCreateArgs {
     /// Detailed description (default "").
     #[serde(default)]
     pub description: Option<String>,
-    /// Initial status: backlog|refinement|pending|in_progress|testing|blocked|completed
+    /// Initial status: backlog|refinement|pending|in_progress|review|testing|blocked|completed
     /// (default pending; deleted is not allowed on create).
     #[serde(default)]
     pub status: Option<String>,
@@ -174,6 +174,28 @@ pub struct TaskGetArgs {
     pub project: String,
     /// Task id within the project.
     pub id: u64,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct TaskReviewArgs {
+    /// Project name.
+    pub project: String,
+    /// Task id within the project.
+    pub id: u64,
+    /// request | approve | return
+    pub action: String,
+    /// Acting reviewer recorded on the task (default: agent).
+    #[serde(default)]
+    pub agent: Option<String>,
+    /// Mandatory for return: the review reason, appended as an append-only comment.
+    #[serde(default)]
+    pub reason: Option<String>,
+    /// approve target: absent = completed, testing = testing.
+    #[serde(default)]
+    pub to: Option<String>,
+    /// Comment author role for the reason (default: agent).
+    #[serde(default)]
+    pub role: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -489,6 +511,35 @@ impl TaskCraftServer {
         }
     }
 
+    #[tool(
+        description = "Review stage (#85). request: in_progress -> review (idempotent, reviewer = agent). approve: review -> completed, or -> testing with to=\"testing\"; human_accepted is untouched. return: review -> in_progress with a mandatory non-empty reason that is appended as a comment under the same lock. Approve/return on a task that is not in review fail with 'task #N must be in review (current status: X)'."
+    )]
+    fn task_review(&self, Parameters(args): Parameters<TaskReviewArgs>) -> CallToolResult {
+        let actor = args.agent.as_deref().unwrap_or("agent");
+        let result = match crate::store::ReviewAction::parse(&args.action) {
+            Ok(crate::store::ReviewAction::Request) => {
+                self.store
+                    .task_review_request(&args.project, args.id, actor)
+            }
+            Ok(crate::store::ReviewAction::Approve) => {
+                self.store
+                    .task_review_approve(&args.project, args.id, actor, args.to.as_deref())
+            }
+            Ok(crate::store::ReviewAction::Return) => self.store.task_review_return(
+                &args.project,
+                args.id,
+                actor,
+                args.role.as_deref().unwrap_or("agent"),
+                args.reason.as_deref().unwrap_or(""),
+            ),
+            Err(e) => Err(e),
+        };
+        match result {
+            Ok(v) => ok(v),
+            Err(e) => err(e),
+        }
+    }
+
     #[tool(description = "Append one entry to the project journal (JOURNAL.md, append-only).")]
     fn journal_append(&self, Parameters(args): Parameters<JournalAppendArgs>) -> CallToolResult {
         match self
@@ -768,7 +819,7 @@ impl ServerHandler for TaskCraftServer {
              Discuss work with append-only comments carrying the author role \
              (task_comment_add/task_comments_read). \
              Statuses: backlog, refinement, \
-             pending, in_progress, testing, blocked, completed, deleted. Work types: general, \
+             pending, in_progress, review, testing, blocked, completed, deleted. Work types: general, \
              analysis, design, development, testing, coordination, acceptance (default general). \
              Priorities: low, medium, high, critical (default medium). Data is human-readable \
              under <data-root>/<project>/."
@@ -814,7 +865,7 @@ mod tests {
     }
 
     #[test]
-    fn router_exposes_exactly_twenty_three_tools() {
+    fn router_exposes_exactly_twenty_four_tools() {
         let router = TaskCraftServer::tool_router();
         let mut names: Vec<String> = router
             .list_all()
@@ -822,7 +873,7 @@ mod tests {
             .map(|t| t.name.to_string())
             .collect();
         names.sort();
-        // #72 добавляет два project tools, #73 — пять identity tools; прежние 15 не меняются.
+        // #72 добавляет два project tools, #73 — пять identity tools, #85 — task_review.
         assert_eq!(
             names,
             [
@@ -846,10 +897,106 @@ mod tests {
                 "task_list",
                 "task_next",
                 "task_release",
+                "task_review",
                 "task_update",
                 "task_wait",
                 "task_workflow",
             ]
+        );
+    }
+
+    #[test]
+    fn tool_task_review_transitions() {
+        let (_dir, s) = server();
+        structured(&s.task_create(Parameters(TaskCreateArgs {
+            project: "p".into(),
+            subject: "на ревью".into(),
+            description: None,
+            status: Some("in_progress".into()),
+            work_type: None,
+            priority: None,
+            owner: None,
+            blocked_by: None,
+        })));
+        let review = structured(&s.task_review(Parameters(TaskReviewArgs {
+            project: "p".into(),
+            id: 1,
+            action: "request".into(),
+            agent: Some("lead".into()),
+            reason: None,
+            to: None,
+            role: None,
+        })));
+        assert_eq!(review["status"], "review");
+        assert_eq!(review["reviewer"], "lead");
+        // return needs a reason
+        assert_eq!(
+            error_text(&s.task_review(Parameters(TaskReviewArgs {
+                project: "p".into(),
+                id: 1,
+                action: "return".into(),
+                agent: None,
+                reason: None,
+                to: None,
+                role: None,
+            }))),
+            "review reason must not be empty"
+        );
+        let returned = structured(&s.task_review(Parameters(TaskReviewArgs {
+            project: "p".into(),
+            id: 1,
+            action: "return".into(),
+            agent: Some("lead".into()),
+            reason: Some("нужен тест".into()),
+            to: None,
+            role: None,
+        })));
+        assert_eq!(returned["status"], "in_progress");
+        // wrong status → exact text
+        assert_eq!(
+            error_text(&s.task_review(Parameters(TaskReviewArgs {
+                project: "p".into(),
+                id: 1,
+                action: "approve".into(),
+                agent: None,
+                reason: None,
+                to: None,
+                role: None,
+            }))),
+            "task #1 must be in review (current status: in_progress)"
+        );
+        // approve to testing
+        structured(&s.task_review(Parameters(TaskReviewArgs {
+            project: "p".into(),
+            id: 1,
+            action: "request".into(),
+            agent: Some("lead".into()),
+            reason: None,
+            to: None,
+            role: None,
+        })));
+        let approved = structured(&s.task_review(Parameters(TaskReviewArgs {
+            project: "p".into(),
+            id: 1,
+            action: "approve".into(),
+            agent: Some("lead".into()),
+            reason: None,
+            to: Some("testing".into()),
+            role: None,
+        })));
+        assert_eq!(approved["status"], "testing");
+        // unknown action refused
+        assert_eq!(
+            error_text(&s.task_review(Parameters(TaskReviewArgs {
+                project: "p".into(),
+                id: 1,
+                action: "ship".into(),
+                agent: None,
+                reason: None,
+                to: None,
+                role: None,
+            }))),
+            "invalid review action: 'ship' (allowed: request, approve, return)"
         );
     }
 
