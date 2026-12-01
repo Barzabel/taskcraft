@@ -2050,7 +2050,10 @@ mod tests {
         let path = root.join("data/repo/tasks.json");
         let before = std::fs::read(&path).unwrap();
 
-        for bad in ["0d", "366", "неделя"] {
+        for bad in ["0d", "abc", "-1d", "366", "неделя"] {
+            // `--repeat=<value>` keeps clap from reading `-1d` as a flag; the store-level
+            // parser then rejects it, exactly like the other invalid rules.
+            let arg = format!("--repeat={bad}");
             let err = run_with_cwd(
                 Cli::try_parse_from([
                     "taskcraft-cli",
@@ -2058,15 +2061,18 @@ mod tests {
                     "create",
                     "repo",
                     "recurring",
-                    "--repeat",
-                    bad,
+                    arg.as_str(),
                 ])
                 .unwrap(),
                 &root,
             )
             .await
             .unwrap_err();
-            assert!(err.to_string().contains("invalid repeat"), "{bad}: {err}");
+            assert!(
+                err.to_string().contains("invalid repeat")
+                    || err.to_string().contains("invalid value"),
+                "{bad}: {err}"
+            );
             assert_eq!(
                 std::fs::read(&path).unwrap(),
                 before,
@@ -2093,6 +2099,33 @@ mod tests {
         .unwrap_err();
         assert!(err.to_string().contains("invalid repeat anchor"), "{err}");
         assert_eq!(std::fs::read(&path).unwrap(), before);
+
+        // an anchor WITHOUT --repeat is refused before any create as well
+        let err = run_with_cwd(
+            Cli::try_parse_from([
+                "taskcraft-cli",
+                "task",
+                "create",
+                "repo",
+                "recurring",
+                "--repeat-anchor",
+                "scheduled",
+            ])
+            .unwrap(),
+            &root,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("--repeat-anchor requires --repeat"),
+            "{err}"
+        );
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            before,
+            "anchor without repeat must not create a task"
+        );
 
         // the valid case still creates exactly one persistent task
         run_with_cwd(

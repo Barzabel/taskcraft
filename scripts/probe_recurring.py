@@ -315,13 +315,16 @@ def main() -> int:
             code != 0 and "invalid repeat interval: 0 (allowed: 1..365 days)" in (out + err),
             out + err,
         )
-        d1_ok = (Path(data_dir) / "probe" / "tasks.json").read_bytes() == tasks_before
-        for bad in ("0d", "366", "неделя"):
+        tasks_path = Path(data_dir) / "probe" / "tasks.json"
+        list_before = sorted(t["id"] for t in tasks_json(data_dir)["tasks"])
+        d1_ok = tasks_path.read_bytes() == tasks_before
+        for bad in ("0d", "abc", "-1d", "366", "неделя"):
             code, out, err = run_cli(
                 args.exe, data_dir, "task", "create", "probe", "bad", "--repeat", bad
             )
             d1_ok = d1_ok and code != 0
-            d1_ok = d1_ok and (Path(data_dir) / "probe" / "tasks.json").read_bytes() == tasks_before
+            d1_ok = d1_ok and tasks_path.read_bytes() == tasks_before
+            d1_ok = d1_ok and sorted(t["id"] for t in tasks_json(data_dir)["tasks"]) == list_before
         code, out, err = run_cli(
             args.exe, data_dir, "task", "create", "probe", "bad",
             "--repeat", "7d", "--repeat-anchor", "weekly",
@@ -330,7 +333,19 @@ def main() -> int:
             d1_ok
             and code != 0
             and "invalid repeat anchor" in (out + err)
-            and (Path(data_dir) / "probe" / "tasks.json").read_bytes() == tasks_before
+            and tasks_path.read_bytes() == tasks_before
+        )
+        # anchor без --repeat тоже не должен создавать задачу
+        code, out, err = run_cli(
+            args.exe, data_dir, "task", "create", "probe", "bad",
+            "--repeat-anchor", "scheduled",
+        )
+        d1_ok = (
+            d1_ok
+            and code != 0
+            and "--repeat-anchor requires --repeat" in (out + err)
+            and tasks_path.read_bytes() == tasks_before
+            and sorted(t["id"] for t in tasks_json(data_dir)["tasks"]) == list_before
         )
         check("D1 (#91): невалидный repeat/anchor не создаёт задачу (tasks.json байт-в-байт)", d1_ok)
         code, out, err = run_cli(args.exe, data_dir, "task", "create", "probe", "bad", "--repeat", "неделя")
