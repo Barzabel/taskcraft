@@ -1272,6 +1272,16 @@ def main():
         check("HTML #85: чип «Ревью» на карточке и submit, disabled на пустом вводе",
               "class: 'card-chip card-review-status'" in html
               and "sendBack.disabled = reason.value.trim() === ''" in html)
+        check("HTML #90: раскрывающаяся форма причины возврата",
+              "id: 'review-return-form'" in html
+              and "h('summary', { text: 'Вернуть в разработку' })" in html)
+        check("HTML #90: 400/409 ревью — человеческим текстом",
+              all(s in html for s in [
+                  "function reviewErrorText",
+                  "Задача уже не на ревью",
+                  "Причина возврата обязательна.",
+                  "Одобрить можно только в «Готово» или «На тестировании».",
+              ]))
         st, body, _ = post_json(port, f"/api/tasks/{review_id}/review?project=alpha",
                                 {"action": "request"})
         check("API #85: request -> review + ревьюер-человек",
