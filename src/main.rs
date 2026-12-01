@@ -4,6 +4,7 @@
 mod export;
 mod import;
 mod mcp;
+mod sha256;
 mod store;
 mod ui;
 
@@ -233,6 +234,33 @@ enum TaskCmd {
         #[arg(required_unless_present = "project")]
         id: Option<u64>,
     },
+    /// Attach a file (photo, screenshot, document) to a task — copies it into
+    /// data/<project>/attachments/<id>/, keeps only a light record in tasks.json (#79).
+    Attach {
+        project: Option<String>,
+        #[arg(required_unless_present = "project")]
+        id: Option<u64>,
+        /// Source file to copy (any extension; kind defaults to image/document by extension)
+        #[arg(long)]
+        file: String,
+        /// UTF-8 text extract (OCR output or a written excerpt) stored beside the file
+        #[arg(long)]
+        text: Option<String>,
+        /// Human-readable caption shown on the board
+        #[arg(long)]
+        caption: Option<String>,
+        /// image | screenshot | document (default: by extension)
+        #[arg(long)]
+        kind: Option<String>,
+        /// Who attaches the file (human or agent name)
+        #[arg(long)]
+        author: Option<String>,
+    },
+    /// Read the attachments of a task (#79).
+    Attachments {
+        #[command(subcommand)]
+        cmd: AttachmentCmd,
+    },
     /// Export tasks as a Markdown checklist (§8) — import-compatible round-trip.
     Export {
         project: Option<String>,
@@ -374,6 +402,28 @@ enum CommentCmd {
 }
 
 #[derive(Subcommand)]
+enum AttachmentCmd {
+    /// List the attachments of a task in attach order.
+    List {
+        project: Option<String>,
+        #[arg(required_unless_present = "project")]
+        id: Option<u64>,
+    },
+    /// Show one attachment: record, absolute path and text extract.
+    Get {
+        project: Option<String>,
+        #[arg(required_unless_present = "project")]
+        id: Option<u64>,
+        /// Stored relative path or bare file name, e.g. photo.jpg
+        #[arg(long)]
+        file: String,
+        /// Print the whole text extract instead of the capped inline copy
+        #[arg(long)]
+        full: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum JournalCmd {
     /// Append an entry.
     Append {
@@ -447,6 +497,22 @@ fn format_task_full(v: &TaskView) -> String {
     if !t.result.is_empty() {
         let _ = writeln!(out, "  result: {}", t.result.replace('\n', "\n  "));
     }
+    // #79: printed only when present, so output for tasks without attachments stays unchanged.
+    for (index, att) in v.attachments.iter().enumerate() {
+        let _ = writeln!(
+            out,
+            "  attachment {}: {} ({})",
+            index + 1,
+            att.file,
+            att.kind
+        );
+        if !att.caption.is_empty() {
+            let _ = writeln!(out, "    caption: {}", att.caption);
+        }
+        if let Some(text_path) = &att.text_extract_path {
+            let _ = writeln!(out, "    text_extract: {text_path}");
+        }
+    }
     if !t.blocked_by.is_empty() {
         let _ = writeln!(out, "  blocked_by: {:?}", t.blocked_by);
     }
@@ -486,6 +552,49 @@ fn format_task_full(v: &TaskView) -> String {
 
 fn print_task_full(v: &TaskView) {
     print!("{}", format_task_full(v));
+}
+
+/// One attachment record as printed by `task attach` / `task attachments …` (#79).
+fn format_attachment(v: &store::AttachmentView) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "{} [{}] sha256={} added={}{}",
+        v.file,
+        v.kind,
+        v.sha256,
+        v.added_at,
+        v.added_by
+            .as_deref()
+            .map(|a| format!(" by {a}"))
+            .unwrap_or_default()
+    );
+    if !v.caption.is_empty() {
+        let _ = writeln!(out, "  caption: {}", v.caption);
+    }
+    let _ = writeln!(out, "  path: {}", v.path);
+    if let Some(text_path) = &v.text_extract_path {
+        let _ = writeln!(out, "  text_extract: {text_path}");
+    }
+    out
+}
+
+/// Text extract on stdout, indented like the other multi-line CLI fields (#79).
+fn print_attachment_text(v: &store::AttachmentView) {
+    let Some(text) = &v.text_extract else {
+        return;
+    };
+    println!("  text:");
+    for line in text.lines() {
+        println!("    {line}");
+    }
+    if v.text_extract_truncated {
+        println!(
+            "  text_truncated: true (inline cap {} chars, --full prints everything)",
+            store::ATTACHMENT_TEXT_INLINE_LIMIT
+        );
+    }
 }
 
 /// §8 output contract: `imported N tasks: #a–#b` (or `imported 0 tasks`) plus one
@@ -643,11 +752,20 @@ fn normalize_omitted_project_args(command: &mut Command) -> anyhow::Result<()> {
             } => shift_project_value(project, subject, "SUBJECT", Ok),
             TaskCmd::Update { project, id, .. }
             | TaskCmd::Get { project, id }
+            | TaskCmd::Attach { project, id, .. }
             | TaskCmd::Claim { project, id, .. }
             | TaskCmd::Release { project, id, .. }
             | TaskCmd::Heartbeat { project, id, .. } => {
                 shift_project_value(project, id, "ID", parse_omitted_id)
             }
+            TaskCmd::Attachments { cmd } => match cmd {
+                AttachmentCmd::List { project, id } => {
+                    shift_project_value(project, id, "ID", parse_omitted_id)
+                }
+                AttachmentCmd::Get { project, id, .. } => {
+                    shift_project_value(project, id, "ID", parse_omitted_id)
+                }
+            },
             TaskCmd::Import { project, file, .. } => shift_project_value(project, file, "FILE", Ok),
             TaskCmd::Comment { cmd } => match cmd {
                 CommentCmd::Add { project, id, .. } | CommentCmd::List { project, id, .. } => {
@@ -688,6 +806,7 @@ fn resolve_command_project(
             | TaskCmd::Update { project, .. }
             | TaskCmd::List { project, .. }
             | TaskCmd::Get { project, .. }
+            | TaskCmd::Attach { project, .. }
             | TaskCmd::Export { project, .. }
             | TaskCmd::Import { project, .. }
             | TaskCmd::Claim { project, .. }
@@ -695,6 +814,9 @@ fn resolve_command_project(
             | TaskCmd::Heartbeat { project, .. }
             | TaskCmd::Next { project, .. }
             | TaskCmd::Wait { project, .. } => project,
+            TaskCmd::Attachments { cmd } => match cmd {
+                AttachmentCmd::List { project, .. } | AttachmentCmd::Get { project, .. } => project,
+            },
             TaskCmd::Comment { cmd } => match cmd {
                 CommentCmd::Add { project, .. } | CommentCmd::List { project, .. } => project,
             },
@@ -871,6 +993,62 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
                     )?,
                 );
             }
+            TaskCmd::Attach {
+                project,
+                id,
+                file,
+                text,
+                caption,
+                kind,
+                author,
+            } => {
+                let view = store.task_attach(
+                    project
+                        .as_deref()
+                        .expect("project resolved before dispatch"),
+                    id.expect("id normalized before dispatch"),
+                    Path::new(&file),
+                    text.as_deref().map(Path::new),
+                    caption.as_deref().unwrap_or_default(),
+                    kind.as_deref(),
+                    author.as_deref(),
+                )?;
+                print!("{}", format_attachment(&view));
+                print_attachment_text(&view);
+            }
+            TaskCmd::Attachments { cmd } => match cmd {
+                AttachmentCmd::List { project, id } => {
+                    let views = store.task_attachments(
+                        project
+                            .as_deref()
+                            .expect("project resolved before dispatch"),
+                        id.expect("id normalized before dispatch"),
+                    )?;
+                    println!("attachments: {}", views.len());
+                    for (index, view) in views.iter().enumerate() {
+                        println!();
+                        println!("#{}", index + 1);
+                        print!("{}", format_attachment(view));
+                    }
+                }
+                AttachmentCmd::Get {
+                    project,
+                    id,
+                    file,
+                    full,
+                } => {
+                    let view = store.attachment_read(
+                        project
+                            .as_deref()
+                            .expect("project resolved before dispatch"),
+                        id.expect("id normalized before dispatch"),
+                        &file,
+                        full,
+                    )?;
+                    print!("{}", format_attachment(&view));
+                    print_attachment_text(&view);
+                }
+            },
             TaskCmd::Import {
                 project,
                 file,
@@ -1227,6 +1405,7 @@ mod tests {
                 subject: "t".into(),
                 description: String::new(),
                 result: String::new(),
+                attachments: Vec::new(),
                 status: Status::Completed,
                 work_type: store::WorkType::General,
                 priority: Priority::Medium,
@@ -1241,6 +1420,7 @@ mod tests {
                 updated_at: "2026-11-29T12:00:00Z".into(),
             },
             blocks: vec![],
+            attachments: vec![],
         }
     }
 
@@ -1306,11 +1486,18 @@ mod tests {
                 } => (project.clone(), subject.clone()),
                 TaskCmd::Update { project, id, .. }
                 | TaskCmd::Get { project, id }
+                | TaskCmd::Attach { project, id, .. }
                 | TaskCmd::Claim { project, id, .. }
                 | TaskCmd::Release { project, id, .. }
                 | TaskCmd::Heartbeat { project, id, .. } => {
                     (project.clone(), id.map(|id| id.to_string()))
                 }
+                TaskCmd::Attachments { cmd } => match cmd {
+                    AttachmentCmd::List { project, id }
+                    | AttachmentCmd::Get { project, id, .. } => {
+                        (project.clone(), id.map(|id| id.to_string()))
+                    }
+                },
                 TaskCmd::RunCheck { project, id, .. } | TaskCmd::Workflow { project, id, .. } => {
                     (project.clone(), Some(id.to_string()))
                 }

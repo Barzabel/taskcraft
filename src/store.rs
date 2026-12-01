@@ -224,6 +224,96 @@ struct AgentsFile {
     agents: Vec<AgentRegistration>,
 }
 
+/// Allowed repeat anchors (#80). Extension only via a spec delta.
+pub const ALLOWED_REPEAT_ANCHORS: &str = "completion, scheduled";
+
+/// Accepted repeat intervals, in days.
+pub const REPEAT_INTERVAL_DAYS: std::ops::RangeInclusive<u32> = 1..=365;
+
+/// What the interval counts from (#80). `completion` — from the moment the cycle was closed
+/// (the event-driven default: there is no daemon); `scheduled` — from the planned slot, recorded
+/// for a future scheduler and otherwise identical today.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RepeatAnchor {
+    #[default]
+    Completion,
+    Scheduled,
+}
+
+impl RepeatAnchor {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RepeatAnchor::Completion => "completion",
+            RepeatAnchor::Scheduled => "scheduled",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<RepeatAnchor> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "completion" => Ok(RepeatAnchor::Completion),
+            "scheduled" => Ok(RepeatAnchor::Scheduled),
+            _ => Err(StoreError::RepeatAnchorInvalid(s.to_string())),
+        }
+    }
+}
+
+impl fmt::Display for RepeatAnchor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Recurrence rule of a task (#80): completing the task spawns the next instance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Repeat {
+    pub interval_days: u32,
+    #[serde(default)]
+    pub anchor: RepeatAnchor,
+}
+
+impl Repeat {
+    /// `7d`, `7`, `1 day` → a 7/7/1-day rule with the default anchor.
+    pub fn parse_interval(raw: &str) -> Result<Repeat> {
+        let cleaned = raw.trim().to_ascii_lowercase();
+        let digits: String = cleaned.chars().take_while(char::is_ascii_digit).collect();
+        let rest = cleaned[digits.len()..].trim();
+        if digits.is_empty() || !matches!(rest, "" | "d" | "day" | "days") {
+            return Err(StoreError::RepeatInvalid(raw.to_string()));
+        }
+        let interval_days = digits
+            .parse::<u32>()
+            .map_err(|_| StoreError::RepeatInvalid(raw.to_string()))?;
+        let rule = Repeat {
+            interval_days,
+            anchor: RepeatAnchor::default(),
+        };
+        rule.validate()?;
+        Ok(rule)
+    }
+
+    pub fn validate(self) -> Result<()> {
+        if REPEAT_INTERVAL_DAYS.contains(&self.interval_days) {
+            Ok(())
+        } else {
+            Err(StoreError::RepeatInterval(self.interval_days))
+        }
+    }
+}
+
+/// CLI argument of `--repeat`: `7d`/`7` sets the rule, `off`/`none` clears it (#80).
+pub fn parse_repeat_arg(raw: &str) -> Result<Option<Repeat>> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "off" | "none" | "no" => Ok(None),
+        _ => Repeat::parse_interval(raw).map(Some),
+    }
+}
+
+/// CLI argument of `--repeat-anchor` (#80).
+pub fn parse_repeat_anchor(raw: &str) -> Result<RepeatAnchor> {
+    RepeatAnchor::parse(raw)
+}
+
 /// Task as stored in tasks.json (key order is part of the file format).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Task {
@@ -236,6 +326,11 @@ pub struct Task {
     /// Executor's final answer (§10). Absent in pre-v0.3 files — serde(default) reads "".
     #[serde(default)]
     pub result: String,
+    /// Attached files (#79). Light records only — the binaries live in `attachments/<id>/`
+    /// next to tasks.json. Absent in pre-v0.6 files — serde(default) reads an empty list; any
+    /// later write adds the key as `[]` to every task of the file.
+    #[serde(default)]
+    pub attachments: Vec<Attachment>,
     pub status: Status,
     /// Current kind of work. Absent in pre-workflow files — serde(default) reads general.
     #[serde(default)]
@@ -259,17 +354,143 @@ pub struct Task {
     /// re-claims it (T6/#50), recording the previous holder in a `role=system` comment.
     #[serde(default)]
     pub lease_until: Option<String>,
+    /// #80: recurrence rule. Absent in pre-v0.7 files — serde(default) reads null; closing the
+    /// cycle (status → completed) spawns the next instance.
+    #[serde(default)]
+    pub repeat: Option<Repeat>,
+    /// #80: id of the completed instance this one was generated from (null = created by hand).
+    #[serde(default)]
+    pub recurring_from: Option<u64>,
     pub blocked_by: Vec<u64>,
     pub created_at: String,
     pub updated_at: String,
 }
 
-/// Task as returned by MCP/UI: stored fields plus computed `blocks`.
-#[derive(Debug, Clone, Serialize)]
+/// Allowed attachment kinds (#79). Extension only via a spec delta.
+pub const ALLOWED_ATTACHMENT_KINDS: &str = "image, screenshot, document";
+
+/// Cap for an inline text extract on the wire (#79): the read paths embed at most this many
+/// chars. The stored `.txt` keeps the full text, `text_extract_truncated` marks the cut and
+/// `text_extract_path` lets a client read the rest.
+pub const ATTACHMENT_TEXT_INLINE_LIMIT: usize = 4000;
+
+/// Kind of an attached file (#79). `screenshot` is only ever explicit — a name cannot tell a
+/// screen from a photo, so the extension default yields `image` or `document`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttachmentKind {
+    Image,
+    Screenshot,
+    Document,
+}
+
+impl AttachmentKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AttachmentKind::Image => "image",
+            AttachmentKind::Screenshot => "screenshot",
+            AttachmentKind::Document => "document",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<AttachmentKind> {
+        match s {
+            "image" => Ok(AttachmentKind::Image),
+            "screenshot" => Ok(AttachmentKind::Screenshot),
+            "document" => Ok(AttachmentKind::Document),
+            _ => Err(StoreError::AttachmentKindInvalid(s.to_string())),
+        }
+    }
+
+    /// Extension-based default: known image extensions are images, everything else is a document.
+    pub fn from_file_name(name: &str) -> AttachmentKind {
+        let ext = Path::new(name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        match ext.as_str() {
+            "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "tif" | "tiff" | "heic" | "avif" => {
+                AttachmentKind::Image
+            }
+            _ => AttachmentKind::Document,
+        }
+    }
+}
+
+impl fmt::Display for AttachmentKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// One attachment record as stored in tasks.json (#79): light metadata only, never bytes, so the
+/// file stays notebook-readable and git-diffable. Paths are relative to the project dir
+/// (`attachments/<task_id>/<name>`), always `/`-separated, so a copied project folder stays valid.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Attachment {
+    pub file: String,
+    pub kind: AttachmentKind,
+    #[serde(default)]
+    pub caption: String,
+    /// Relative path of the UTF-8 text extract (OCR output or a written-down excerpt), if any.
+    #[serde(default)]
+    pub text_extract: Option<String>,
+    pub sha256: String,
+    #[serde(default)]
+    pub added_by: Option<String>,
+    pub added_at: String,
+}
+
+/// Read shape of one attachment (#79, `task_get`/`task_list`/UI): the stored record plus
+/// absolute paths and the inline text extract. `path` is what a multimodal client opens itself;
+/// `text_extract` is the text (capped by [`ATTACHMENT_TEXT_INLINE_LIMIT`]) and
+/// `text_extract_path` the full file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AttachmentView {
+    pub file: String,
+    pub path: String,
+    pub kind: AttachmentKind,
+    pub caption: String,
+    pub sha256: String,
+    pub added_by: Option<String>,
+    pub added_at: String,
+    pub text_extract: Option<String>,
+    pub text_extract_path: Option<String>,
+    pub text_extract_truncated: bool,
+}
+
+/// Task as returned by MCP/UI: stored fields plus computed `blocks` and the attachment read view.
+#[derive(Debug, Clone)]
 pub struct TaskView {
-    #[serde(flatten)]
     pub task: Task,
     pub blocks: Vec<u64>,
+    pub attachments: Vec<AttachmentView>,
+}
+
+impl Serialize for TaskView {
+    /// Flattening the task would emit `attachments` twice (stored records + read view), so this
+    /// impl replaces the stored key with the view (#79). Everything else behaves like the
+    /// previous `#[serde(flatten)]`: task fields stay at the top level, `blocks` and
+    /// `attachments` follow.
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::Error as _;
+        let mut value = serde_json::to_value(&self.task).map_err(S::Error::custom)?;
+        if let Some(obj) = value.as_object_mut() {
+            obj.insert(
+                "attachments".to_string(),
+                serde_json::to_value(&self.attachments).map_err(S::Error::custom)?,
+            );
+            obj.insert(
+                "blocks".to_string(),
+                serde_json::to_value(&self.blocks).map_err(S::Error::custom)?,
+            );
+        }
+        value.serialize(serializer)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -390,6 +611,31 @@ pub enum StoreError {
     InvalidPollMs,
     /// bus-spec §4.1: timeout_ms must be 1..300000.
     InvalidTimeoutMs,
+    /// #79: the source path handed to `task attach` does not exist.
+    AttachmentSourceNotFound(String),
+    /// #79: the source path exists but is not a regular file (e.g. a directory).
+    AttachmentSourceNotFile(String),
+    /// #79: kind must come from the fixed set.
+    AttachmentKindInvalid(String),
+    /// #79: stored name must be 1..120 chars and never `..`/separator tricks.
+    AttachmentNameInvalid(String),
+    /// #79: text extract must be UTF-8 (the file is stored and inlined as text).
+    AttachmentTextNotUtf8(String),
+    /// #79: a deleted task takes no new attachments.
+    AttachmentTaskDeleted(u64),
+    /// #79: no such attachment record on the task (also: recorded file vanished from disk).
+    AttachmentNotFound {
+        task_id: u64,
+        name: String,
+    },
+    /// #80: repeat argument is not `<days>[d|day|days]` and not `off`/`none`.
+    RepeatInvalid(String),
+    /// #80: repeat interval must be within REPEAT_INTERVAL_DAYS.
+    RepeatInterval(u32),
+    /// #80: repeat anchor must come from ALLOWED_REPEAT_ANCHORS.
+    RepeatAnchorInvalid(String),
+    /// #80: a deleted task cannot become recurring (or stop being it).
+    RepeatDeletedTask(u64),
 }
 
 impl fmt::Display for StoreError {
@@ -543,6 +789,45 @@ impl fmt::Display for StoreError {
             StoreError::EmptyCommentAuthor => write!(f, "comment author must not be empty"),
             StoreError::InvalidPollMs => write!(f, "invalid poll_ms: must be 50..5000"),
             StoreError::InvalidTimeoutMs => write!(f, "invalid timeout_ms: must be 1..300000"),
+            StoreError::AttachmentSourceNotFound(path) => {
+                write!(f, "attachment file not found: {path}")
+            }
+            StoreError::AttachmentSourceNotFile(path) => {
+                write!(f, "attachment source is not a file: {path}")
+            }
+            StoreError::AttachmentKindInvalid(v) => write!(
+                f,
+                "invalid attachment kind: '{v}' (allowed: {ALLOWED_ATTACHMENT_KINDS})"
+            ),
+            StoreError::AttachmentNameInvalid(name) => write!(
+                f,
+                "invalid attachment name: '{name}' (allowed: 1..120 chars, no path separators)"
+            ),
+            StoreError::AttachmentTextNotUtf8(path) => {
+                write!(f, "attachment text extract must be UTF-8: {path}")
+            }
+            StoreError::AttachmentTaskDeleted(id) => {
+                write!(f, "task #{id} is deleted: attachments are closed")
+            }
+            StoreError::AttachmentNotFound { task_id, name } => {
+                write!(f, "attachment not found: '{name}' in task #{task_id}")
+            }
+            StoreError::RepeatInvalid(v) => write!(
+                f,
+                "invalid repeat: '{v}' (allowed: <days>d in {REPEAT_INTERVAL_DAYS:?}, or 'off')"
+            ),
+            StoreError::RepeatInterval(days) => {
+                write!(f, "invalid repeat interval: {days} (allowed: 1..365 days)")
+            }
+            StoreError::RepeatAnchorInvalid(v) => {
+                write!(
+                    f,
+                    "invalid repeat anchor: '{v}' (allowed: {ALLOWED_REPEAT_ANCHORS})"
+                )
+            }
+            StoreError::RepeatDeletedTask(id) => {
+                write!(f, "task #{id} is deleted: repeat cannot be changed")
+            }
         }
     }
 }
@@ -951,8 +1236,7 @@ fn clear_claim_if_finished(task: &mut Task) {
     }
 }
 
-/// Directory lock: `tasks.json.lock` via create_new, retry every 20 ms up to
-/// 5 s; a lock older than 10 s is considered broken and removed.
+/// Directory lock: `tasks.json.lock` via create_new, retry every 20 ms up to/// 5 s; a lock older than 10 s is considered broken and removed.
 struct ProjectLock {
     path: PathBuf,
 }
@@ -1047,6 +1331,91 @@ fn normalize_blocked_by(mut ids: Vec<u64>) -> Vec<u64> {
     ids.sort_unstable();
     ids.dedup();
     ids
+}
+
+/// Text extract normalization (#79): UTF-8 without BOM, LF line endings, trailing newline —
+/// the same conventions the JSON/Markdown files follow.
+fn normalize_attachment_text(text: &str) -> String {
+    let mut out = text
+        .strip_prefix('\u{feff}')
+        .unwrap_or(text)
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out
+}
+
+/// Stored attachment name (#79): can never leave `attachments/<task_id>/`, stays portable
+/// between OSes and fits the 1..120 char limit. Windows-reserved characters and separators
+/// become `_`; a name that is empty, `.` or `..` is refused.
+fn sanitize_attachment_name(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        return Err(StoreError::AttachmentNameInvalid(raw.to_string()));
+    }
+    let mut cleaned: String = trimmed
+        .chars()
+        .map(|c| match c {
+            '<' | '>' | ':' | '"' | '|' | '?' | '*' | '/' | '\\' => '_',
+            c if c.is_control() => '_',
+            c => c,
+        })
+        .collect();
+    cleaned = cleaned
+        .trim_matches(|c: char| c == ' ' || c == '.')
+        .to_string();
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        return Err(StoreError::AttachmentNameInvalid(raw.to_string()));
+    }
+    if cleaned.chars().count() > 120 {
+        let ext = Path::new(&cleaned)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| format!(".{e}"))
+            .unwrap_or_default();
+        let keep = 120usize.saturating_sub(ext.chars().count());
+        let stem: String = cleaned.chars().take(keep).collect();
+        cleaned = format!("{stem}{ext}");
+    }
+    Ok(cleaned)
+}
+
+/// `menu.jpg` → `menu-2.jpg` when that name is taken: an attach never overwrites a stored file.
+fn unique_attachment_name(dir: &Path, name: &str) -> String {
+    if !dir.join(name).exists() {
+        return name.to_string();
+    }
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() => (stem.to_string(), format!(".{ext}")),
+        _ => (name.to_string(), String::new()),
+    };
+    for n in 2..1000 {
+        let candidate = format!("{stem}-{n}{ext}");
+        if !dir.join(&candidate).exists() {
+            return candidate;
+        }
+    }
+    let stamp: String = now().chars().filter(char::is_ascii_digit).collect();
+    format!("{stem}-{stamp}{ext}")
+}
+
+/// Match an attachment by its stored relative path or by the bare file name (#79). Path
+/// segments `.`/`..` never match, so a traversal-looking name is simply "not found".
+fn find_attachment<'a>(task: &'a Task, name: &str) -> Option<&'a Attachment> {
+    let normalized = name.trim().replace('\\', "/");
+    if normalized.is_empty()
+        || normalized
+            .split('/')
+            .any(|segment| segment.is_empty() || segment == "." || segment == "..")
+    {
+        return None;
+    }
+    let bare = normalized.rsplit('/').next().unwrap_or(&normalized);
+    task.attachments
+        .iter()
+        .find(|a| a.file == normalized || a.file.rsplit('/').next().is_some_and(|f| f == bare))
 }
 
 /// Why one imported line was skipped (§8: duplicate subject).
@@ -1485,7 +1854,7 @@ impl Store {
         Ok(())
     }
 
-    fn view(data: &TasksFile, task: &Task) -> TaskView {
+    fn view(&self, data: &TasksFile, task: &Task) -> TaskView {
         let mut blocks: Vec<u64> = data
             .tasks
             .iter()
@@ -1493,9 +1862,15 @@ impl Store {
             .map(|t| t.id)
             .collect();
         blocks.sort_unstable();
+        let attachments = task
+            .attachments
+            .iter()
+            .map(|a| self.attachment_view(task, a, false))
+            .collect();
         TaskView {
             task: task.clone(),
             blocks,
+            attachments,
         }
     }
 
@@ -1564,6 +1939,7 @@ impl Store {
             subject: subject.to_string(),
             description: description.to_string(),
             result: String::new(),
+            attachments: Vec::new(),
             status,
             work_type,
             priority,
@@ -1582,7 +1958,7 @@ impl Store {
         data.next_id += 1;
         data.tasks.push(task.clone());
         write_json_atomic(&dir, "tasks.json", &data)?;
-        Ok(Self::view(&data, &task))
+        Ok(self.view(&data, &task))
     }
 
     /// Import parsed checklist items as tasks (§8, §8.1).
@@ -1703,6 +2079,7 @@ impl Store {
                     subject: item.subject.clone(),
                     description: item.description.clone(),
                     result: String::new(),
+                    attachments: Vec::new(),
                     status,
                     work_type,
                     priority,
@@ -1729,7 +2106,7 @@ impl Store {
                 data.next_id += 1;
                 data.tasks.push(task.clone());
                 in_file.push((item.subject.clone(), item.line, Some(task.id)));
-                report.created.push(Self::view(&data, &task));
+                report.created.push(self.view(&data, &task));
             }
             if !dry_run && !report.created.is_empty() {
                 write_json_atomic(&dir, "tasks.json", &data)?;
@@ -1884,14 +2261,14 @@ impl Store {
         }
         if !task_changed && !cleanup_changed {
             // No-op: return the task without writing, updated_at untouched.
-            return Ok(Self::view(&data, &original));
+            return Ok(self.view(&data, &original));
         }
         if task_changed {
             updated.updated_at = now();
         }
         data.tasks[idx] = updated.clone();
         write_json_atomic(&dir, "tasks.json", &data)?;
-        Ok(Self::view(&data, &updated))
+        Ok(self.view(&data, &updated))
     }
 
     /// §13/#35: manual status change via UI (slice A). Goes through the same
@@ -1978,12 +2355,12 @@ impl Store {
 
         let task_changed = updated != original;
         if !task_changed {
-            return Ok(Self::view(&data, &original));
+            return Ok(self.view(&data, &original));
         }
         updated.updated_at = now();
         data.tasks[idx] = updated.clone();
         write_json_atomic(&dir, "tasks.json", &data)?;
-        Ok(Self::view(&data, &updated))
+        Ok(self.view(&data, &updated))
     }
 
     /// §11: human confirmation flag. Deliberately NOT part of `task_update` —
@@ -2011,14 +2388,14 @@ impl Store {
         }
         if original.human_accepted == accepted {
             // No-op: return the task without writing, updated_at untouched.
-            return Ok(Self::view(&data, &original));
+            return Ok(self.view(&data, &original));
         }
         let mut updated = original;
         updated.human_accepted = accepted;
         updated.updated_at = now();
         data.tasks[idx] = updated.clone();
         write_json_atomic(&dir, "tasks.json", &data)?;
-        Ok(Self::view(&data, &updated))
+        Ok(self.view(&data, &updated))
     }
 
     /// bus-spec §3.1: atomic claim of a task by an agent (Д13 — claim is free and atomic,
@@ -2106,7 +2483,7 @@ impl Store {
             }
         }
         if own && !expired {
-            return Ok(Self::view(&data, &original));
+            return Ok(self.view(&data, &original));
         }
         // §3.1 row 5: somebody else's live claim is still off-limits.
         if let Some(h) = holder.as_deref().filter(|h| *h != agent && !expired) {
@@ -2170,7 +2547,7 @@ impl Store {
                 &format!("lease expired, re-claimed from '{old}'"),
             )?;
         }
-        Ok(Self::view(&data, &updated))
+        Ok(self.view(&data, &updated))
     }
 
     /// bus-spec §3.2: release a claim — back to `pending`, all three claim fields cleared.
@@ -2228,7 +2605,7 @@ impl Store {
                 &format!("released by force from '{old}' (lease expired)"),
             )?;
         }
-        Ok(Self::view(&data, &updated))
+        Ok(self.view(&data, &updated))
     }
 
     /// bus-spec §3.4 (T6/#50): a live agent renews its claim — `lease_until` = now + the default
@@ -2264,7 +2641,7 @@ impl Store {
         updated.updated_at = ts;
         data.tasks[idx] = updated.clone();
         write_json_atomic(&dir, "tasks.json", &data)?;
-        Ok(Self::view(&data, &updated))
+        Ok(self.view(&data, &updated))
     }
 
     /// bus-spec §3.3: pick the next work item for an agent. `None` means "no work" and is
@@ -2306,7 +2683,7 @@ impl Store {
             self.claimant_for_selection(&dir, project, agent, session_id, &ts, typed_work)?;
         Ok(
             select_next(&data, agent, claimant.as_ref(), require_owner, &ts)
-                .map(|t| Self::view(&data, t)),
+                .map(|t| self.view(&data, t)),
         )
     }
 
@@ -2367,7 +2744,7 @@ impl Store {
                 self.claimant_for_selection(&dir, project, agent, session_id, &ts, typed_work)?;
             if let Some(task) = select_next(&data, agent, claimant.as_ref(), true, &ts) {
                 let waited = start.elapsed().as_millis() as u64;
-                return Ok((Some(Self::view(&data, task)), waited));
+                return Ok((Some(self.view(&data, task)), waited));
             }
 
             // Sleep for poll_ms, but don't overshoot deadline
@@ -2511,7 +2888,7 @@ impl Store {
                 None => true,
                 Some(p) => t.priority == p,
             })
-            .map(|t| Self::view(&data, t))
+            .map(|t| self.view(&data, t))
             .collect())
     }
 
@@ -2535,7 +2912,7 @@ impl Store {
                     filters.contains(&t.status)
                 }
             })
-            .map(|t| Self::view(&data, t))
+            .map(|t| self.view(&data, t))
             .collect();
         out.sort_by_key(|v| v.task.id);
         Ok(out)
@@ -2549,7 +2926,226 @@ impl Store {
             .iter()
             .find(|t| t.id == id)
             .ok_or_else(|| StoreError::TaskNotFound(id, project.to_string()))?;
-        Ok(Self::view(&data, task))
+        Ok(self.view(&data, task))
+    }
+
+    // ── #79 attachments ─────────────────────────────────────────────────────
+
+    fn attachments_dir(dir: &Path, task_id: u64) -> PathBuf {
+        dir.join("attachments").join(task_id.to_string())
+    }
+
+    /// Stored attachment record → read view (#79): absolute archive path for the client, plus
+    /// the inline text extract capped by [`ATTACHMENT_TEXT_INLINE_LIMIT`] unless `full_text`.
+    fn attachment_view(&self, task: &Task, att: &Attachment, full_text: bool) -> AttachmentView {
+        let project_dir = self.root.join(&task.project);
+        let absolute = |relative: &str| {
+            let joined = project_dir.join(relative.replace('/', std::path::MAIN_SEPARATOR_STR));
+            std::path::absolute(&joined).unwrap_or(joined)
+        };
+        let text_extract_path = att
+            .text_extract
+            .as_deref()
+            .map(|relative| absolute(relative).display().to_string());
+        let mut inline = None;
+        let mut truncated = false;
+        if let Some(path) = &text_extract_path {
+            // A vanished text file is not fatal: the record still names the original.
+            if let Ok(text) = fs::read_to_string(path) {
+                if full_text || text.chars().count() <= ATTACHMENT_TEXT_INLINE_LIMIT {
+                    inline = Some(text);
+                } else {
+                    inline = Some(text.chars().take(ATTACHMENT_TEXT_INLINE_LIMIT).collect());
+                    truncated = true;
+                }
+            }
+        }
+        AttachmentView {
+            file: att.file.clone(),
+            path: absolute(&att.file).display().to_string(),
+            kind: att.kind,
+            caption: att.caption.clone(),
+            sha256: att.sha256.clone(),
+            added_by: att.added_by.clone(),
+            added_at: att.added_at.clone(),
+            text_extract: inline,
+            text_extract_path,
+            text_extract_truncated: truncated,
+        }
+    }
+
+    /// Attach one file to a task (#79): copies the original into
+    /// `<project>/attachments/<task_id>/`, optionally stores a UTF-8 text extract beside it, and
+    /// appends the light record (relative path, kind, caption, sha256, author, time) to
+    /// tasks.json. No bytes ever enter tasks.json.
+    #[allow(clippy::too_many_arguments)]
+    pub fn task_attach(
+        &self,
+        project: &str,
+        id: u64,
+        file: &Path,
+        text: Option<&Path>,
+        caption: &str,
+        kind: Option<&str>,
+        author: Option<&str>,
+    ) -> Result<AttachmentView> {
+        let kind = match kind {
+            Some(raw) => AttachmentKind::parse(raw)?,
+            None => AttachmentKind::from_file_name(&file.to_string_lossy()),
+        };
+        let dir = self.project_dir(project)?;
+        // Source checks happen before the lock: a bad path never touches the project dir.
+        if !file.exists() {
+            return Err(StoreError::AttachmentSourceNotFound(
+                file.display().to_string(),
+            ));
+        }
+        if !file.is_file() {
+            return Err(StoreError::AttachmentSourceNotFile(
+                file.display().to_string(),
+            ));
+        }
+        let raw_name = file
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .ok_or_else(|| StoreError::AttachmentSourceNotFound(file.display().to_string()))?;
+        let name = sanitize_attachment_name(&raw_name)?;
+        let bytes = fs::read(file).map_err(|e| io_op("read attachment", file, e))?;
+        let text_body = match text {
+            None => None,
+            Some(path) => {
+                let raw = fs::read(path).map_err(|e| io_op("read attachment text", path, e))?;
+                let decoded = String::from_utf8(raw)
+                    .map_err(|_| StoreError::AttachmentTextNotUtf8(path.display().to_string()))?;
+                Some(normalize_attachment_text(&decoded))
+            }
+        };
+        let sha256 = crate::sha256::hex(&bytes);
+        let (record, view) = {
+            let _lock = acquire_lock(&dir)?;
+            let mut data = self.load_tasks(&dir, project)?;
+            let idx = data
+                .tasks
+                .iter()
+                .position(|t| t.id == id)
+                .ok_or_else(|| StoreError::TaskNotFound(id, project.to_string()))?;
+            if data.tasks[idx].status == Status::Deleted {
+                return Err(StoreError::AttachmentTaskDeleted(id));
+            }
+            let adir = Self::attachments_dir(&dir, id);
+            fs::create_dir_all(&adir).map_err(|e| io_op("create attachments dir", &adir, e))?;
+            let stored_name = unique_attachment_name(&adir, &name);
+            let stored_path = adir.join(&stored_name);
+            fs::write(&stored_path, &bytes)
+                .map_err(|e| io_op("write attachment", &stored_path, e))?;
+            let text_rel = match &text_body {
+                None => None,
+                Some(body) => {
+                    // `<original stem>.txt` beside the original: the pair is easy to read.
+                    let stem = name
+                        .rsplit_once('.')
+                        .map(|(stem, _)| stem)
+                        .unwrap_or(&name)
+                        .to_string();
+                    let text_name = unique_attachment_name(&adir, &format!("{stem}.txt"));
+                    let text_path = adir.join(&text_name);
+                    fs::write(&text_path, body.as_bytes())
+                        .map_err(|e| io_op("write attachment text", &text_path, e))?;
+                    Some(format!("attachments/{id}/{text_name}"))
+                }
+            };
+            let record = Attachment {
+                file: format!("attachments/{id}/{stored_name}"),
+                kind,
+                caption: caption.to_string(),
+                text_extract: text_rel,
+                sha256,
+                added_by: author.map(str::to_string),
+                added_at: now(),
+            };
+            let updated_at = now();
+            let task = &mut data.tasks[idx];
+            task.attachments.push(record.clone());
+            task.updated_at = updated_at;
+            write_json_atomic(&dir, "tasks.json", &data)?;
+            let view = self.attachment_view(&data.tasks[idx], &record, false);
+            (record, view)
+        };
+        // One append-only journal line per attach (journal takes its own lock — after the write).
+        let entry = format!(
+            "attachment added to task #{id}: {} ({}, {} bytes, sha256 {})",
+            record.file,
+            record.kind,
+            bytes.len(),
+            record.sha256
+        );
+        self.journal_append(project, &entry, author)?;
+        Ok(view)
+    }
+
+    /// All attachments of one task, in attach order (#79).
+    pub fn task_attachments(&self, project: &str, id: u64) -> Result<Vec<AttachmentView>> {
+        let dir = self.project_dir(project)?;
+        let data = self.load_tasks(&dir, project)?;
+        let task = data
+            .tasks
+            .iter()
+            .find(|t| t.id == id)
+            .ok_or_else(|| StoreError::TaskNotFound(id, project.to_string()))?;
+        Ok(task
+            .attachments
+            .iter()
+            .map(|att| self.attachment_view(task, att, false))
+            .collect())
+    }
+
+    /// One attachment by stored path or bare file name (#79). `full_text` lifts the inline cap
+    /// so the CLI can print the whole extract.
+    pub fn attachment_read(
+        &self,
+        project: &str,
+        id: u64,
+        name: &str,
+        full_text: bool,
+    ) -> Result<AttachmentView> {
+        let dir = self.project_dir(project)?;
+        let data = self.load_tasks(&dir, project)?;
+        let task = data
+            .tasks
+            .iter()
+            .find(|t| t.id == id)
+            .ok_or_else(|| StoreError::TaskNotFound(id, project.to_string()))?;
+        let att = find_attachment(task, name).ok_or_else(|| StoreError::AttachmentNotFound {
+            task_id: id,
+            name: name.to_string(),
+        })?;
+        Ok(self.attachment_view(task, att, full_text))
+    }
+
+    /// Absolute path of a RECORDED attachment file, for the board preview route (#79): only
+    /// files named by a task record are reachable — no traversal, no other project file. A
+    /// record whose file vanished is `AttachmentNotFound` (the UI answers 404).
+    pub fn attachment_path(&self, project: &str, id: u64, name: &str) -> Result<PathBuf> {
+        let dir = self.project_dir(project)?;
+        let data = self.load_tasks(&dir, project)?;
+        let task = data
+            .tasks
+            .iter()
+            .find(|t| t.id == id)
+            .ok_or_else(|| StoreError::TaskNotFound(id, project.to_string()))?;
+        let not_found = || StoreError::AttachmentNotFound {
+            task_id: id,
+            name: name.to_string(),
+        };
+        let att = find_attachment(task, name).ok_or_else(not_found)?;
+        if !att.file.starts_with(&format!("attachments/{id}/")) {
+            return Err(not_found());
+        }
+        let path = dir.join(att.file.replace('/', std::path::MAIN_SEPARATOR_STR));
+        if !path.is_file() {
+            return Err(not_found());
+        }
+        Ok(std::path::absolute(&path).unwrap_or(path))
     }
 
     pub fn journal_append(
@@ -4058,6 +4654,7 @@ mod tests {
             subject: "s".to_string(),
             description: String::new(),
             result: String::new(),
+            attachments: Vec::new(),
             status: Status::InProgress,
             work_type: WorkType::General,
             priority: Priority::default(),
@@ -5897,5 +6494,609 @@ mod tests {
             view.task.work_type == WorkType::Development
                 && view.task.owner.as_deref() == Some("dev-a")
         }));
+    }
+
+    // ── #79 attachments: файл + text_extract + read-view ────────────────────
+
+    const MENU_BYTES: &[u8] = b"\xFF\xD8\xFF\xE0 fake jpeg payload";
+
+    /// Source file OUTSIDE the project (a human points at a photo on disk).
+    fn source_file(dir: &TempDir, name: &str, bytes: &[u8]) -> PathBuf {
+        let src = dir.path().join("_src");
+        fs::create_dir_all(&src).unwrap();
+        let path = src.join(name);
+        fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    fn absolute(path: PathBuf) -> PathBuf {
+        std::path::absolute(path).unwrap()
+    }
+
+    #[test]
+    fn attach_copies_file_and_keeps_tasks_json_light() {
+        let (dir, store) = setup();
+        store.project_create("p").unwrap();
+        create_task(&store, "p", "t");
+        let before = store.task_get("p", 1).unwrap().task.updated_at;
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        let src = source_file(&dir, "menu.jpg", MENU_BYTES);
+
+        let v = store
+            .task_attach("p", 1, &src, None, "меню на неделю", None, Some("human"))
+            .unwrap();
+        // light record: relative path, kind by extension, caption, sha256, author, time
+        assert_eq!(v.file, "attachments/1/menu.jpg");
+        assert_eq!(v.kind, AttachmentKind::Image);
+        assert_eq!(v.caption, "меню на неделю");
+        assert_eq!(v.sha256, crate::sha256::hex(MENU_BYTES));
+        assert_eq!(v.sha256.len(), 64);
+        assert_eq!(v.added_by.as_deref(), Some("human"));
+        assert!(!v.added_at.is_empty());
+        assert!(v.text_extract.is_none() && v.text_extract_path.is_none());
+        assert!(!v.text_extract_truncated);
+        // absolute path for multimodal clients + byte-for-byte round-trip
+        assert_eq!(
+            PathBuf::from(&v.path),
+            absolute(dir.path().join("p/attachments/1/menu.jpg"))
+        );
+        assert_eq!(fs::read(&v.path).unwrap(), MENU_BYTES);
+        // tasks.json stays notebook-readable and git-diffable: no binary payload inside
+        let json = fs::read_to_string(dir.path().join("p/tasks.json")).unwrap();
+        assert!(!json.contains("fake jpeg payload"), "{json}");
+        assert!(json.contains("\"attachments\": ["));
+        assert!(json.contains("\"sha256\": "));
+        // read paths: task_get / task_list carry the same view, updated_at bumped
+        let got = store.task_get("p", 1).unwrap();
+        assert_eq!(got.task.attachments.len(), 1);
+        assert_eq!(got.attachments.len(), 1);
+        assert_eq!(got.attachments[0].file, "attachments/1/menu.jpg");
+        assert!(got.task.updated_at > before, "updated_at must bump");
+        assert_eq!(
+            store.task_list("p", None, None, None).unwrap()[0]
+                .attachments
+                .len(),
+            1
+        );
+        // serialized view carries the absolute path once, not the stored twin
+        let view_json = serde_json::to_value(&got).unwrap();
+        assert_eq!(
+            view_json["attachments"][0]["path"],
+            v.path.as_str(),
+            "{view_json}"
+        );
+        assert!(view_json["attachments"][0]["text_extract"].is_null());
+    }
+
+    #[test]
+    fn attach_text_extract_is_normalized_and_inlined_with_limit() {
+        let (dir, store) = setup();
+        store.project_create("p").unwrap();
+        create_task(&store, "p", "t");
+        let img = source_file(&dir, "screen.png", b"\x89PNG\r\n\x1a\n fake");
+        let long = "х".repeat(ATTACHMENT_TEXT_INLINE_LIMIT + 100);
+        let txt = source_file(
+            &dir,
+            "screen.txt",
+            format!("\u{feff}меню:\r\n- борщ\r\n- {long}").as_bytes(),
+        );
+
+        let v = store
+            .task_attach("p", 1, &img, Some(&txt), "", None, None)
+            .unwrap();
+        assert_eq!(v.kind, AttachmentKind::Image);
+        assert_eq!(v.added_by, None);
+        // text lives in its own UTF-8 file next to the original: BOM stripped, LF, trailing newline
+        let text_path = v.text_extract_path.clone().unwrap();
+        assert_eq!(
+            PathBuf::from(&text_path),
+            absolute(dir.path().join("p/attachments/1/screen.txt"))
+        );
+        assert_eq!(v.file, "attachments/1/screen.png");
+        let stored = fs::read_to_string(&text_path).unwrap();
+        assert!(stored.starts_with("меню:\n- борщ\n- "), "{stored:.40}");
+        assert!(stored.ends_with('\n'));
+        assert!(!stored.contains('\r'));
+        // inline copy is capped for the wire, the stored file keeps everything
+        let inline = v.text_extract.as_deref().unwrap();
+        assert_eq!(inline.chars().count(), ATTACHMENT_TEXT_INLINE_LIMIT);
+        assert!(v.text_extract_truncated);
+        // explicit full read returns the whole extract
+        let full = store.attachment_read("p", 1, "screen.png", true).unwrap();
+        assert_eq!(
+            full.text_extract.as_deref().unwrap().chars().count(),
+            stored.chars().count()
+        );
+        assert!(!full.text_extract_truncated);
+        // default read is capped like the view
+        let capped = store.attachment_read("p", 1, "screen.png", false).unwrap();
+        assert!(capped.text_extract_truncated);
+        assert_eq!(
+            capped.text_extract.as_deref().unwrap().chars().count(),
+            ATTACHMENT_TEXT_INLINE_LIMIT
+        );
+    }
+
+    #[test]
+    fn attach_kind_and_name_rules() {
+        let (dir, store) = setup();
+        store.project_create("p").unwrap();
+        create_task(&store, "p", "t");
+        let img = source_file(&dir, "shot.png", b"png");
+        // explicit kind wins over the extension
+        let shot = store
+            .task_attach("p", 1, &img, None, "", Some("screenshot"), None)
+            .unwrap();
+        assert_eq!(shot.kind, AttachmentKind::Screenshot);
+        // invalid kind: exact error, nothing written
+        let before = fs::read(dir.path().join("p/tasks.json")).unwrap();
+        assert!(matches!(
+            store.task_attach("p", 1, &img, None, "", Some("photo"), None),
+            Err(StoreError::AttachmentKindInvalid(k)) if k == "photo"
+        ));
+        assert_eq!(fs::read(dir.path().join("p/tasks.json")).unwrap(), before);
+        // documents by extension; unknown extensions fall back to document
+        let doc = source_file(&dir, "report.pdf", b"%PDF-1.7");
+        assert_eq!(
+            store
+                .task_attach("p", 1, &doc, None, "", None, None)
+                .unwrap()
+                .kind,
+            AttachmentKind::Document
+        );
+        let weird = source_file(&dir, "raw.bin", b"\x00\x01");
+        assert_eq!(
+            store
+                .task_attach("p", 1, &weird, None, "", None, None)
+                .unwrap()
+                .kind,
+            AttachmentKind::Document
+        );
+        // the same name twice does not overwrite the first file
+        let second = store
+            .task_attach("p", 1, &img, None, "", None, None)
+            .unwrap();
+        assert_ne!(second.file, shot.file);
+        assert!(second.file.ends_with("shot-2.png"), "{}", second.file);
+        assert_eq!(fs::read(&shot.path).unwrap(), b"png");
+        // name sanitizing: separators and reserved characters never escape the dir
+        assert_eq!(
+            sanitize_attachment_name("a?b:c*.png").unwrap(),
+            "a_b_c_.png"
+        );
+        assert_eq!(
+            sanitize_attachment_name("  меню 1.png ").unwrap(),
+            "меню 1.png"
+        );
+        assert!(sanitize_attachment_name("..").is_err());
+        assert!(sanitize_attachment_name("").is_err());
+        let long = format!("{}.png", "я".repeat(200));
+        assert!(sanitize_attachment_name(&long).unwrap().chars().count() <= 120);
+    }
+
+    #[test]
+    fn attachments_read_by_name_and_missing_errors() {
+        let (dir, store) = setup();
+        store.project_create("p").unwrap();
+        create_task(&store, "p", "t");
+        let src = source_file(&dir, "menu.jpg", MENU_BYTES);
+        store
+            .task_attach("p", 1, &src, None, "обед", None, Some("human"))
+            .unwrap();
+        // by file name and by stored relative path — same record
+        let by_name = store.attachment_read("p", 1, "menu.jpg", false).unwrap();
+        let by_rel = store
+            .attachment_read("p", 1, "attachments/1/menu.jpg", false)
+            .unwrap();
+        assert_eq!(by_name.file, by_rel.file);
+        assert_eq!(by_name.caption, "обед");
+        assert!(matches!(
+            store.attachment_read("p", 1, "ghost.jpg", false),
+            Err(StoreError::AttachmentNotFound { .. })
+        ));
+        assert!(matches!(
+            store.attachment_read("p", 99, "menu.jpg", false),
+            Err(StoreError::TaskNotFound(99, _))
+        ));
+        assert_eq!(store.task_attachments("p", 1).unwrap().len(), 1);
+        assert!(store.task_attachments("p", 2).is_err());
+    }
+
+    #[test]
+    fn attachment_path_only_serves_recorded_files() {
+        let (dir, store) = setup();
+        store.project_create("p").unwrap();
+        create_task(&store, "p", "t");
+        let src = source_file(&dir, "menu.jpg", MENU_BYTES);
+        store
+            .task_attach("p", 1, &src, None, "", None, None)
+            .unwrap();
+
+        let ok = store.attachment_path("p", 1, "menu.jpg").unwrap();
+        assert_eq!(ok, absolute(dir.path().join("p/attachments/1/menu.jpg")));
+        // only files that a task record names are reachable: no traversal, no other project file
+        for attack in [
+            "..",
+            "../project.json",
+            "..\\project.json",
+            "attachments/../project.json",
+        ] {
+            assert!(
+                store.attachment_path("p", 1, attack).is_err(),
+                "traversal must be refused: {attack}"
+            );
+        }
+        // a record whose file vanished from disk is not served
+        fs::remove_file(&ok).unwrap();
+        assert!(store.attachment_path("p", 1, "menu.jpg").is_err());
+    }
+
+    #[test]
+    fn attach_errors_do_not_mutate() {
+        let (dir, store) = setup();
+        store.project_create("p").unwrap();
+        create_task(&store, "p", "t");
+        let before = fs::read(dir.path().join("p/tasks.json")).unwrap();
+        let missing = dir.path().join("_src/nope.jpg");
+        assert!(matches!(
+            store.task_attach("p", 1, &missing, None, "", None, None),
+            Err(StoreError::AttachmentSourceNotFound(_))
+        ));
+        // directory instead of a file
+        let img = source_file(&dir, "menu.jpg", MENU_BYTES);
+        assert!(matches!(
+            store.task_attach("p", 1, &dir.path().join("_src"), None, "", None, None),
+            Err(StoreError::AttachmentSourceNotFile(_))
+        ));
+        // non-UTF-8 text extract
+        let bad = source_file(&dir, "ocr.txt", &[0xFF, 0xFE, 0x00]);
+        assert!(matches!(
+            store.task_attach("p", 1, &img, Some(&bad), "", None, None),
+            Err(StoreError::AttachmentTextNotUtf8(_))
+        ));
+        assert_eq!(fs::read(dir.path().join("p/tasks.json")).unwrap(), before);
+        // deleted tasks take no attachments
+        store
+            .task_update("p", 1, None, None, None, Some("deleted"), None, None, None)
+            .unwrap();
+        assert!(matches!(
+            store.task_attach("p", 1, &img, None, "", None, None),
+            Err(StoreError::AttachmentTaskDeleted(1))
+        ));
+        // unknown task id
+        assert!(matches!(
+            store.task_attach("p", 42, &img, None, "", None, None),
+            Err(StoreError::TaskNotFound(42, _))
+        ));
+    }
+
+    #[test]
+    fn legacy_file_without_attachments_reads_empty_and_is_not_rewritten() {
+        let (dir, store) = setup();
+        store.project_create("p").unwrap();
+        create_task(&store, "p", "legacy");
+        let path = dir.path().join("p/tasks.json");
+        let mut data: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        data["tasks"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("attachments");
+        fs::write(&path, serde_json::to_vec_pretty(&data).unwrap()).unwrap();
+        let before = fs::read(&path).unwrap();
+
+        let view = store.task_get("p", 1).unwrap();
+        assert!(view.task.attachments.is_empty());
+        assert!(view.attachments.is_empty());
+        assert_eq!(fs::read(&path).unwrap(), before, "read must not rewrite");
+        // any later write migrates the file: every task carries the key
+        create_task(&store, "p", "second");
+        let text = fs::read_to_string(&path).unwrap();
+        let data: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert!(
+            data["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|t| t["attachments"] == serde_json::json!([]))
+        );
+    }
+
+    // ── #80 повторяющиеся таски: repeat + генерация следующего инстанса ─────
+
+    fn weekly() -> Repeat {
+        Repeat {
+            interval_days: 7,
+            anchor: RepeatAnchor::Completion,
+        }
+    }
+
+    #[test]
+    fn repeat_argument_parsing() {
+        assert_eq!(parse_repeat_arg("7d").unwrap(), Some(weekly()));
+        assert_eq!(parse_repeat_arg("7").unwrap(), Some(weekly()));
+        assert_eq!(parse_repeat_arg(" 1 DAY ").unwrap().unwrap().interval_days, 1);
+        assert_eq!(parse_repeat_arg("30d").unwrap().unwrap().interval_days, 30);
+        assert_eq!(parse_repeat_arg("off").unwrap(), None);
+        assert_eq!(parse_repeat_arg("none").unwrap(), None);
+        assert!(matches!(
+            parse_repeat_arg("0d"),
+            Err(StoreError::RepeatInterval(0))
+        ));
+        assert!(matches!(
+            parse_repeat_arg("366d"),
+            Err(StoreError::RepeatInterval(366))
+        ));
+        assert!(matches!(
+            parse_repeat_arg("неделя"),
+            Err(StoreError::RepeatInvalid(_))
+        ));
+        assert_eq!(
+            parse_repeat_anchor("scheduled").unwrap(),
+            RepeatAnchor::Scheduled
+        );
+        assert_eq!(
+            parse_repeat_anchor("completion").unwrap(),
+            RepeatAnchor::Completion
+        );
+        assert!(matches!(
+            parse_repeat_anchor("weekly"),
+            Err(StoreError::RepeatAnchorInvalid(_))
+        ));
+    }
+
+    #[test]
+    fn repeat_set_clear_noop_and_legacy_read() {
+        let (dir, store) = setup();
+        store.project_create("p").unwrap();
+        create_task(&store, "p", "weekly audit");
+        let path = dir.path().join("p/tasks.json");
+        // legacy file without the field reads null and is not rewritten
+        let mut data: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        data["tasks"][0].as_object_mut().unwrap().remove("repeat");
+        fs::write(&path, serde_json::to_vec_pretty(&data).unwrap()).unwrap();
+        let before = fs::read(&path).unwrap();
+        let legacy = store.task_get("p", 1).unwrap();
+        assert_eq!(legacy.task.repeat, None);
+        assert_eq!(legacy.task.recurring_from, None);
+        assert_eq!(fs::read(&path).unwrap(), before, "read must not rewrite");
+        // set → persisted, key order lease_until < repeat < blocked_by
+        let set = store.task_set_repeat("p", 1, Some(weekly())).unwrap();
+        assert_eq!(set.task.repeat, Some(weekly()));
+        let text = fs::read_to_string(&path).unwrap();
+        let lease = text.find("\"lease_until\"").unwrap();
+        let repeat = text.find("\"repeat\"").unwrap();
+        let blocked = text.find("\"blocked_by\"").unwrap();
+        assert!(lease < repeat && repeat < blocked, "{text}");
+        assert!(text.contains("\"recurring_from\": null"));
+        // no-op: same value writes nothing and does not bump updated_at
+        let bytes = fs::read(&path).unwrap();
+        let same = store.task_set_repeat("p", 1, Some(weekly())).unwrap();
+        assert_eq!(same.task.updated_at, set.task.updated_at);
+        assert_eq!(fs::read(&path).unwrap(), bytes, "no-op must not write");
+        // off → null, and a completion no longer spawns
+        let off = store.task_set_repeat("p", 1, None).unwrap();
+        assert_eq!(off.task.repeat, None);
+        store
+            .task_update("p", 1, None, None, None, Some("completed"), None, None, None)
+            .unwrap();
+        assert_eq!(store.task_list("p", None, None, None).unwrap().len(), 1);
+        // deleted tasks refuse the change
+        store
+            .task_create("p", "gone", "", None, None, None, None)
+            .unwrap();
+        store
+            .task_update("p", 2, None, None, None, Some("deleted"), None, None, None)
+            .unwrap();
+        assert!(matches!(
+            store.task_set_repeat("p", 2, Some(weekly())),
+            Err(StoreError::RepeatDeletedTask(2))
+        ));
+    }
+
+    #[test]
+    fn completion_spawns_exactly_one_next_instance() {
+        let (dir, store) = setup();
+        store.project_create("p").unwrap();
+        store
+            .task_create("p", "weekly audit", "сверить логи", Some("pending"), Some("high"), None, None)
+            .unwrap();
+        store.task_set_repeat("p", 1, Some(weekly())).unwrap();
+        store
+            .comment_add("p", 1, "human", "человек", "цикл 1 закрыт вручную")
+            .unwrap();
+        store
+            .task_update("p", 1, None, None, Some("итог цикла 1"), None, None, None, None)
+            .unwrap();
+        store
+            .task_update("p", 1, None, None, None, Some("completed"), None, None, None)
+            .unwrap();
+
+        let tasks = store.task_list("p", None, None, None).unwrap();
+        assert_eq!(tasks.len(), 2, "exactly one next instance");
+        let next = tasks.iter().find(|t| t.task.id == 2).unwrap();
+        assert_eq!(next.task.status, Status::Pending);
+        assert_eq!(next.task.subject, "weekly audit");
+        assert_eq!(next.task.description, "сверить логи");
+        assert_eq!(next.task.priority, Priority::High);
+        assert_eq!(next.task.repeat, Some(weekly()));
+        assert_eq!(next.task.recurring_from, Some(1));
+        assert_eq!(next.task.result, "");
+        assert!(next.task.blocked_by.is_empty());
+        assert!(next.task.claimed_by.is_none());
+        assert!(next.task.claimed_at.is_none());
+        assert!(next.task.lease_until.is_none());
+        assert!(!next.task.human_accepted);
+        // the closed cycle keeps its history: result, comments, attachments list
+        let old = store.task_get("p", 1).unwrap();
+        assert_eq!(old.task.status, Status::Completed);
+        assert_eq!(old.task.result, "итог цикла 1");
+        assert_eq!(old.task.repeat, Some(weekly()));
+        assert_eq!(store.comments_read("p", 1).unwrap().comments.len(), 1);
+        // the generation is journaled, the file stays valid and is written once
+        let journal = store.journal_read("p", None).unwrap();
+        assert!(
+            journal
+                .iter()
+                .any(|e| e.text.contains("next instance #2")),
+            "{journal:?}"
+        );
+        let persisted: serde_json::Value =
+            serde_json::from_slice(&fs::read(dir.path().join("p/tasks.json")).unwrap()).unwrap();
+        assert_eq!(persisted["tasks"].as_array().unwrap().len(), 2);
+        assert_eq!(persisted["next_id"], 3);
+    }
+
+    #[test]
+    fn reopen_and_recomplete_does_not_duplicate() {
+        let (_dir, store) = setup();
+        store.project_create("p").unwrap();
+        create_task(&store, "p", "weekly audit");
+        store.task_set_repeat("p", 1, Some(weekly())).unwrap();
+        let complete = |status: &str| {
+            store
+                .task_update("p", 1, None, None, None, Some(status), None, None, None)
+                .unwrap();
+        };
+        complete("completed");
+        assert_eq!(store.task_list("p", None, None, None).unwrap().len(), 2);
+        // reopen the closed cycle and close it again: the link already exists → no dup
+        complete("pending");
+        complete("in_progress");
+        complete("completed");
+        let tasks = store.task_list("p", None, None, None).unwrap();
+        assert_eq!(tasks.len(), 2, "reopen must not duplicate the instance");
+        assert_eq!(
+            tasks
+                .iter()
+                .filter(|t| t.task.recurring_from == Some(1))
+                .count(),
+            1
+        );
+        // a hand-created task never spawns anything
+        store
+            .task_create("p", "one-off", "", None, None, None, None)
+            .unwrap();
+        store
+            .task_update("p", 3, None, None, None, Some("completed"), None, None, None)
+            .unwrap();
+        assert_eq!(store.task_list("p", None, None, None).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn next_instance_drops_blocked_by_and_attachment_records() {
+        let (dir, store) = setup();
+        store.project_create("p").unwrap();
+        create_task(&store, "p", "blocker");
+        store
+            .task_update("p", 3, None, None, None, Some("deleted"), None, None, None)
+            .ok();
+        store
+            .task_create("p", "recurring with links", "", None, None, None, Some(vec![1]))
+            .unwrap();
+        store.task_set_repeat("p", 2, Some(weekly())).unwrap();
+        let src = dir.path().join("menu.jpg");
+        fs::write(&src, b"\xff\xd8 fake").unwrap();
+        store
+            .task_attach("p", 2, &src, None, "цикл 1", None, None)
+            .unwrap();
+        store
+            .task_update("p", 2, None, None, None, Some("completed"), None, None, None)
+            .unwrap();
+
+        let next = store.task_get("p", 4).unwrap();
+        assert_eq!(next.task.recurring_from, Some(2));
+        assert!(
+            next.task.blocked_by.is_empty(),
+            "closed-cycle links are not copied: {:?}",
+            next.task.blocked_by
+        );
+        assert!(
+            next.task.attachments.is_empty() && next.attachments.is_empty(),
+            "attachment records belong to the closed cycle"
+        );
+        // the closed cycle keeps its own attachment and files
+        let old = store.task_get("p", 2).unwrap();
+        assert_eq!(old.task.attachments.len(), 1);
+        assert!(Path::new(&old.attachments[0].path).is_file());
+    }
+
+    #[test]
+    fn status_route_completion_spawns_next_instance() {
+        let (_dir, store) = setup();
+        store.project_create("p").unwrap();
+        create_task(&store, "p", "board route audit");
+        store.task_set_repeat("p", 1, Some(weekly())).unwrap();
+        store.task_set_status("p", 1, "completed", None).unwrap();
+        let tasks = store.task_list("p", None, None, None).unwrap();
+        assert_eq!(tasks.len(), 2);
+        assert_eq!(tasks[1].task.recurring_from, Some(1));
+    }
+
+    #[test]
+    fn workflow_passed_completion_spawns_next_instance() {
+        let (_dir, store) = bus_setup();
+        store
+            .task_create("p", "release audit", "", Some("pending"), None, None, None)
+            .unwrap();
+        store.task_set_repeat("p", 1, Some(weekly())).unwrap();
+        store
+            .task_workflow(
+                "p",
+                1,
+                WorkflowAction::Start {
+                    expected: "ok".into(),
+                },
+            )
+            .unwrap();
+        register_worker(&store, "dev", "developer");
+        register_worker(&store, "tester", "tester");
+        store
+            .task_claim_with_session("p", 1, "dev", false, None, Some("session-dev"))
+            .unwrap();
+        store
+            .task_workflow(
+                "p",
+                1,
+                WorkflowAction::Submit {
+                    worker: Worker {
+                        agent: "dev".into(),
+                        session: "session-dev".into(),
+                        attempt: 1,
+                    },
+                    revision: "rev-1".into(),
+                    summary: "готово".into(),
+                },
+            )
+            .unwrap();
+        store
+            .task_claim_with_session("p", 1, "tester", false, None, Some("session-tester"))
+            .unwrap();
+        store
+            .task_workflow(
+                "p",
+                1,
+                WorkflowAction::Verify {
+                    worker: Worker {
+                        agent: "tester".into(),
+                        session: "session-tester".into(),
+                        attempt: 2,
+                    },
+                    report: Report {
+                        revision: "rev-1".into(),
+                        check: "cargo test".into(),
+                        observed: "ok".into(),
+                        exit_code: 0,
+                    },
+                },
+            )
+            .unwrap();
+        let tasks = store.task_list("p", None, None, None).unwrap();
+        assert_eq!(tasks.len(), 2, "verified completion spawns the next instance");
+        assert_eq!(tasks[0].task.status, Status::Completed);
+        assert_eq!(tasks[1].task.recurring_from, Some(1));
+        assert_eq!(tasks[1].task.status, Status::Pending);
+        assert_eq!(tasks[1].task.repeat, Some(weekly()));
     }
 }

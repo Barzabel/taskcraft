@@ -36,12 +36,13 @@ data/<project>/
   ABOUT.md       editable project context in Markdown (absent = empty)
   tasks.json     { project, next_id, tasks: [Task] }
   agents.json    { project, agents: [AgentRegistration] } (absent = empty)
+  attachments/<task_id>/  original files + their .txt text extracts (absent = none)
   JOURNAL.md     append-only markdown log
 ```
 
 The project page is available through **О проекте** in the board. A human edits its description, absolute HTTP(S) links and `ABOUT.md` through the UI; an agent reads it with `project_get` and can edit it with `project_update` only when `role="manager"`. Actual changes record `author` and server-side `updated_at`; legacy projects need no migration. This editable state is separate from the append-only journal.
 
-**Task fields (key order is part of the file format):** `id`, `project`, `subject`, `description`, `result`, `status`, `work_type` (`general|analysis|design|development|testing|coordination|acceptance`, default `general`), `priority` (`low|medium|high|critical`, default `medium`), `human_accepted` (bool, default `false`), `owner` (nullable), `claimed_by`, `claimed_at`, `lease_until`, `blocked_by` (stored), `created_at`, `updated_at`. Responses add computed `blocks`. Fields introduced in later versions carry `#[serde(default)]`, so older files keep reading cleanly. There is no separately editable `required_role`: the role mapping is derived from `work_type`.
+**Task fields (key order is part of the file format):** `id`, `project`, `subject`, `description`, `result`, `attachments` (light records of attached files, `[]` by default), `status`, `work_type` (`general|analysis|design|development|testing|coordination|acceptance`, default `general`), `priority` (`low|medium|high|critical`, default `medium`), `human_accepted` (bool, default `false`), `owner` (nullable), `claimed_by`, `claimed_at`, `lease_until`, `blocked_by` (stored), `created_at`, `updated_at`. Responses add computed `blocks` and the attachment read view. Fields introduced in later versions carry `#[serde(default)]`, so older files keep reading cleanly. There is no separately editable `required_role`: the role mapping is derived from `work_type`.
 
 **Statuses:** `backlog → refinement → pending → in_progress → testing → blocked → completed`, plus hidden `deleted` (visible via `task_get` or explicit filter). Ids are sequential per project and never reused.
 
@@ -65,6 +66,9 @@ taskcraft-cli task next [<project>] --agent <a> [--role <r>] [--require-owner] [
 taskcraft-cli task wait [<project>] --agent <a> [--timeout-ms <ms>] [--poll-ms <ms>] [--session-id <id>]
 taskcraft-cli task comment add [<project>] <id> --author <a> --role <r> --text <text>
 taskcraft-cli task comment list [<project>] <id> [--limit <n>]
+taskcraft-cli task attach [<project>] <id> --file <path> [--text <path>] [--caption <text>] [--kind image|screenshot|document] [--author <name>]
+taskcraft-cli task attachments list [<project>] <id>
+taskcraft-cli task attachments get [<project>] <id> --file <name|path> [--full]
 taskcraft-cli agent register [<project>] --agent-id <id> [--session-id <id>] --role <r> [--role <r> ...] [--capability <c> ...] [--lease-ttl <sec>]
 taskcraft-cli agent heartbeat [<project>] --agent-id <id> --session-id <id> [--capability <c> ...] [--lease-ttl <sec>]
 taskcraft-cli agent drain [<project>] --agent-id <id> --session-id <id>
@@ -195,6 +199,36 @@ task calls keep working without registration; no independent `required_role` or
 existing claims and general work are unaffected. MCP identity mutations emit JSON events to
 stderr with `request_id` and only the first eight session-id characters.
 
+### Attachments: photo, screenshot, document (#79)
+
+An attachment has three layers: the **original** file is copied to
+`data/<project>/attachments/<task_id>/`, a **text extract** (OCR output or a written excerpt)
+is stored in a UTF-8 `.txt` beside it, and `tasks.json` keeps only a light record
+(`file`, `kind`, `caption`, `sha256`, `added_by`, `added_at`, `text_extract`) — no bytes ever
+enter the JSON, so the file stays notebook-readable and diffable.
+
+```sh
+taskcraft-cli task attach ticket 12 --file menu.jpg --text menu-ocr.txt --caption "меню на неделю" --author human
+taskcraft-cli task attach ticket 12 --file shot.png --kind screenshot --caption "ошибка на доске"
+taskcraft-cli task attachments list ticket 12
+taskcraft-cli task attachments get ticket 12 --file menu.jpg [--full]
+```
+
+`kind` defaults to `image` for known image extensions and `document` otherwise; `screenshot`
+must be explicit. Names are sanitized (`<>:"|?*` and separators become `_`, 1..120 chars) and a
+taken name becomes `menu-2.jpg`, so nothing is overwritten. Adding an attachment bumps
+`updated_at` and appends one `JOURNAL.md` line. Deleting a task closes it for attachments; files
+stay on disk.
+
+Agents need no OCR and no image input: `task_get` (and `task_list`) return every attachment with
+the absolute `path` of the original, the inline `text_extract` (capped at 4000 chars, marked by
+`text_extract_truncated`) and `text_extract_path` for the full text. A multimodal client can open
+`path` directly. The board shows an image preview in the task drawer with the extract as a
+collapsible block, served by `GET /attachments/<task_id>/<name>?project=<p>`; only recorded files
+are reachable, everything else (including `..` traversal) answers 404. No new MCP tool is added —
+the tool count stays 23.
+
+
 ## MCP server
 
 ```sh
@@ -268,7 +302,7 @@ POST /api/tasks/{id}/edit?project=<name>        { subject?, description?, priori
 - Payloads are strict — unknown keys give `400`. Project creation accepts only `name`, returns `201` with `{name, created_at}`, maps an existing directory to `409 project already exists: '<name>'` and invalid names to the existing `400 invalid project name: …` validation. Task create always lands in `backlog`; transfer works only from `backlog`, accept only on `completed` (otherwise `409`). Status change: `status` must be one of `backlog, refinement, pending, in_progress, testing, blocked, completed` (not `deleted`); `in_progress` requires `owner` (existing or provided); `deleted` is not allowed via UI.
 - Anti-CSRF / DNS-rebind: `Content-Type: application/json` is required (else `415`); `Origin` (when present) and `Host` must match the actual listener on `127.0.0.1:<port>` or `localhost:<port>` (else `403`). A refused request never touches the files.
 - Writes go through the same store as CLI/MCP (per-project lock file + atomic replace), so board and agent writes cannot corrupt the files.
-- Read API: `GET /api/projects`, `GET /api/project?project=<name>`, `GET /api/tasks?project=<name>`. Task JSON includes `work_type`; legacy files report `general`. Any other method or path → `405` / `404`. Errors are `{ "error": "..." }`. UI create/edit payloads do not accept `work_type`; edits to existing typed tasks still validate the resulting owner through the same store path.
+- Read API: `GET /api/projects`, `GET /api/project?project=<name>`, `GET /api/tasks?project=<name>`. Task JSON includes `work_type` and the attachment read view (`[]` when none); legacy files report `general`. Attachments are served by `GET /attachments/<task_id>/<name>?project=<name>` — recorded files only, content type by extension, traversal → `404`, missing `project` → `400`. Any other method or path → `405` / `404`. Errors are `{ "error": "..." }`. UI create/edit payloads do not accept `work_type`; edits to existing typed tasks still validate the resulting owner through the same store path.
 
 ## Development
 
@@ -277,6 +311,7 @@ cargo test                       # unit tests: storage + all 23 MCP handlers + u
 python scripts/probe_mcp.py      # MCP stdio end-to-end probe → PROBE OK
 python scripts/probe_parallel.py # concurrent writers: 2 processes × 5 creates × 10 rounds → PARALLEL OK
 python scripts/probe_ui.py       # board HTTP contract + human write actions → UI PROBE OK
+python scripts/probe_attachments.py # attachments: CLI + MCP task_get + preview route → PROBE ATTACHMENTS OK
 python scripts/probe_bus_agent.py# bus agent POC: 2 agents × task_wait/claim/complete → BUS AGENT POC OK
 ```
 

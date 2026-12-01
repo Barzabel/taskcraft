@@ -13,6 +13,7 @@
 //!   POST /api/tasks/{id}/status?project=<n>    -> manual status change (payload {status, owner?})
 //!   POST /api/tasks/{id}/edit?project=<n>      -> edit subject/description/priority/owner/blocked_by
 //!   GET/POST /api/tasks/{id}/comments?project=<n> -> read/append comments
+//!   GET  /attachments/{id}/{name}?project=<n>  -> original bytes of a recorded attachment (#79)
 //! Write security (checked BEFORE the payload is parsed): Content-Type must be
 //! application/json (else 415); Origin (if present) and Host must match the ACTUAL
 //! bind port — `127.0.0.1:<port>` / `localhost:<port>` (else 403). Since #59/DEF-10
@@ -697,11 +698,73 @@ fn error_status(e: &StoreError) -> u16 {
     match e {
         StoreError::ProjectNotFound { .. }
         | StoreError::InvalidProjectName(_)
-        | StoreError::TaskNotFound(_, _) => 404,
+        | StoreError::TaskNotFound(_, _)
+        | StoreError::AttachmentNotFound { .. } => 404,
         StoreError::Workflow(_) => 409,
         StoreError::Corrupt(_) | StoreError::Busy(_) | StoreError::Io(_) => 500,
         // User input errors (empty subject, invalid status/priority, blocked_by, ...).
         _ => 400,
+    }
+}
+
+/// Content type of a served attachment by extension (#79). Images get their real type so the
+/// board can show a preview; anything unknown is offered as a download.
+fn attachment_content_type(name: &str) -> &'static str {
+    let ext = name
+        .rsplit_once('.')
+        .map(|(_, ext)| ext.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        "svg" => "image/svg+xml",
+        "pdf" => "application/pdf",
+        "txt" | "md" | "csv" | "json" | "log" => "text/plain; charset=utf-8",
+        _ => "application/octet-stream",
+    }
+}
+
+/// 200 with raw bytes (the board's attachment preview, #79).
+fn binary_response(content_type: &str, body: &[u8]) -> Vec<u8> {
+    let mut out = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n\
+         X-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    out.extend_from_slice(body);
+    out
+}
+
+/// GET /attachments/{task_id}/{name}?project=<p> (#79): the original bytes of an attachment for
+/// the drawer preview. Only files named by a task record are reachable — the store resolves the
+/// record, so path traversal and other project files answer 404. The project travels in the
+/// query because one board serves several projects.
+fn handle_attachment(req: &Request, store: &Store) -> Vec<u8> {
+    let rest = req
+        .path
+        .strip_prefix("/attachments/")
+        .expect("route checked by caller");
+    let Some((id, name)) = rest.split_once('/') else {
+        return json_response(404, &error_body("not found"));
+    };
+    let id = match id.parse::<u64>() {
+        Ok(id) => id,
+        Err(_) => return json_response(400, &error_body(&format!("invalid task id: '{id}'"))),
+    };
+    let name = percent_decode(name);
+    let Some(project) = query_param(&req.query, "project") else {
+        return json_response(400, &error_body("missing query parameter: project"));
+    };
+    match store.attachment_path(&project, id, &name) {
+        Ok(path) => match std::fs::read(&path) {
+            Ok(bytes) => binary_response(attachment_content_type(&name), &bytes),
+            Err(e) => json_response(500, &error_body(&format!("read attachment: {e}"))),
+        },
+        Err(e) => json_response(error_status(&e), &error_body(&e.to_string())),
     }
 }
 
@@ -787,6 +850,10 @@ fn route(req: &Request, store: &Store) -> Vec<u8> {
             Ok(n) => handle_comments_get(req, store, n),
             Err(_) => json_response(400, &error_body(&format!("invalid task id: '{id}'"))),
         };
+    }
+    // GET /attachments/{task_id}/{name} (#79) — the drawer preview; a path-parameter route.
+    if req.path.starts_with("/attachments/") {
+        return handle_attachment(req, store);
     }
     match req.path.as_str() {
         "/" | "/index.html" => html_response(INDEX_HTML.as_bytes()),
@@ -887,6 +954,48 @@ mod tests {
         assert!(!INDEX_HTML.contains("http://"));
         assert!(!INDEX_HTML.contains("https://"));
         assert!(!INDEX_HTML.contains("//cdn."));
+    }
+
+    /// #79: the drawer preview reads bytes from a recorded attachment only.
+    #[test]
+    fn attachment_route_serves_recorded_bytes_and_refuses_traversal() {
+        let (dir, store) = write_store();
+        store
+            .task_create("p", "t", "", None, None, None, None)
+            .unwrap();
+        let src = dir.path().join("menu.png");
+        std::fs::write(&src, b"\x89PNG\r\n\x1a\nbytes").unwrap();
+        store
+            .task_attach("p", 1, &src, None, "меню", None, None)
+            .unwrap();
+
+        let resp = route(&req("GET", "/attachments/1/menu.png", "project=p"), &store);
+        let head = String::from_utf8_lossy(&resp[..resp.len() - 12]).to_string();
+        assert!(head.starts_with("HTTP/1.1 200 OK"), "{head}");
+        assert!(head.contains("Content-Type: image/png"), "{head}");
+        assert!(resp.ends_with(b"\x89PNG\r\n\x1a\nbytes"));
+        // beyond the recorded set nothing is reachable: traversal, other project files, other ids
+        for attack in [
+            "/attachments/1/..%2Fproject.json",
+            "/attachments/1/project.json",
+            "/attachments/9/menu.png",
+        ] {
+            let (status, _, _) = resp_parts(&route(&req("GET", attack, "project=p"), &store));
+            assert_eq!(status, 404, "{attack}");
+        }
+        assert_eq!(
+            resp_parts(&route(&req("GET", "/attachments/1/menu.png", ""), &store)).0,
+            400,
+            "project is required"
+        );
+        assert_eq!(
+            resp_parts(&route(
+                &req("GET", "/attachments/1/menu.png", "project=ghost"),
+                &store
+            ))
+            .0,
+            404
+        );
     }
 
     #[test]

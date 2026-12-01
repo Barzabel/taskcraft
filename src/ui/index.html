@@ -180,6 +180,17 @@ code { font-size: 12px; color: var(--text); }
 .drawer-time dt { font-size: 12px; color: var(--text-3); }
 .drawer-time dd { margin: 0; font-family: var(--mono); font-variant-numeric: tabular-nums; }
 
+/* ---------- attachments (#79) ---------- */
+.attachments { display: flex; flex-direction: column; gap: 16px; }
+.attachment { display: flex; flex-direction: column; gap: 6px; }
+.attachment-figure { display: block; padding: 8px; background: var(--bg); border: 1px solid var(--border); border-radius: var(--radius-card); }
+.attachment-figure:hover { border-color: var(--border-hover); }
+.attachment-preview { display: block; max-width: 100%; max-height: 320px; margin: 0 auto; border-radius: 4px; object-fit: contain; }
+.attachment-caption { margin: 0; font-size: 13px; line-height: 1.5; color: var(--text); overflow-wrap: anywhere; }
+.attachment-meta { margin: 0; font-family: var(--mono); font-size: 12px; line-height: 1.5; color: var(--text-3); overflow-wrap: anywhere; }
+.attachment summary { font-size: 13px; color: var(--accent); cursor: pointer; }
+.attachment-text { max-height: 240px; margin: 8px 0 0; padding: 8px 10px; overflow: auto; background: var(--bg); border: 1px solid var(--border); border-radius: var(--radius-chip); font-family: var(--mono); font-size: 12px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
+
 /* ---------- create form (§8.2) ---------- */
 .input { width: 100%; height: 36px; padding: 0 12px; background: var(--surface); border: 1px solid var(--border); border-radius: 6px; font: 400 14px/1.4 var(--font); color: var(--text); transition: border-color 120ms ease, background-color 120ms ease; }
 .input:hover:not(:disabled) { border-color: var(--border-hover); }
@@ -1684,8 +1695,33 @@ textarea.input.comment-input { min-height: 72px; }
       h('pre', { text: 'Ожидается: ' + flow.expected }), history));
   }
 
-  function renderDrawer(t) {
-    el.drawerTitle.textContent = 'Таска #' + t.id;
+  // Вложения (#79): человек видит картинку, агент читает текст — оригинал отдаётся
+  // маршрутом /attachments/<id>/<имя>, извлечённый текст приходит инлайн и сворачивается.
+  function attachmentsField(t) {
+    const items = Array.isArray(t.attachments) ? t.attachments : [];
+    if (items.length === 0) return null;
+    const blocks = items.map((a) => {
+      const name = a.file.split('/').pop();
+      const url = '/attachments/' + t.id + '/' + encodeURIComponent(name) +
+        '?project=' + encodeURIComponent(state.project);
+      const isImage = a.kind === 'image' || a.kind === 'screenshot';
+      const text = a.text_extract
+        ? h('details', {},
+            h('summary', { text: a.text_extract_truncated ? 'Текст (обрезан)' : 'Текст' }),
+            h('pre', { class: 'attachment-text', text: a.text_extract }))
+        : null;
+      return h('div', { class: 'attachment' },
+        isImage ? h('a', { class: 'attachment-figure', href: url, target: '_blank', rel: 'noopener' },
+          h('img', { class: 'attachment-preview', src: url, alt: a.caption || name, loading: 'lazy' })) : null,
+        h('p', { class: 'attachment-caption', text: a.caption || name }),
+        h('p', { class: 'attachment-meta', text: a.kind + ' · ' + name + ' · sha256 ' + a.sha256.slice(0, 12) +
+          (a.added_by ? ' · ' + a.added_by : '') }),
+        text);
+    });
+    return field('Вложения', h('div', { class: 'attachments' }, blocks));
+  }
+
+  function renderDrawer(t) {    el.drawerTitle.textContent = 'Таска #' + t.id;
     el.drawerEdit.hidden = editingTaskId === t.id;
     const prio = priorityInfo(t);
     const meta = h('div', { class: 'drawer-meta' },
@@ -1706,6 +1742,7 @@ textarea.input.comment-input { min-height: 72px; }
       workflowField(t),
       t.description ? field('Описание', h('p', { class: 'drawer-desc', text: t.description })) : null,
       t.result ? field('Ответ исполнителя', h('p', { class: 'drawer-desc', text: t.result })) : null,
+      attachmentsField(t),
       commentsField(t),
       t.status === 'completed' ? acceptField(t) : null,
       field('Ждёт', idChips(t.blocked_by)),
