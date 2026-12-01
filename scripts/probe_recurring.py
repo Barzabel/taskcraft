@@ -307,12 +307,32 @@ def main() -> int:
             code == 0 and "repeat: 30d (anchor scheduled)" in out,
             out + err,
         )
+        # #91/D1: любое невалидное правило отклоняется ДО создания задачи.
+        tasks_before = (Path(data_dir) / "probe" / "tasks.json").read_bytes()
         code, out, err = run_cli(args.exe, data_dir, "task", "create", "probe", "bad", "--repeat", "0d")
         check(
             "zero interval refused",
             code != 0 and "invalid repeat interval: 0 (allowed: 1..365 days)" in (out + err),
             out + err,
         )
+        d1_ok = (Path(data_dir) / "probe" / "tasks.json").read_bytes() == tasks_before
+        for bad in ("0d", "366", "неделя"):
+            code, out, err = run_cli(
+                args.exe, data_dir, "task", "create", "probe", "bad", "--repeat", bad
+            )
+            d1_ok = d1_ok and code != 0
+            d1_ok = d1_ok and (Path(data_dir) / "probe" / "tasks.json").read_bytes() == tasks_before
+        code, out, err = run_cli(
+            args.exe, data_dir, "task", "create", "probe", "bad",
+            "--repeat", "7d", "--repeat-anchor", "weekly",
+        )
+        d1_ok = (
+            d1_ok
+            and code != 0
+            and "invalid repeat anchor" in (out + err)
+            and (Path(data_dir) / "probe" / "tasks.json").read_bytes() == tasks_before
+        )
+        check("D1 (#91): невалидный repeat/anchor не создаёт задачу (tasks.json байт-в-байт)", d1_ok)
         code, out, err = run_cli(args.exe, data_dir, "task", "create", "probe", "bad", "--repeat", "неделя")
         check(
             "non-numeric repeat refused",

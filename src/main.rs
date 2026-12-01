@@ -991,6 +991,9 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
                 repeat_anchor,
             } => {
                 let blocked_by = blocked_by.as_deref().map(parse_blocked_by).transpose()?;
+                // #91/D1: `--repeat`/`--repeat-anchor` валидируются ДО создания задачи, иначе
+                // опечатка в правиле оставляла бы полу-созданную таску без периодичности.
+                let rule = repeat_rule(repeat.as_deref(), repeat_anchor.as_deref())?;
                 let mut v = store.task_create_with_work_type(
                     project
                         .as_deref()
@@ -1005,7 +1008,7 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
                     blocked_by,
                     work_type.as_deref(),
                 )?;
-                if let Some(rule) = repeat_rule(repeat.as_deref(), repeat_anchor.as_deref())? {
+                if let Some(rule) = rule {
                     v = store.task_set_repeat(
                         project
                             .as_deref()
@@ -2033,6 +2036,83 @@ mod tests {
             )),
             "{err}"
         );
+    }
+
+    /// #91 (D1 из приёмки #87): `--repeat` валидируется ДО создания задачи — невалидное
+    /// значение не оставляет полу-созданную таску в tasks.json.
+    #[tokio::test]
+    async fn cli_create_with_invalid_repeat_creates_nothing() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let root = temp.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        let store = Store::new(root.join("data"));
+        store.project_create("repo").unwrap();
+        let path = root.join("data/repo/tasks.json");
+        let before = std::fs::read(&path).unwrap();
+
+        for bad in ["0d", "366", "неделя"] {
+            let err = run_with_cwd(
+                Cli::try_parse_from([
+                    "taskcraft-cli",
+                    "task",
+                    "create",
+                    "repo",
+                    "recurring",
+                    "--repeat",
+                    bad,
+                ])
+                .unwrap(),
+                &root,
+            )
+            .await
+            .unwrap_err();
+            assert!(err.to_string().contains("invalid repeat"), "{bad}: {err}");
+            assert_eq!(
+                std::fs::read(&path).unwrap(),
+                before,
+                "no task may be created for --repeat {bad}"
+            );
+        }
+        // a bad anchor is the same class of error and must not create the task either
+        let err = run_with_cwd(
+            Cli::try_parse_from([
+                "taskcraft-cli",
+                "task",
+                "create",
+                "repo",
+                "recurring",
+                "--repeat",
+                "7d",
+                "--repeat-anchor",
+                "weekly",
+            ])
+            .unwrap(),
+            &root,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("invalid repeat anchor"), "{err}");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+
+        // the valid case still creates exactly one persistent task
+        run_with_cwd(
+            Cli::try_parse_from([
+                "taskcraft-cli",
+                "task",
+                "create",
+                "repo",
+                "recurring",
+                "--repeat",
+                "7d",
+            ])
+            .unwrap(),
+            &root,
+        )
+        .await
+        .unwrap();
+        let tasks = store.task_list("repo", None, None, None).unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].task.repeat.map(|r| r.interval_days), Some(7));
     }
 
     #[tokio::test]
