@@ -1,6 +1,6 @@
 {
   "project": "taskcraft",
-  "next_id": 90,
+  "next_id": 91,
   "tasks": [
     {
       "id": 1,
@@ -17,6 +17,8 @@
       "claimed_by": null,
       "claimed_at": null,
       "lease_until": null,
+      "repeat": null,
+      "recurring_from": null,
       "blocked_by": [],
       "created_at": "2026-11-29T09:25:04Z",
       "updated_at": "2026-11-30T18:47:46Z"
@@ -36,6 +38,8 @@
       "claimed_by": null,
       "claimed_at": null,
       "lease_until": null,
+      "repeat": null,
+      "recurring_from": null,
       "blocked_by": [],
       "created_at": "2026-11-29T09:25:04Z",
       "updated_at": "2026-11-30T18:35:19Z"
@@ -55,6 +59,8 @@
       "claimed_by": null,
       "claimed_at": null,
       "lease_until": null,
+      "repeat": null,
+      "recurring_from": null,
       "blocked_by": [],
       "created_at": "2026-11-29T09:25:04Z",
       "updated_at": "2026-11-30T17:06:00Z"
@@ -74,6 +80,8 @@
       "claimed_by": null,
       "claimed_at": null,
       "lease_until": null,
+      "repeat": null,
+      "recurring_from": null,
       "blocked_by": [],
       "created_at": "2026-11-29T09:25:04Z",
       "updated_at": "2026-11-30T18:35:27Z"
@@ -93,6 +101,8 @@
       "claimed_by": null,
       "claimed_at": null,
       "lease_until": null,
+      "repeat": null,
+      "recurring_from": null,
       "blocked_by": [
         71
       ],
@@ -114,6 +124,8 @@
       "claimed_by": null,
       "claimed_at": null,
       "lease_until": null,
+      "repeat": null,
+      "recurring_from": null,
       "blocked_by": [],
       "created_at": "2026-11-29T09:25:04Z",
       "updated_at": "2026-11-30T17:13:16Z"
@@ -133,6 +145,8 @@
       "claimed_by": null,
       "claimed_at": null,
       "lease_until": null,
+      "repeat": null,
+      "recurring_from": null,
       "blocked_by": [],
       "created_at": "2026-11-29T11:25:12Z",
       "updated_at": "2026-11-29T20:31:14Z"
@@ -152,6 +166,8 @@
       "claimed_by": null,
       "claimed_at": null,
       "lease_until": null,
+      "repeat": null,
+      "recurring_from": null,
       "blocked_by": [],
       "created_at": "2026-11-29T11:25:29Z",
       "updated_at": "2026-11-29T11:25:43Z"
@@ -171,6 +187,8 @@
       "claimed_by": null,
       "claimed_at": null,
       "lease_until": null,
+      "repeat": null,
+      "recurring_from": null,
       "blocked_by": [],
       "created_at": "2026-11-29T11:36:52Z",
       "updated_at": "2026-11-29T20:31:08Z"
@@ -190,6 +208,8 @@
       "claimed_by": null,
       "claimed_at": null,
       "lease_until": null,
+      "repeat": null,
+      "recurring_from": null,
       "blocked_by": [],
       "created_at": "2026-11-29T11:36:52Z",
       "updated_at": "2026-11-29T20:30:58Z"
@@ -209,6 +229,8 @@
       "claimed_by": null,
       "claimed_at": null,
       "lease_until": null,
+      "repeat": null,
+      "recurring_from": null,
       "blocked_by": [],
       "created_at": "2026-11-29T11:36:52Z",
       "updated_at": "2026-11-29T20:30:56Z"
@@ -228,6 +250,8 @@
       "claimed_by": null,
       "claimed_at": null,
       "lease_until": null,
+      "repeat": null,
+      "recurring_from": null,
       "blocked_by": [],
       "created_at": "2026-11-29T11:36:52Z",
       "updated_at": "2026-11-29T20:30:53Z"
@@ -247,6 +271,8 @@
       "claimed_by": null,
       "claimed_at": null,
       "lease_until": null,
+      "repeat": null,
+      "recurring_from": null,
       "blocked_by": [],
       "created_at": "2026-11-29T11:36:52Z",
       "updated_at": "2026-11-29T20:30:49Z"
@@ -266,6 +292,8 @@
       "claimed_by": null,
       "claimed_at": null,
       "lease_until": null,
+      "repeat": null,
+      "recurring_from": null,
       "blocked_by": [],
       "created_at": "2026-11-29T11:36:52Z",
       "updated_at": "2026-11-29T20:30:45Z"
@@ -285,6 +313,8 @@
       "claimed_by": null,
       "claimed_at": null,
       "lease_until": null,
+      "repeat": null,
+      "recurring_from": null,
       "blocked_by": [],
       "created_at": "2026-11-29T12:05:13Z",
       "updated_at": "2026-11-29T20:31:23Z"
@@ -304,6 +334,8 @@
       "claimed_by": null,
       "claimed_at": null,
       "lease_until": null,
+      "repeat": null,
+      "recurring_from": null,
       "blocked_by": [],
       "created_at": "2026-11-29T12:07:11Z",
       "updated_at": "2026-11-30T12:03:17Z"
@@ -323,6 +355,8 @@
       "claimed_by": null,
       "claimed_at": null,
       "lease_until": null,
+      "repeat": null,
+      "recurring_from": null,
       "blocked_by": [],
       "created_at": "2026-11-29T12:12:23Z",
       "updated_at": "2026-11-29T20:30:41Z"
@@ -342,6 +376,8 @@
       "claimed_by": null,
       "claimed_at": null,
       "lease_until": null,
+      "repeat": null,
+      "recurring_from": null,
       "blocked_by": [],
       "created_at": "2026-11-29T12:39:32Z",
       "updated_at": "2026-11-30T17:06:00Z"
@@ -361,6 +397,8 @@
       "claimed_by": null,
       "claimed_at": null,
       "lease_until": null,
+      "repeat": null,
+      "recurring_from": null,
       "blocked_by": [],
       "created_at": "2026-11-29T14:18:04Z",
       "updated_at": "2026-11-29T14:19:37Z"
@@ -380,6 +418,8 @@
       "claimed_by": null,
       "claimed_at": null,
       "lease_until": null,
+      "repeat": null,
+      "recurring_from": null,
       "blocked_by": [],
       "created_at": "2026-11-29T14:20:00Z",
       "updated_at": "2026-11-29T14:41:08Z"
@@ -399,6 +439,8 @@
       "claimed_by": null,
       "claimed_at": null,
       "lease_until": null,
+      "repeat": null,
+      "recurring_from": null,
       "blocked_by": [],
       "created_at": "2026-11-29T14:20:12Z",
       "updated_at": "2026-11-29T14:41:08Z"
@@ -418,6 +460,8 @@
       "claimed_by": null,
       "claimed_at": null,
       "lease_until": null,
+      "repeat": null,
+      "recurring_from": null,
       "blocked_by": [],
       "created_at": "2026-11-29T14:20:26Z",
       "updated_at": "2026-11-29T14:41:08Z"
@@ -437,6 +481,8 @@
       "claimed_by": null,
       "claimed_at": null,
       "lease_until": null,
+      "repeat": null,
+      "recurring_from": null,
       "blocked_by": [],
       "created_at": "2026-11-29T14:20:30Z",
       "updated_at": "2026-11-29T14:41:09Z"
@@ -456,6 +502,8 @@
       "claimed_by": null,
       "claimed_at": null,
       "lease_until": null,
+      "repeat": null,
+      "recurring_from": null,
       "blocked_by": [],
       "created_at": "2026-11-29T14:20:39Z",
       "updated_at": "2026-11-29T14:41:09Z"
@@ -475,6 +523,8 @@
       "claimed_by": null,
       "claimed_at": null,
       "lease_until": null,
+      "repeat": null,
+      "recurring_from": null,
       "blocked_by": [],
       "created_at": "2026-11-29T14:20:50Z",
       "updated_at": "2026-11-29T14:41:09Z"
@@ -494,6 +544,8 @@
       "claimed_by": null,
       "claimed_at": null,
       "lease_until": null,
+      "repeat": null,
+      "recurring_from": null,
       "blocked_by": [],
       "created_at": "2026-11-29T14:21:16Z",
       "updated_at": "2026-11-29T14:41:09Z"
@@ -513,6 +565,8 @@
       "claimed_by": null,
       "claimed_at": null,
       "lease_until": null,
+      "repeat": null,
+      "recurring_from": null,
       "blocked_by": [],
       "created_at": "2026-11-29T14:26:34Z",
       "updated_at": "2026-11-29T20:30:34Z"
@@ -532,6 +586,8 @@
       "claimed_by": null,
       "claimed_at": null,
       "lease_until": null,
+      "repeat": null,
+      "recurring_from": null,
       "blocked_by": [],
       "created_at": "2026-11-29T14:26:34Z",
       "updated_at": "2026-11-29T20:30:32Z"
@@ -551,6 +607,8 @@
       "claimed_by": null,
       "claimed_at": null,
       "lease_until": null,
+      "repeat": null,
+      "recurring_from": null,
       "blocked_by": [],
       "created_at": "2026-11-29T14:41:43Z",
       "updated_at": "2026-11-29T20:31:17Z"
@@ -570,6 +628,8 @@
       "claimed_by": null,
       "claimed_at": null,
       "lease_until": null,
+      "repeat": null,
+      "recurring_from": null,
       "blocked_by": [],
       "created_at": "2026-11-29T14:42:40Z",
       "updated_at": "2026-11-29T20:30:29Z"
@@ -589,6 +649,8 @@
       "claimed_by": null,
       "claimed_at": null,
       "lease_until": null,
+      "repeat": null,
+      "recurring_from": null,
       "blocked_by": [],
       "created_at": "2026-11-29T14:43:32Z",
       "updated_at": "2026-11-29T20:30:26Z"
@@ -608,6 +670,8 @@
       "claimed_by": null,
       "claimed_at": null,
       "lease_until": null,
+      "repeat": null,
+      "recurring_from": null,
       "blocked_by": [],
       "created_at": "2026-11-29T15:15:52Z",
       "updated_at": "2026-11-29T20:30:21Z"
@@ -627,6 +691,8 @@
       "claimed_by": null,
       "claimed_at": null,
       "lease_until": null,
+      "repeat": null,
+      "recurring_from": null,
       "blocked_by": [
         32
       ],
@@ -648,6 +714,8 @@
       "claimed_by": null,
       "claimed_at": null,
       "lease_until": null,
+      "repeat": null,
+      "recurring_from": null,
       "blocked_by": [],
       "created_at": "2026-11-29T20:16:50Z",
       "updated_at": "2026-11-30T12:03:31Z"
@@ -667,6 +735,8 @@
       "claimed_by": null,
       "claimed_at": null,
       "lease_until": null,
+      "repeat": null,
+      "recurring_from": null,
       "blocked_by": [],
       "created_at": "2026-11-29T20:33:58Z",
       "updated_at": "2026-11-30T16:13:12Z"
@@ -686,6 +756,8 @@
       "claimed_by": null,
       "claimed_at": null,
       "lease_until": null,
+      "repeat": null,
+      "recurring_from": null,
       "blocked_by": [],
       "created_at": "2026-11-29T20:33:58Z",
       "updated_at": "2026-11-30T12:03:37Z"
@@ -705,6 +777,8 @@
       "claimed_by": null,
       "claimed_at": null,
       "lease_until": null,
+      "repeat": null,
+      "recurring_from": null,
       "blocked_by": [],
       "created_at": "2026-11-29T20:43:02Z",
       "updated_at": "2026-11-30T12:03:46Z"
@@ -724,6 +798,8 @@
       "claimed_by": null,
       "claimed_at": null,
       "lease_until": null,
+      "repeat": null,
+      "recurring_from": null,
       "blocked_by": [
         37
       ],
@@ -745,6 +821,8 @@
       "claimed_by": null,
       "claimed_at": null,
       "lease_until": null,
+      "repeat": null,
+      "recurring_from": null,
       "blocked_by": [
         38
       ],
@@ -766,6 +844,8 @@
       "claimed_by": null,
       "claimed_at": null,
       "lease_until": null,
+      "repeat": null,
+      "recurring_from": null,
       "blocked_by": [
         39
       ],
@@ -787,6 +867,8 @@
       "claimed_by": null,
       "claimed_at": null,
       "lease_until": null,
+      "repeat": null,
+      "recurring_from": null,
       "blocked_by": [],
       "created_at": "2026-11-29T21:07:14Z",
       "updated_at": "2026-11-30T17:06:00Z"
@@ -806,6 +888,8 @@
       "claimed_by": null,
       "claimed_at": null,
       "lease_until": null,
+      "repeat": null,
+      "recurring_from": null,
       "blocked_by": [],
       "created_at": "2026-11-29T21:09:52Z",
       "updated_at": "2026-11-30T17:06:00Z"
@@ -825,6 +909,8 @@
       "claimed_by": null,
       "claimed_at": null,
       "lease_until": null,
+      "repeat": null,
+      "recurring_from": null,
       "blocked_by": [],
       "created_at": "2026-11-29T21:09:52Z",
       "updated_at": "2026-11-29T21:45:57Z"
@@ -844,6 +930,8 @@
       "claimed_by": null,
       "claimed_at": null,
       "lease_until": null,
+      "repeat": null,
+      "recurring_from": null,
       "blocked_by": [],
       "created_at": "2026-11-29T21:10:59Z",
       "updated_at": "2026-11-30T18:38:45Z"
@@ -863,6 +951,8 @@
       "claimed_by": null,
       "claimed_at": null,
       "lease_until": null,
+      "repeat": null,
+      "recurring_from": null,
       "blocked_by": [],
       "created_at": "2026-11-29T21:12:35Z",
       "updated_at": "2026-11-29T21:15:09Z"
@@ -882,6 +972,8 @@
       "claimed_by": null,
       "claimed_at": null,
       "lease_until": null,
+      "repeat": null,
+      "recurring_from": null,
       "blocked_by": [],
       "created_at": "2026-11-29T21:12:35Z",
       "updated_at": "2026-11-29T23:25:53Z"
@@ -901,6 +993,8 @@
       "claimed_by": null,
       "claimed_at": null,
       "lease_until": null,
+      "repeat": null,
+      "recurring_from": null,
       "blocked_by": [
         45,
         46
@@ -923,6 +1017,8 @@
       "claimed_by": null,
       "claimed_at": null,
       "lease_until": null,
+      "repeat": null,
+      "recurring_from": null,
       "blocked_by": [
         47
       ],
@@ -944,6 +1040,8 @@
       "claimed_by": null,
       "claimed_at": null,
       "lease_until": null,
+      "repeat": null,
+      "recurring_from": null,
       "blocked_by": [
         46
       ],
@@ -965,6 +1063,8 @@
       "claimed_by": null,
       "claimed_at": null,
       "lease_until": null,
+      "repeat": null,
+      "recurring_from": null,
       "blocked_by": [
         46
       ],
@@ -986,6 +1086,8 @@
       "claimed_by": null,
       "claimed_at": null,
       "lease_until": null,
+      "repeat": null,
+      "recurring_from": null,
       "blocked_by": [
         66
       ],
@@ -1007,6 +1109,8 @@
       "claimed_by": null,
       "claimed_at": null,
       "lease_until": null,
+      "repeat": null,
+      "recurring_from": null,
       "blocked_by": [
         48,
         50,
@@ -1030,6 +1134,8 @@
       "claimed_by": null,
       "claimed_at": null,
       "lease_until": null,
+      "repeat": null,
+      "recurring_from": null,
       "blocked_by": [
         35
       ],
@@ -1051,6 +1157,8 @@
       "claimed_by": null,
       "claimed_at": null,
       "lease_until": null,
+      "repeat": null,
+      "recurring_from": null,
       "blocked_by": [],
       "created_at": "2026-11-29T21:23:36Z",
       "updated_at": "2026-11-30T17:17:47Z"
@@ -1070,6 +1178,8 @@
       "claimed_by": null,
       "claimed_at": null,
       "lease_until": null,
+      "repeat": null,
+      "recurring_from": null,
       "blocked_by": [],
       "created_at": "2026-11-29T21:33:10Z",
       "updated_at": "2026-11-29T22:32:44Z"
@@ -1089,6 +1199,8 @@
       "claimed_by": null,
       "claimed_at": null,
       "lease_until": null,
+      "repeat": null,
+      "recurring_from": null,
       "blocked_by": [
         55
       ],
@@ -1110,6 +1222,8 @@
       "claimed_by": null,
       "claimed_at": null,
       "lease_until": null,
+      "repeat": null,
+      "recurring_from": null,
       "blocked_by": [
         55
       ],
@@ -1131,6 +1245,8 @@
       "claimed_by": null,
       "claimed_at": null,
       "lease_until": null,
+      "repeat": null,
+      "recurring_from": null,
       "blocked_by": [],
       "created_at": "2026-11-29T21:57:08Z",
       "updated_at": "2026-11-29T22:02:42Z"
@@ -1150,6 +1266,8 @@
       "claimed_by": null,
       "claimed_at": null,
       "lease_until": null,
+      "repeat": null,
+      "recurring_from": null,
       "blocked_by": [],
       "created_at": "2026-11-29T21:57:08Z",
       "updated_at": "2026-11-30T00:19:02Z"
@@ -1169,6 +1287,8 @@
       "claimed_by": null,
       "claimed_at": null,
       "lease_until": null,
+      "repeat": null,
+      "recurring_from": null,
       "blocked_by": [],
       "created_at": "2026-11-29T22:00:06Z",
       "updated_at": "2026-11-30T16:13:11Z"
@@ -1188,6 +1308,8 @@
       "claimed_by": null,
       "claimed_at": null,
       "lease_until": null,
+      "repeat": null,
+      "recurring_from": null,
       "blocked_by": [],
       "created_at": "2026-11-29T22:25:49Z",
       "updated_at": "2026-11-30T16:13:12Z"
@@ -1207,6 +1329,8 @@
       "claimed_by": null,
       "claimed_at": null,
       "lease_until": null,
+      "repeat": null,
+      "recurring_from": null,
       "blocked_by": [],
       "created_at": "2026-11-29T22:32:44Z",
       "updated_at": "2026-11-30T00:19:02Z"
@@ -1226,6 +1350,8 @@
       "claimed_by": null,
       "claimed_at": null,
       "lease_until": null,
+      "repeat": null,
+      "recurring_from": null,
       "blocked_by": [],
       "created_at": "2026-11-29T22:36:45Z",
       "updated_at": "2026-11-30T18:38:45Z"
@@ -1245,6 +1371,8 @@
       "claimed_by": null,
       "claimed_at": null,
       "lease_until": null,
+      "repeat": null,
+      "recurring_from": null,
       "blocked_by": [],
       "created_at": "2026-11-30T11:32:41Z",
       "updated_at": "2026-11-30T13:06:26Z"
@@ -1264,6 +1392,8 @@
       "claimed_by": null,
       "claimed_at": null,
       "lease_until": null,
+      "repeat": null,
+      "recurring_from": null,
       "blocked_by": [],
       "created_at": "2026-11-30T12:04:08Z",
       "updated_at": "2026-11-30T13:06:14Z"
@@ -1283,6 +1413,8 @@
       "claimed_by": null,
       "claimed_at": null,
       "lease_until": null,
+      "repeat": null,
+      "recurring_from": null,
       "blocked_by": [],
       "created_at": "2026-11-30T12:23:56Z",
       "updated_at": "2026-11-30T13:06:14Z"
@@ -1302,6 +1434,8 @@
       "claimed_by": null,
       "claimed_at": null,
       "lease_until": null,
+      "repeat": null,
+      "recurring_from": null,
       "blocked_by": [
         66
       ],
@@ -1323,6 +1457,8 @@
       "claimed_by": null,
       "claimed_at": null,
       "lease_until": null,
+      "repeat": null,
+      "recurring_from": null,
       "blocked_by": [],
       "created_at": "2026-11-30T13:16:48Z",
       "updated_at": "2026-11-30T16:13:12Z"
@@ -1342,6 +1478,8 @@
       "claimed_by": null,
       "claimed_at": null,
       "lease_until": null,
+      "repeat": null,
+      "recurring_from": null,
       "blocked_by": [],
       "created_at": "2026-11-30T13:34:39Z",
       "updated_at": "2026-11-30T16:21:23Z"
@@ -1361,6 +1499,8 @@
       "claimed_by": null,
       "claimed_at": null,
       "lease_until": null,
+      "repeat": null,
+      "recurring_from": null,
       "blocked_by": [],
       "created_at": "2026-11-30T17:11:08Z",
       "updated_at": "2026-11-30T18:36:37Z"
@@ -1380,6 +1520,8 @@
       "claimed_by": null,
       "claimed_at": null,
       "lease_until": null,
+      "repeat": null,
+      "recurring_from": null,
       "blocked_by": [],
       "created_at": "2026-11-30T17:15:15Z",
       "updated_at": "2026-11-30T18:36:37Z"
@@ -1399,6 +1541,8 @@
       "claimed_by": null,
       "claimed_at": null,
       "lease_until": null,
+      "repeat": null,
+      "recurring_from": null,
       "blocked_by": [],
       "created_at": "2026-11-30T17:26:44Z",
       "updated_at": "2026-11-30T19:53:13Z"
@@ -1418,6 +1562,8 @@
       "claimed_by": null,
       "claimed_at": null,
       "lease_until": null,
+      "repeat": null,
+      "recurring_from": null,
       "blocked_by": [],
       "created_at": "2026-11-30T18:41:36Z",
       "updated_at": "2026-11-30T19:53:13Z"
@@ -1437,6 +1583,8 @@
       "claimed_by": null,
       "claimed_at": null,
       "lease_until": null,
+      "repeat": null,
+      "recurring_from": null,
       "blocked_by": [],
       "created_at": "2026-11-30T20:14:02Z",
       "updated_at": "2026-11-30T20:45:07Z"
@@ -1456,6 +1604,8 @@
       "claimed_by": null,
       "claimed_at": null,
       "lease_until": null,
+      "repeat": null,
+      "recurring_from": null,
       "blocked_by": [],
       "created_at": "2026-11-30T20:15:39Z",
       "updated_at": "2026-11-30T21:45:42Z"
@@ -1475,6 +1625,8 @@
       "claimed_by": null,
       "claimed_at": null,
       "lease_until": null,
+      "repeat": null,
+      "recurring_from": null,
       "blocked_by": [],
       "created_at": "2026-11-30T20:51:13Z",
       "updated_at": "2026-11-30T21:45:42Z"
@@ -1494,6 +1646,8 @@
       "claimed_by": null,
       "claimed_at": null,
       "lease_until": null,
+      "repeat": null,
+      "recurring_from": null,
       "blocked_by": [],
       "created_at": "2026-11-30T20:51:13Z",
       "updated_at": "2026-11-30T21:03:43Z"
@@ -1513,6 +1667,8 @@
       "claimed_by": null,
       "claimed_at": null,
       "lease_until": null,
+      "repeat": null,
+      "recurring_from": null,
       "blocked_by": [],
       "created_at": "2026-11-30T21:05:11Z",
       "updated_at": "2026-11-30T21:33:03Z"
@@ -1532,6 +1688,8 @@
       "claimed_by": null,
       "claimed_at": null,
       "lease_until": null,
+      "repeat": null,
+      "recurring_from": null,
       "blocked_by": [],
       "created_at": "2026-12-01T15:58:55Z",
       "updated_at": "2026-12-01T17:03:29Z"
@@ -1551,6 +1709,8 @@
       "claimed_by": null,
       "claimed_at": null,
       "lease_until": null,
+      "repeat": null,
+      "recurring_from": null,
       "blocked_by": [],
       "created_at": "2026-12-01T16:04:45Z",
       "updated_at": "2026-12-01T17:12:15Z"
@@ -1570,6 +1730,8 @@
       "claimed_by": null,
       "claimed_at": null,
       "lease_until": null,
+      "repeat": null,
+      "recurring_from": null,
       "blocked_by": [],
       "created_at": "2026-12-01T16:30:02Z",
       "updated_at": "2026-12-01T16:30:02Z"
@@ -1589,6 +1751,8 @@
       "claimed_by": null,
       "claimed_at": null,
       "lease_until": null,
+      "repeat": null,
+      "recurring_from": null,
       "blocked_by": [],
       "created_at": "2026-12-01T16:30:02Z",
       "updated_at": "2026-12-01T16:33:46Z"
@@ -1598,28 +1762,30 @@
       "project": "taskcraft",
       "subject": "[RUN#81-A] Анализ и спека: стадия ревью",
       "description": "Анализ фичи «стадия ревью после разработки». Полное ТЗ и вопросы аналитика — в description #81 (читать обязательно). Родитель прогона — #82.",
-      "result": "СПЕКА (analyst) + решения менеджера. Факты: Status 8 значений (backlog, refinement, pending, in_progress, testing, blocked, completed, deleted) в store.rs:24-49; ALLOWED_STATUSES рукописная const, дублируется в import.rs:490, mcp.rs:768, main.rs:172,252 и тестах на точную строку; жёстких гвардов переходов нет (any-any); Task owner/claimed_by/work_type/priority/human_accepted — additive serde(default), поля reviewer нет; comments append-only comments/id.json, comment_add + comment_add_locked, POST /api/tasks/id/comments, MCP task_comment_add/task_comments_read.",
+      "result": "СПЕКА + РЕШЕНИЯ МЕНЕДЖЕРА (полный текст; предыдущая запись обрезалась на первом переводе строки). ФАКТЫ (analyst): Status 8 значений (backlog, refinement, pending, in_progress, testing, blocked, completed, deleted), ALLOWED_STATUSES store.rs:22, enum store.rs:27-36, ручные копии списка main.rs:173/208/295, mcp.rs:101, точные строки в тестах store.rs:3632, import.rs:490, export.rs:265; жёсткой матрицы переходов нет (any-any), task_set_status store.rs:2361 правила только: не deleted, не same, in_progress требует owner; claim фильтрует pending (store.rs:770), task_next pending или in_progress с истёкшим lease; comments append-only comments/id.json, comment_add store.rs:2911 и comment_add_locked store.rs:2930 (пишет БЕЗ лока — для вызова внутри уже взятого лока). РЕШЕНИЯ Q1-Q7: Q1 approve по умолчанию review→completed, флаг --to testing опционально; Q2 reviewer при входе в review не обязателен, актор пишется автоматически; Q3 гейт in_progress→completed НЕ вводим, any-any сохраняется как соглашение (фиксируется в доке); Q4 новых ролей агентов не добавляем, переиспользуем существующие allowed-роли; Q5 JOURNAL на переходы review — нет; Q6 reviewed_at и счётчик раундов — Deferred; Q7 метка в UI и доке «Ревью», ключ статуса review. МОДЕЛЬ: новый 9-й статус review (additive), поле reviewer Option String serde(default, skip_serializing_if none) с семантикой task_update как у owner (нет поля — не меняем, null — сброс, строка — установка). ОПЕРАЦИИ: request in_progress→review + reviewer=актор (идемпотентно, повтор не меняет updated_at); return review→in_progress с ОБЯЗАТЕЛЬНЫМ непустым комментарием-причиной, status и comment пишутся под ОДНИМ локом через comment_add_locked (две атомарные записи, не транзакция — задокументировать), при ошибке ни tasks.json, ни comments не меняются; approve review→completed (по умолчанию) или →testing (--to testing), human_accepted не меняется. Ошибка при неверном статусе: task #ID must be in review (current status: X) для return и approve. ВЗАИМОДЕЙСТВИЕ С VERIFIED-WORKFLOW (store/workflow.rs, queue() ставит work_type+status=pending): review — ОТДЕЛЬНЫЙ статус ВНЕ workflow-роутинга; workflow development→testing→acceptance не меняем; review ортогонален, в next/claim не выдаётся (claim только pending, next только pending или истёкший lease) — зафиксировать в доке. ПОВЕРХНОСТИ: CLI task review / task approve --to / task return --reason; MCP — ОДИН новый инструмент task_review с action=request|approve|return (+ reason, to), виден в tools/list, tools станет 24, probe_mcp обновить; reviewer в task_get/task_list; UI 7-я колонка «Ревью» между «В работе» и «На тестировании», счётчик, кнопки «На ревью» / «Одобрить» (+→ На тестирование) / «Вернуть в разработку» с формой обязательного комментария; API POST /api/tasks/ID/review action=request|approve|return, пустой text→400, не тот статус→409. AC: AC1 Status::Review+parse/as_str+ALLOWED_STATUSES; AC2 все перечисления статусов обновлены одновременно (main.rs help, mcp.rs, import.rs, export.rs, probe_ui LABELS/7 колонок, тесты на точные строки); AC3 тест invalid status обновлён; AC4 legacy без reviewer читается на копии data/taskcraft и data/bar; AC5 round-trip reviewer; AC6 семантика task_update; AC7 идемпотентный request; AC8 return без текста — ошибка, файлы побайтово целы; AC9 return с текстом — ровно один новый комментарий next_id, старые не тронуты; AC10 точные тексты ошибок; AC11 approve completed|testing, human_accepted не меняется; AC12 регресс any-any (in_progress→completed разрешён); AC13 CLI; AC14 MCP (task_review в tools/list=24); AC15/16/17 UI и API (7 колонок, счётчик, кнопки, пустой ввод без HTTP, 400/409); AC18 docs as-built; AC19 export/import round-trip review; AC20 cargo test + probe зелёные, TEMP --target-dir, git status data/ чистый, живая доска не останавливалась. DEFERRED: RBAC кто вправе одобрять, история раундов, эскалации/дедлайны, уведомления, авто-ревью агентом, per-project политики, reviewed_at.",
       "attachments": [],
       "status": "completed",
       "work_type": "analysis",
       "priority": "high",
       "human_accepted": false,
-      "owner": "analyst",
+      "owner": "analyst2",
       "claimed_by": null,
       "claimed_at": null,
       "lease_until": null,
+      "repeat": null,
+      "recurring_from": null,
       "blocked_by": [],
       "created_at": "2026-12-01T16:33:07Z",
-      "updated_at": "2026-12-01T16:34:19Z"
+      "updated_at": "2026-12-01T17:16:40Z"
     },
     {
       "id": 84,
       "project": "taskcraft",
       "subject": "[RUN#81-B] UI-спека: стадия ревью",
       "description": "UI-спека стадии ревью для #81. Опирается на аналитическую спеку #83 (её result в taskcraft / текст analyst в сообщении). Роль designer read-only: файлы репо НЕ править; UI-спеку отдать текстом менеджеру в send_message, result в taskcraft запишет manager.",
-      "result": "",
+      "result": "UI-спека стадии ревью (#81). Источник: аналитик analyst2 (верификация #83) — designer2 завис, гайд достаточен для developer.\n\n1) Доска: 8-я колонка «Ревью» между «В разработке» (in_progress) и «На тестировании» (testing). Порядок — массив STATUSES (ui/index.html:464), добавить {key:'review', label:'Ревью', dot:<accent-цвет в стиле существующих>}.\n2) Статус-селект drawer (~1394): <option value=\"review\">Ревью</option>.\n3) Карточка/drawer: у status=review показывать reviewer (если != null) — «Ревьюер: X» рядом с owner/claim-бейджами, без новой роли.\n4) Drag-and-drop в/из «Ревью» — через существующий POST /api/tasks/{id}/status (any→any); reviewer при этом не пишется (ок — reviewer необязателен).\n5) Метки/бейджи приоритета и приёмки НЕ меняются; «Ревью» — просто ещё одна колонка/значение статуса.\n6) probe_ui.py: LABELS 7→8 (вставить «Ревью» после «В разработке»), TASK_KEYS += reviewer; проверка «8 колонок» вместо «7».",
       "attachments": [],
-      "status": "in_progress",
+      "status": "completed",
       "work_type": "design",
       "priority": "high",
       "human_accepted": false,
@@ -1627,20 +1793,22 @@
       "claimed_by": null,
       "claimed_at": null,
       "lease_until": null,
+      "repeat": null,
+      "recurring_from": null,
       "blocked_by": [
         83
       ],
       "created_at": "2026-12-01T16:33:13Z",
-      "updated_at": "2026-12-01T16:53:06Z"
+      "updated_at": "2026-12-01T17:20:41Z"
     },
     {
       "id": 85,
       "project": "taskcraft",
       "subject": "[RUN#81-C] Разработка: статус review, переходы, комментарий-причина, колонка UI",
       "description": "Реализация стадии ревью (#81) по спеке analyst #83 и UI-спеке designer #84 (читать их result в taskcraft). Родитель прогона — #82.",
-      "result": "",
+      "result": "#85 ГОТОВО (developer, 2026-12-01): backend + UI по гайду #84. Не закоммичено (коммит — лидер), push нет, живая доска 7878 не трогалась.\n\nФАЙЛЫ:\n- src/store.rs — Status::Review (9-й статус, as_str/parse/Display, ALLOWED_STATUSES «in_progress, review, testing»); Task.reviewer (serde default, skip_serializing_if none → в ФАЙЛЕ ключа нет пока не задан, сразу после owner), семантика обновления как у owner через task_update_with_reviewer (apply_task_update; старая сигнатура task_update не сломана); операции task_review_request / task_review_return / task_review_approve; reject_routed_review (уточнение A5: все три операции отклоняют routed/verified-карточку текстом «use task workflow to change a routed task», карточка не меняется); ReviewAction + ALLOWED_REVIEW_ACTIONS + validate_review_actor; read-shape TaskView ВСЕГДА содержит reviewer (null, пока не назначен) — файл при этом остаётся чистым; 7 новых StoreError с точными текстами; 11 новых тестов.\n- src/main.rs — CLI task review / task approve [--to testing] / task return --reason [--role] (--agent по умолчанию agent), task update --reviewer (\"\" сбрасывает), строка reviewer: в task get только когда задан; синхронизированы все ручные копии списка статусов (help create/update/import ×3).\n- src/mcp.rs — новый инструмент task_review {project,id,action,agent?,reason?,to?,role?}; tools 23→24; описания схем/инструкций обновлены (9 статусов); роутер-тест на 24 имени + сценарный тест.\n- src/ui.rs — POST /api/tasks/{id}/review (strict payload {action,reason?,to?,author?,role?}), 400 плохой ввод/неизвестный action, 409 неверный статус задачи, security §11 (415/403) до разбора payload; ReviewStatusWrong/ReviewRequestStatusWrong → 409; route-тест.\n- src/ui/index.html — 8-я колонка «Ревью» (STATUSES, между «В разработке» и «На тестировании»), review в статус-селекте drawer, «ревьюер: <имя>» в meta drawer-а (оба рендерера: обычный и с блоком передачи).\n- src/import.rs, src/export.rs — точные строки invalid status (9 статусов).\n- scripts/probe_review.py (новый, 32 проверки), scripts/probe_ui.py (LABELS 8 колонок, TASK_KEYS += reviewer, статическая проверка «ревьюер» в drawer), scripts/probe_mcp.py (24 tools), scripts/probe_attachments.py + probe_recurring.py (абсолютный счётчик 24).\n- docs/storage-and-tools-spec.md §23 (backend+UI as-built, включая 23.2a про A5 и 23.7 про UI по гайду #84) + §22.9 (deferred #80); README (статусы, поля, CLI, MCP 24 + task_review, write API review, раздел «Review stage», probe_review в списке проб).\n\nПОВЕДЕНИЕ: request in_progress→review + reviewer=актор, повтор — no-op без записи/без updated_at; return review→in_progress с обязательной непустой причиной, комментарий через comment_add_locked ПОД ТЕМ ЖЕ локом (две атомарные записи, не транзакция; при ошибке не меняются ни tasks.json, ни comments); approve review→completed (default) или →testing (--to testing), human_accepted не меняется, claim-поля чистятся, закрытие периодического цикла порождает следующий инстанс; any-any НЕ гейтится (AC12, регресс-тест); routed/verified-карточки отклоняются (A5); review не захватывается claim и не выдаётся next.\n\nПРОВЕРКИ (финальный бинарь после fmt):\n- cargo build --release --target-dir %TEMP%\\tc-dev-target → Finished, exit 0.\n- cargo test → test result: ok. 202 passed; 0 failed (11 новых).\n- probe_review.py → 32/32 PASS «PROBE REVIEW OK» (CLI request/return/approve, MCP task_review, API 400/409/415/403, export→import с review, копии живых data/taskcraft и data/bar читаются без перезаписи — AC4).\n- probe_mcp.py → PROBE OK (24 tools); probe_ui.py → 190 checks OK (8 колонок + ревьюер); probe_attachments.py → 26/26; probe_recurring.py → 24/24; probe_parallel.py → PARALLEL OK.\n- cargo fmt --all -- --check → чисто; clippy → 9 warnings, все предсуществующие (новых нет).\n- PROVE: снятие проверки непустой причины роняет review_return_needs_a_reason_and_appends_exactly_one_comment, после отката снова 202/0.\n\nРЕШЕНИЕ ПО UI: гайд #84 (result #84, analyst2) требует ТОЛЬКО колонку, селект и показ ревьюера — кнопок «На ревью»/«Одобрить»/«Вернуть» и формы причины в нём НЕТ; переходы доступны drag-and-drop (существующий POST /status), CLI, MCP и POST /api/tasks/{id}/review. Поэтому кнопок не добавлял (без scope creep). Если менеджер хочет кнопочную панель с формой причины — это отдельная малая UI-дельта, скажи, сделаю.\n\nОСТАЛОСЬ/ЗАМЕЧАНИЯ: (1) в UI при drag-and-drop reviewer не пишется — по гайду это ок (reviewer необязателен); (2) §24 не понадобился — UI-дельта ушла в §23.7.",
       "attachments": [],
-      "status": "backlog",
+      "status": "in_progress",
       "work_type": "development",
       "priority": "high",
       "human_accepted": false,
@@ -1648,11 +1816,11 @@
       "claimed_by": null,
       "claimed_at": null,
       "lease_until": null,
-      "blocked_by": [
-        84
-      ],
+      "repeat": null,
+      "recurring_from": null,
+      "blocked_by": [],
       "created_at": "2026-12-01T16:33:14Z",
-      "updated_at": "2026-12-01T17:12:50Z"
+      "updated_at": "2026-12-01T17:34:37Z"
     },
     {
       "id": 86,
@@ -1669,6 +1837,8 @@
       "claimed_by": null,
       "claimed_at": null,
       "lease_until": null,
+      "repeat": null,
+      "recurring_from": null,
       "blocked_by": [
         79
       ],
@@ -1690,6 +1860,8 @@
       "claimed_by": null,
       "claimed_at": null,
       "lease_until": null,
+      "repeat": null,
+      "recurring_from": null,
       "blocked_by": [
         80
       ],
@@ -1711,6 +1883,8 @@
       "claimed_by": null,
       "claimed_at": null,
       "lease_until": null,
+      "repeat": null,
+      "recurring_from": null,
       "blocked_by": [
         85
       ],
@@ -1732,9 +1906,32 @@
       "claimed_by": null,
       "claimed_at": null,
       "lease_until": null,
+      "repeat": null,
+      "recurring_from": null,
       "blocked_by": [],
       "created_at": "2026-12-01T16:59:48Z",
       "updated_at": "2026-12-01T17:04:41Z"
+    },
+    {
+      "id": 90,
+      "project": "taskcraft",
+      "subject": "[RUN#81-C2] UI-дельта ревью: кнопки На ревью / Одобрить / Вернуть с обязательной причиной",
+      "description": "UI-дельта к #85 (backend готов и закрыт: статус review, reviewer, task_review_request|return|approve, CLI, MCP task_review, API POST /api/tasks/{id}/review, guard workflow.is_none()). Родитель прогона — #82, фича — #81.",
+      "result": "",
+      "attachments": [],
+      "status": "in_progress",
+      "work_type": "development",
+      "priority": "high",
+      "human_accepted": false,
+      "owner": "developer",
+      "claimed_by": null,
+      "claimed_at": null,
+      "lease_until": null,
+      "repeat": null,
+      "recurring_from": null,
+      "blocked_by": [],
+      "created_at": "2026-12-01T17:33:35Z",
+      "updated_at": "2026-12-01T17:33:35Z"
     }
   ]
 }
