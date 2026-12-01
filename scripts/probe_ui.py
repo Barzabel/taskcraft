@@ -1266,6 +1266,9 @@ def main():
                   "id: 'review-to-testing'", "причина возврата обязательна",
                   "/review?project=", "text: 'На ревью'", "text: 'Одобрить'",
                   "text: 'Вернуть в разработку'"]))
+        check("HTML #85: чип ревьюера на карточке",
+              "class: 'card-claim card-reviewer'" in html
+              and "ревьюер: ' + reviewer" in html)
         st, body, _ = post_json(port, f"/api/tasks/{review_id}/review?project=alpha",
                                 {"action": "request"})
         check("API #85: request -> review + ревьюер-человек",

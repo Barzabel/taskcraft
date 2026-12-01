@@ -722,6 +722,7 @@ textarea.input.comment-input { min-height: 72px; }
         h('span', { class: 'card-owner' })),
       subject,
       h('span', { class: 'card-claim', text: 'взято агентом', hidden: true }),
+      h('span', { class: 'card-claim card-reviewer', text: '', hidden: true }),
       h('span', { class: 'card-chip card-accepted', text: 'подтверждено человеком', hidden: true }),
       h('span', { class: 'card-block', hidden: true }),
       action,
@@ -765,6 +766,12 @@ textarea.input.comment-input { min-height: 72px; }
     const claim = card.querySelector('.card-claim');
     claim.hidden = !claimedBy;
     claim.title = claimedBy ? claimedBy + (t.lease_until ? ' · lease до ' + fmtDateTime(t.lease_until) : '') : '';
+    // #85: ревьюер карточки — отдельный чип рядом с claim-бейджем (гайд #84: карточка/drawer).
+    const reviewer = typeof t.reviewer === 'string' ? t.reviewer : '';
+    const reviewChip = card.querySelector('.card-reviewer');
+    reviewChip.hidden = !reviewer;
+    reviewChip.textContent = reviewer ? 'ревьюер: ' + reviewer : '';
+    reviewChip.title = reviewer ? 'ревьюер: ' + reviewer : '';
     // Бейдж человеческого подтверждения (§4.1, §8.4): отсутствие поля трактуем как false.
     card.querySelector('.card-accepted').hidden = t.human_accepted !== true;
     const block = card.querySelector('.card-block');
