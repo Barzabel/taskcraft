@@ -722,6 +722,7 @@ textarea.input.comment-input { min-height: 72px; }
         h('span', { class: 'card-owner' })),
       subject,
       h('span', { class: 'card-claim', text: 'взято агентом', hidden: true }),
+      h('span', { class: 'card-chip card-review-status', text: 'Ревью', hidden: true }),
       h('span', { class: 'card-claim card-reviewer', text: '', hidden: true }),
       h('span', { class: 'card-chip card-accepted', text: 'подтверждено человеком', hidden: true }),
       h('span', { class: 'card-block', hidden: true }),
@@ -767,6 +768,8 @@ textarea.input.comment-input { min-height: 72px; }
     claim.hidden = !claimedBy;
     claim.title = claimedBy ? claimedBy + (t.lease_until ? ' · lease до ' + fmtDateTime(t.lease_until) : '') : '';
     // #85: ревьюер карточки — отдельный чип рядом с claim-бейджем (гайд #84: карточка/drawer).
+    // #85: карточка в ревью несёт чип «Ревью» рядом с чипом ревьюера.
+    card.querySelector('.card-review-status').hidden = t.status !== 'review';
     const reviewer = typeof t.reviewer === 'string' ? t.reviewer : '';
     const reviewChip = card.querySelector('.card-reviewer');
     reviewChip.hidden = !reviewer;
@@ -1761,6 +1764,9 @@ textarea.input.comment-input { min-height: 72px; }
       placeholder: 'Причина возврата (обязательно)', 'aria-label': 'Причина возврата в разработку',
     });
     const sendBack = h('button', { type: 'button', class: 'btn', id: 'review-return', text: 'Вернуть в разработку' });
+    sendBack.disabled = true;
+    const syncSendBack = () => { sendBack.disabled = reason.value.trim() === ''; };
+    reason.addEventListener('input', syncSendBack);
     sendBack.addEventListener('click', () => {
       const text = reason.value.trim();
       if (!text) {
