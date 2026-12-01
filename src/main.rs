@@ -144,6 +144,26 @@ enum AgentCmd {
 
 #[derive(Subcommand)]
 enum TaskCmd {
+    /// Execute a local check and record stdout and exit status on the testing attempt.
+    RunCheck {
+        #[arg(long)]
+        project: Option<String>,
+        id: u64,
+        #[command(flatten)]
+        worker: store::Worker,
+        #[arg(long)]
+        revision: String,
+        #[arg(last = true, required = true, num_args = 1..)]
+        command: Vec<String>,
+    },
+    /// Manage a verified developer → tester → human workflow.
+    Workflow {
+        #[arg(long)]
+        project: Option<String>,
+        id: u64,
+        #[command(subcommand)]
+        action: store::WorkflowAction,
+    },
     /// Create a task.
     Create {
         project: Option<String>,
@@ -454,6 +474,13 @@ fn format_task_full(v: &TaskView) -> String {
         "  created: {}  updated: {}",
         t.created_at, t.updated_at
     );
+    if let Some(flow) = &t.workflow {
+        let _ = writeln!(
+            out,
+            "  workflow: {}",
+            serde_json::to_string_pretty(flow).expect("serializable workflow")
+        );
+    }
     out
 }
 
@@ -627,7 +654,9 @@ fn normalize_omitted_project_args(command: &mut Command) -> anyhow::Result<()> {
                     shift_project_value(project, id, "ID", parse_omitted_id)
                 }
             },
-            TaskCmd::List { .. }
+            TaskCmd::RunCheck { .. }
+            | TaskCmd::Workflow { .. }
+            | TaskCmd::List { .. }
             | TaskCmd::Export { .. }
             | TaskCmd::Next { .. }
             | TaskCmd::Wait { .. } => Ok(()),
@@ -653,7 +682,9 @@ fn resolve_command_project(
     normalize_omitted_project_args(command)?;
     let project = match command {
         Command::Task { cmd } => match cmd {
-            TaskCmd::Create { project, .. }
+            TaskCmd::RunCheck { project, .. }
+            | TaskCmd::Workflow { project, .. }
+            | TaskCmd::Create { project, .. }
             | TaskCmd::Update { project, .. }
             | TaskCmd::List { project, .. }
             | TaskCmd::Get { project, .. }
@@ -878,6 +909,44 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
                     work_type.as_deref(),
                 )?;
                 print_import_report(&report);
+            }
+            TaskCmd::RunCheck {
+                project,
+                id,
+                worker,
+                revision,
+                command,
+            } => {
+                let project = project.as_deref().expect("project resolved");
+                store.check_candidate(project, id, &worker, &revision)?;
+                let output = std::process::Command::new(&command[0])
+                    .args(&command[1..])
+                    .stderr(std::process::Stdio::inherit())
+                    .output()?;
+                let report = store::Report {
+                    revision,
+                    check: serde_json::to_string(&command)?,
+                    observed: String::from_utf8(output.stdout)?,
+                    exit_code: output.status.code().unwrap_or(-1),
+                };
+                let view = store.record_local_check(project, id, worker, report)?;
+                print_task_full(&view);
+                anyhow::ensure!(
+                    view.task.status == store::Status::Completed,
+                    "check failed; task queued for development"
+                );
+            }
+            TaskCmd::Workflow {
+                project,
+                id,
+                action,
+            } => {
+                let view = store.task_workflow(
+                    project.as_deref().expect("project resolved"),
+                    id,
+                    action,
+                )?;
+                print_task_full(&view);
             }
             TaskCmd::Claim {
                 project,
@@ -1165,6 +1234,7 @@ mod tests {
                 owner: None,
                 claimed_by: None,
                 claimed_at: None,
+                workflow: None,
                 lease_until: None,
                 blocked_by: vec![],
                 created_at: "2026-11-29T12:00:00Z".into(),
@@ -1240,6 +1310,9 @@ mod tests {
                 | TaskCmd::Release { project, id, .. }
                 | TaskCmd::Heartbeat { project, id, .. } => {
                     (project.clone(), id.map(|id| id.to_string()))
+                }
+                TaskCmd::RunCheck { project, id, .. } | TaskCmd::Workflow { project, id, .. } => {
+                    (project.clone(), Some(id.to_string()))
                 }
                 TaskCmd::List { project, .. }
                 | TaskCmd::Export { project, .. }

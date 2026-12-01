@@ -3,7 +3,7 @@
 Local-first task tracker for AI agent teams and humans. One Rust binary, three faces:
 
 - **CLI** for people — create, update, list tasks and journals.
-- **MCP stdio server** for agents — 22 tools over JSON-RPC, works with any MCP client (Qwen Code, Claude, etc.).
+- **MCP stdio server** for agents — 23 tools over JSON-RPC, works with any MCP client (Qwen Code, Claude, etc.).
 - **Kanban board** (`ui`) — local web board on `127.0.0.1`, embedded in the binary, zero external requests. The human side of the tracker: create a backlog task, transfer it to development, confirm acceptance.
 
 No databases, no services, no network. Everything lives in plain human-readable files you can open in Notepad, diff, and commit.
@@ -135,6 +135,43 @@ taskcraft-cli task comment list myproject 12 --limit 5
 `developer`, `tester`, `agent`, `system`. There is no edit or delete — a correction is a
 new comment.
 
+### Verified tasks
+
+Open an unclaimed backlog or pending card and choose **Добавить проверку тестировщиком**.
+Enter the exact expected observation, such as a test program's one-line output.
+This publishes the same card to developers. Each claim starts a numbered attempt.
+The card shows its checkpoints, candidate revision and verification history.
+
+For task 1 in project `p`, replace the example revision with the revision actually
+submitted and checked. Run the test from the checkout of that revision.
+
+```sh
+taskcraft-cli task workflow --project p 1 start --expected "both IDs completed"
+taskcraft-cli agent register p --agent-id dev --session-id dev-1 --role developer
+taskcraft-cli task claim p 1 --agent dev --session-id dev-1
+taskcraft-cli task workflow --project p 1 checkpoint --agent dev --session dev-1 --attempt 1 --note "Tail IDs captured; next run the race test"
+taskcraft-cli task workflow --project p 1 submit --agent dev --session dev-1 --attempt 1 --revision abc123 --summary "Race test now checks the two tail IDs"
+taskcraft-cli agent register p --agent-id qa --session-id qa-1 --role tester
+taskcraft-cli task claim p 1 --agent qa --session-id qa-1
+taskcraft-cli task run-check --project p 1 --agent qa --session qa-1 --attempt 2 --revision abc123 -- python check_tail_ids.py
+```
+
+Here `check_tail_ids.py` represents the project's own test. It should exit zero and print
+the expected observation to stdout. The CLI starts the given program directly, captures UTF-8 stdout
+and its exit code, and rechecks the attempt and session before recording the report.
+The observed and expected values must match after trimming surrounding whitespace.
+During long checks the worker can renew the task lease with `workflow renew` and the
+registration with `agent heartbeat`. Checkpoints record progress and what to do next.
+Lease expiry permits a fresh claim. A stale attempt cannot submit a late result.
+
+MCP workers use `task_workflow {project, id, action}`. For example, the action
+`{"operation":"verify","agent":"qa","session":"qa-1","attempt":2,"revision":"abc123","check":"race test","observed":"both IDs completed","exit_code":0}`
+records an external tester's report. The board distinguishes it from output captured by
+`run-check`. Both paths compare the supplied revision with the candidate. A different
+tester agent ID is required. A failed check queues development again, keeping the report.
+A passing check completes the card and the human can confirm it on the board. To start
+another development cycle use `task workflow --project p 1 reopen`.
+
 ### Agent identity: sessions / registration lease (#73)
 
 `agent register` creates a per-project `agent_id + session_id` registration. Omit `--session-id`
@@ -166,7 +203,7 @@ taskcraft-cli mcp
 
 Newline-delimited JSON-RPC over stdio; stdout carries protocol only, logs go to stderr; clean exit on stdin EOF. Built on [rmcp](https://crates.io/crates/rmcp).
 
-**Tools (22):** `project_list`, `project_create`, `project_get`, `project_update`, `task_create`, `task_update`, `task_list`, `task_get`, `journal_append`, `journal_read`, `task_claim`, `task_release`, `task_next`, `task_wait`, `task_heartbeat`, `task_comment_add`, `task_comments_read`, plus additive identity tools `agent_register`, `agent_heartbeat`, `agent_drain`, `agent_deregister`, `agent_list`. The tool count is unchanged: create/update/import expose optional `work_type`; claim/next/wait expose optional `session_id`.
+**Tools (23):** `project_list`, `project_create`, `project_get`, `project_update`, `task_create`, `task_update`, `task_list`, `task_get`, `journal_append`, `journal_read`, `task_claim`, `task_release`, `task_next`, `task_wait`, `task_heartbeat`, `task_comment_add`, `task_comments_read`, `task_workflow`, plus additive identity tools `agent_register`, `agent_heartbeat`, `agent_drain`, `agent_deregister`, `agent_list`. Create/update/import expose optional `work_type`; claim/next/wait expose optional `session_id`.
 
 `project_get {project}` returns `{name, created_at, description, links, about, updated_at, author}`. `project_update` requires `{project, author, role}` plus optional `description`, `links`, `about`; payloads are strict, absent content is unchanged, empty values clear it. Only `role="manager"` can write through MCP; this self-declared role is a local workflow boundary, not authentication against a hostile local process.
 
@@ -236,7 +273,7 @@ POST /api/tasks/{id}/edit?project=<name>        { subject?, description?, priori
 ## Development
 
 ```sh
-cargo test                       # unit tests: storage + all 22 MCP handlers + ui
+cargo test                       # unit tests: storage + all 23 MCP handlers + ui
 python scripts/probe_mcp.py      # MCP stdio end-to-end probe → PROBE OK
 python scripts/probe_parallel.py # concurrent writers: 2 processes × 5 creates × 10 rounds → PARALLEL OK
 python scripts/probe_ui.py       # board HTTP contract + human write actions → UI PROBE OK

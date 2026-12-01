@@ -1,0 +1,393 @@
+use super::*;
+use clap::{Args, Subcommand};
+use schemars::JsonSchema;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Workflow {
+    pub expected: String,
+    pub candidate: Option<Candidate>,
+    pub attempts: Vec<Attempt>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Candidate {
+    pub revision: String,
+    pub developer: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Attempt {
+    pub id: u64,
+    pub agent: String,
+    pub session: String,
+    pub work_type: WorkType,
+    pub started_at: String,
+    pub ended_at: Option<String>,
+    pub outcome: Option<Outcome>,
+    pub checkpoints: Vec<String>,
+    pub revision: Option<String>,
+    pub report: Option<Report>,
+    #[serde(default)]
+    pub captured_by_cli: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Outcome {
+    Expired,
+    Released,
+    Submitted,
+    Passed,
+    Failed,
+    Deleted,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, Args)]
+#[serde(deny_unknown_fields)]
+pub struct Report {
+    /// Revision actually checked.
+    #[arg(long)]
+    pub revision: String,
+    /// Name of the command or test that produced the observation.
+    #[arg(long)]
+    pub check: String,
+    /// Actual output or measured value to compare to the task's expected value.
+    #[arg(long, allow_hyphen_values = true)]
+    pub observed: String,
+    #[arg(long, allow_hyphen_values = true)]
+    pub exit_code: i32,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema, Args)]
+pub struct Worker {
+    #[arg(long)]
+    pub agent: String,
+    #[arg(long)]
+    pub session: String,
+    #[arg(long)]
+    pub attempt: u64,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema, Subcommand)]
+#[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
+pub enum WorkflowAction {
+    /// Queue the card for a developer with a fixed expected observation.
+    Start {
+        #[arg(long)]
+        expected: String,
+    },
+    /// Add a durable note describing completed work and the next step.
+    Checkpoint {
+        #[command(flatten)]
+        #[serde(flatten)]
+        worker: Worker,
+        #[arg(long)]
+        note: String,
+    },
+    /// Renew the current attempt's task lease.
+    Renew {
+        #[command(flatten)]
+        #[serde(flatten)]
+        worker: Worker,
+    },
+    /// Return the stage to its queue while retaining all checkpoints.
+    Release {
+        #[command(flatten)]
+        #[serde(flatten)]
+        worker: Worker,
+    },
+    /// Publish this revision for a different agent with the tester role.
+    Submit {
+        #[command(flatten)]
+        #[serde(flatten)]
+        worker: Worker,
+        #[arg(long)]
+        revision: String,
+        #[arg(long)]
+        summary: String,
+    },
+    /// Record the tester's report. The store computes the verdict.
+    Verify {
+        #[command(flatten)]
+        #[serde(flatten)]
+        worker: Worker,
+        #[command(flatten)]
+        #[serde(flatten)]
+        report: Report,
+    },
+    /// Start a fresh development cycle after successful verification.
+    Reopen,
+}
+
+fn reject(message: &str) -> StoreError {
+    StoreError::Workflow(message.to_owned())
+}
+
+fn required(text: &str, name: &str) -> Result<()> {
+    if text.trim().is_empty() {
+        return Err(reject(&format!("{name} must not be empty")));
+    }
+    Ok(())
+}
+
+impl Workflow {
+    pub(super) fn permits(&self, agent: &str, role: WorkType) -> bool {
+        role != WorkType::Testing
+            || self
+                .candidate
+                .as_ref()
+                .is_some_and(|c| c.developer != agent)
+    }
+
+    pub(super) fn close(&mut self, outcome: Outcome, ts: &str) {
+        if let Some(last) = self.attempts.last_mut().filter(|a| a.outcome.is_none()) {
+            last.outcome = Some(outcome);
+            last.ended_at = Some(ts.to_owned());
+        }
+    }
+
+    pub(super) fn begin(&mut self, agent: &str, session: &str, work_type: WorkType, ts: &str) {
+        self.close(Outcome::Expired, ts);
+        self.attempts.push(Attempt {
+            id: self.attempts.len() as u64 + 1,
+            agent: agent.into(),
+            session: session.into(),
+            work_type,
+            started_at: ts.into(),
+            ended_at: None,
+            outcome: None,
+            revision: self.candidate.as_ref().map(|c| c.revision.clone()),
+            report: None,
+            captured_by_cli: false,
+            checkpoints: Vec::new(),
+        });
+    }
+}
+
+fn queue(task: &mut Task, stage: WorkType) {
+    task.work_type = stage;
+    task.status = Status::Pending;
+    task.owner = None;
+    task.claimed_by = None;
+    task.claimed_at = None;
+    task.lease_until = None;
+    task.human_accepted = false;
+}
+
+impl Store {
+    fn validate_workflow_worker(
+        &self,
+        dir: &Path,
+        project: &str,
+        task: &Task,
+        worker: &Worker,
+        ts: &str,
+    ) -> Result<()> {
+        if task.claimed_by.as_deref() != Some(&worker.agent)
+            || lease_expired(task, ts)
+            || task.status != Status::InProgress
+        {
+            return Err(reject("workflow action requires a live task claim"));
+        }
+        let attempt = task.workflow.as_ref().and_then(|flow| flow.attempts.last());
+        if !attempt.is_some_and(|a| {
+            a.id == worker.attempt
+                && a.agent == worker.agent
+                && a.session == worker.session
+                && a.outcome.is_none()
+        }) {
+            return Err(reject("stale workflow attempt"));
+        }
+        let agents = self.load_agents(dir, project)?;
+        let valid = agents.agents.iter().any(|a| {
+            a.agent_id == worker.agent
+                && a.session_id == worker.session
+                && !registration_expired(a, ts)
+                && a.roles
+                    .iter()
+                    .any(|r| allowed_claimant_roles(task.work_type).contains(&r.as_str()))
+        });
+        if !valid {
+            return Err(reject(
+                "the attempt requires its registered session and role",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Check eligibility before running a local command. Committing its report revalidates the lease.
+    pub fn check_candidate(
+        &self,
+        project: &str,
+        id: u64,
+        worker: &Worker,
+        revision: &str,
+    ) -> Result<()> {
+        let task = self.task_get(project, id)?.task;
+        self.validate_workflow_worker(&self.project_dir(project)?, project, &task, worker, &now())?;
+        let candidate = task
+            .workflow
+            .as_ref()
+            .and_then(|flow| flow.candidate.as_ref());
+        if task.work_type != WorkType::Testing
+            || candidate.map(|c| c.revision.as_str()) != Some(revision)
+        {
+            return Err(reject(
+                "a testing attempt on the submitted revision is required",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn task_workflow(
+        &self,
+        project: &str,
+        id: u64,
+        action: WorkflowAction,
+    ) -> Result<TaskView> {
+        self.apply_workflow(project, id, action, false)
+    }
+
+    pub fn record_local_check(
+        &self,
+        project: &str,
+        id: u64,
+        worker: Worker,
+        report: Report,
+    ) -> Result<TaskView> {
+        self.apply_workflow(project, id, WorkflowAction::Verify { worker, report }, true)
+    }
+
+    fn apply_workflow(
+        &self,
+        project: &str,
+        id: u64,
+        action: WorkflowAction,
+        captured_by_cli: bool,
+    ) -> Result<TaskView> {
+        let dir = self.project_dir(project)?;
+        let _lock = acquire_lock(&dir)?;
+        let mut data = self.load_tasks(&dir, project)?;
+        let task = data
+            .tasks
+            .iter_mut()
+            .find(|t| t.id == id)
+            .ok_or_else(|| StoreError::TaskNotFound(id, project.into()))?;
+        let ts = now();
+        match action {
+            WorkflowAction::Start { expected } => {
+                required(&expected, "expected")?;
+                if task.workflow.is_some()
+                    || task.claimed_by.is_some()
+                    || !matches!(task.status, Status::Backlog | Status::Pending)
+                {
+                    return Err(reject(
+                        "start requires an unclaimed backlog or pending card without a workflow",
+                    ));
+                }
+                if !matches!(task.work_type, WorkType::General | WorkType::Development) {
+                    return Err(reject("start requires a general or development task"));
+                }
+                task.workflow = Some(Workflow {
+                    expected,
+                    candidate: None,
+                    attempts: Vec::new(),
+                });
+                queue(task, WorkType::Development);
+            }
+            WorkflowAction::Reopen => {
+                if task.status != Status::Completed {
+                    return Err(reject("reopen requires a completed task"));
+                }
+                task.workflow
+                    .as_mut()
+                    .ok_or_else(|| reject("no workflow"))?
+                    .candidate = None;
+                queue(task, WorkType::Development);
+            }
+            action => {
+                let worker = match &action {
+                    WorkflowAction::Checkpoint { worker, .. }
+                    | WorkflowAction::Renew { worker }
+                    | WorkflowAction::Release { worker }
+                    | WorkflowAction::Submit { worker, .. }
+                    | WorkflowAction::Verify { worker, .. } => worker,
+                    _ => unreachable!(),
+                };
+                self.validate_workflow_worker(&dir, project, task, worker, &ts)?;
+                let flow = task.workflow.as_mut().expect("validated workflow");
+                let attempt = flow.attempts.last_mut().expect("validated attempt");
+                match action {
+                    WorkflowAction::Checkpoint { note, .. } => {
+                        required(&note, "note")?;
+                        if attempt.checkpoints.last() != Some(&note) {
+                            attempt.checkpoints.push(note);
+                        }
+                    }
+                    WorkflowAction::Renew { .. } => {
+                        task.lease_until = lease_until_from(&ts, DEFAULT_LEASE_TTL_SECS)
+                    }
+                    WorkflowAction::Release { .. } => {
+                        flow.close(Outcome::Released, &ts);
+                        queue(task, task.work_type);
+                    }
+                    WorkflowAction::Submit {
+                        revision,
+                        summary,
+                        worker,
+                    } => {
+                        if task.work_type != WorkType::Development {
+                            return Err(reject("submit requires a development attempt"));
+                        }
+                        required(&revision, "revision")?;
+                        required(&summary, "summary")?;
+                        attempt.revision = Some(revision.clone());
+                        attempt.checkpoints.push(summary.clone());
+                        flow.candidate = Some(Candidate {
+                            revision,
+                            developer: worker.agent,
+                        });
+                        flow.close(Outcome::Submitted, &ts);
+                        task.result = summary;
+                        queue(task, WorkType::Testing);
+                    }
+                    WorkflowAction::Verify { report, .. } => {
+                        if task.work_type != WorkType::Testing {
+                            return Err(reject("verify requires a testing attempt"));
+                        }
+                        required(&report.check, "check")?;
+                        if flow.candidate.as_ref().map(|c| &c.revision) != Some(&report.revision) {
+                            return Err(reject(
+                                "tested revision differs from the submitted revision",
+                            ));
+                        }
+                        let passed =
+                            report.exit_code == 0 && report.observed.trim() == flow.expected.trim();
+                        attempt.captured_by_cli = captured_by_cli;
+                        attempt.report = Some(report);
+                        flow.close(
+                            if passed {
+                                Outcome::Passed
+                            } else {
+                                Outcome::Failed
+                            },
+                            &ts,
+                        );
+                        if passed {
+                            queue(task, WorkType::Acceptance);
+                            task.status = Status::Completed;
+                        } else {
+                            flow.candidate = None;
+                            queue(task, WorkType::Development);
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
+        task.updated_at = ts;
+        let result = task.clone();
+        write_json_atomic(&dir, "tasks.json", &data)?;
+        Ok(Self::view(&data, &result))
+    }
+}

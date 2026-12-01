@@ -354,6 +354,7 @@ enum WriteRoute<'a> {
     Create,
     ProjectCreate,
     ProjectEdit,
+    Workflow(&'a str),
     Transfer(&'a str),
     Accept(&'a str),
     Status(&'a str),
@@ -377,6 +378,7 @@ fn write_route_for(path: &str) -> Option<WriteRoute<'_>> {
     if parts.next() == Some("") && parts.next() == Some("api") && parts.next() == Some("tasks") {
         if let (Some(id), Some(action), None) = (parts.next(), parts.next(), parts.next()) {
             return match action {
+                "workflow" => Some(WriteRoute::Workflow(id)),
                 "transfer" => Some(WriteRoute::Transfer(id)),
                 "accept" => Some(WriteRoute::Accept(id)),
                 "status" => Some(WriteRoute::Status(id)),
@@ -484,6 +486,35 @@ fn handle_create(req: &Request, store: &Store) -> Vec<u8> {
     ) {
         Ok(v) => task_json_response(&v),
         Err(e) => json_response(error_status(&e), &error_body(&e.to_string())),
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StartWorkflowPayload {
+    expected: String,
+}
+
+fn handle_start_workflow(req: &Request, store: &Store, id: &str) -> Vec<u8> {
+    let Some(project) = query_param(&req.query, "project") else {
+        return json_response(400, &error_body("missing query parameter: project"));
+    };
+    let Ok(id) = id.parse() else {
+        return json_response(400, &error_body("invalid task id"));
+    };
+    let payload: StartWorkflowPayload = match serde_json::from_slice(&req.body) {
+        Ok(value) => value,
+        Err(error) => return json_response(400, &error_body(&error.to_string())),
+    };
+    match store.task_workflow(
+        &project,
+        id,
+        crate::store::WorkflowAction::Start {
+            expected: payload.expected,
+        },
+    ) {
+        Ok(view) => task_json_response(&view),
+        Err(error) => json_response(error_status(&error), &error_body(&error.to_string())),
     }
 }
 
@@ -667,6 +698,7 @@ fn error_status(e: &StoreError) -> u16 {
         StoreError::ProjectNotFound { .. }
         | StoreError::InvalidProjectName(_)
         | StoreError::TaskNotFound(_, _) => 404,
+        StoreError::Workflow(_) => 409,
         StoreError::Corrupt(_) | StoreError::Busy(_) | StoreError::Io(_) => 500,
         // User input errors (empty subject, invalid status/priority, blocked_by, ...).
         _ => 400,
@@ -712,6 +744,7 @@ fn route(req: &Request, store: &Store) -> Vec<u8> {
                 WriteRoute::Create => handle_create(req, store),
                 WriteRoute::ProjectCreate => handle_project_create(req, store),
                 WriteRoute::ProjectEdit => handle_project_edit(req, store),
+                WriteRoute::Workflow(id) => handle_start_workflow(req, store, id),
                 WriteRoute::Transfer(id) => match id.parse::<u64>() {
                     Ok(n) => handle_transfer(req, store, n),
                     Err(_) => json_response(400, &error_body(&format!("invalid task id: '{id}'"))),

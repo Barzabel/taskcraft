@@ -16,6 +16,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::import::ImportItem;
 
+mod workflow;
+pub use workflow::{Report, Worker, Workflow, WorkflowAction};
+
 pub const ALLOWED_STATUSES: &str =
     "backlog, refinement, pending, in_progress, testing, blocked, completed, deleted";
 
@@ -224,6 +227,8 @@ struct AgentsFile {
 /// Task as stored in tasks.json (key order is part of the file format).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Task {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow: Option<Workflow>,
     pub id: u64,
     pub project: String,
     pub subject: String,
@@ -312,6 +317,7 @@ struct TasksFile {
 
 #[derive(Debug)]
 pub enum StoreError {
+    Workflow(String),
     /// Name + the data dir that was actually searched (DEF-4/#60): a bare
     /// «project not found» reads as «no such project» даже когда проект лежит в другом data-dir.
     ProjectNotFound {
@@ -399,6 +405,7 @@ impl fmt::Display for StoreError {
             StoreError::TaskNotFound(id, p) => {
                 write!(f, "task not found: #{id} in project '{p}'")
             }
+            StoreError::Workflow(message) => write!(f, "{message}"),
             StoreError::EmptySubject => write!(f, "task subject must not be empty"),
             StoreError::InvalidStatus(v) => {
                 write!(f, "invalid status: '{v}' (allowed: {ALLOWED_STATUSES})")
@@ -878,7 +885,10 @@ fn eligible_without_role(
                 && (other.status == Status::Completed || other.status == Status::Deleted)
         })
     });
-    claim_free
+    task.workflow
+        .as_ref()
+        .is_none_or(|w| w.permits(agent, task.work_type))
+        && claim_free
         && matches!(task.status, Status::Pending | Status::InProgress)
         && blockers_done
         && (!require_owner || task.owner.is_none() || task.owner.as_deref() == Some(agent))
@@ -1562,6 +1572,7 @@ impl Store {
             // §12.1: a fresh task is never claimed; the keys are written as null.
             claimed_by: None,
             claimed_at: None,
+            workflow: None,
             lease_until: None,
             blocked_by,
             created_at: ts.clone(),
@@ -1700,6 +1711,7 @@ impl Store {
                     // §12.1: imported tasks are never claimed; keys are written as null.
                     claimed_by: None,
                     claimed_at: None,
+                    workflow: None,
                     lease_until: None,
                     blocked_by: Vec::new(),
                     created_at: ts.clone(),
@@ -1836,6 +1848,21 @@ impl Store {
         if let Some(ids) = new_blocked_by {
             updated.blocked_by = ids;
         }
+        if original.workflow.is_some()
+            && ((original.status != updated.status && updated.status != Status::Deleted)
+                || original.work_type != updated.work_type
+                || original.result != updated.result
+                || original.owner != updated.owner)
+        {
+            return Err(StoreError::Workflow(
+                "use task workflow to change a routed task".into(),
+            ));
+        }
+        if updated.status == Status::Deleted {
+            if let Some(flow) = &mut updated.workflow {
+                flow.close(workflow::Outcome::Deleted, &now());
+            }
+        }
         Self::validate_assignment_change(&original, &updated, &now())?;
         self.validate_task_owner(&dir, project, &updated)?;
         // §11: leaving completed revokes the human confirmation automatically
@@ -1924,6 +1951,21 @@ impl Store {
         if let Some(o) = owner {
             updated.owner = Some(o);
         }
+        if original.workflow.is_some()
+            && ((original.status != updated.status && updated.status != Status::Deleted)
+                || original.work_type != updated.work_type
+                || original.result != updated.result
+                || original.owner != updated.owner)
+        {
+            return Err(StoreError::Workflow(
+                "use task workflow to change a routed task".into(),
+            ));
+        }
+        if updated.status == Status::Deleted {
+            if let Some(flow) = &mut updated.workflow {
+                flow.close(workflow::Outcome::Deleted, &now());
+            }
+        }
         Self::validate_assignment_change(&original, &updated, &now())?;
         self.validate_task_owner(&dir, project, &updated)?;
         // §11: leaving completed revokes human confirmation automatically
@@ -1962,6 +2004,11 @@ impl Store {
             .position(|t| t.id == id)
             .ok_or_else(|| StoreError::TaskNotFound(id, project.to_string()))?;
         let original = data.tasks[idx].clone();
+        if accepted && original.workflow.is_some() && original.status != Status::Completed {
+            return Err(StoreError::Workflow(
+                "verification must pass before acceptance".into(),
+            ));
+        }
         if original.human_accepted == accepted {
             // No-op: return the task without writing, updated_at untouched.
             return Ok(Self::view(&data, &original));
@@ -2030,6 +2077,34 @@ impl Store {
         let expired = lease_expired(&original, &ts);
         let own = matches!(holder.as_deref(), Some(h) if h == agent);
         // §3.1 row 4: claiming your own live claim is a no-op — no write, updated_at untouched.
+        if let Some(flow) = &original.workflow {
+            let session = session_id
+                .ok_or_else(|| StoreError::Workflow("workflow claim requires session_id".into()))?;
+            validate_typed_claimant(
+                &original,
+                &self.load_agents(&dir, project)?,
+                agent,
+                Some(session),
+                &ts,
+            )?;
+            if !flow.permits(agent, original.work_type) {
+                return Err(StoreError::Workflow(
+                    "the candidate requires an independent tester".into(),
+                ));
+            }
+            if own && !expired && flow.attempts.last().is_none_or(|a| a.session != session) {
+                return Err(StoreError::Workflow(
+                    "previous session still holds this attempt".into(),
+                ));
+            }
+            if !(own && !expired)
+                && !eligible_without_role(&data, &original, agent, require_owner, &ts)
+            {
+                return Err(StoreError::Workflow(
+                    "workflow task is unavailable or has unresolved blockers".into(),
+                ));
+            }
+        }
         if own && !expired {
             return Ok(Self::view(&data, &original));
         }
@@ -2070,6 +2145,14 @@ impl Store {
 
         let mut updated = original;
         updated.status = Status::InProgress;
+        if let Some(flow) = &mut updated.workflow {
+            flow.begin(
+                agent,
+                session_id.expect("validated workflow session"),
+                updated.work_type,
+                &ts,
+            );
+        }
         updated.claimed_by = Some(agent.to_string());
         updated.claimed_at = Some(ts.clone());
         updated.lease_until = lease_until_from(&ts, ttl);
@@ -2110,6 +2193,11 @@ impl Store {
             .position(|t| t.id == id)
             .ok_or_else(|| StoreError::TaskNotFound(id, project.to_string()))?;
         let original = data.tasks[idx].clone();
+        if original.workflow.is_some() {
+            return Err(StoreError::Workflow(
+                "use workflow release or renew with session and attempt".into(),
+            ));
+        }
         if original.status != Status::InProgress {
             return Err(StoreError::NotInProgress(id));
         }
@@ -2158,6 +2246,11 @@ impl Store {
             .position(|t| t.id == id)
             .ok_or_else(|| StoreError::TaskNotFound(id, project.to_string()))?;
         let original = data.tasks[idx].clone();
+        if original.workflow.is_some() {
+            return Err(StoreError::Workflow(
+                "use workflow release or renew with session and attempt".into(),
+            ));
+        }
         if original.status != Status::InProgress {
             return Err(StoreError::NotInProgress(id));
         }
@@ -3879,6 +3972,85 @@ mod tests {
         (dir, store)
     }
 
+    #[test]
+    fn routed_claim_expiry_preserves_checkpoints_and_fences_old_attempt() {
+        let (dir, store) = bus_setup();
+        store
+            .task_create("p", "race", "", Some("pending"), None, None, None)
+            .unwrap();
+        store
+            .task_workflow(
+                "p",
+                1,
+                WorkflowAction::Start {
+                    expected: "ok".into(),
+                },
+            )
+            .unwrap();
+        store
+            .agent_register(
+                "p",
+                "dev",
+                Some("s1"),
+                vec!["developer".into()],
+                vec![],
+                None,
+            )
+            .unwrap();
+        let claim = || store.task_claim_with_session("p", 1, "dev", false, None, Some("s1"));
+        claim().unwrap();
+        let first = Worker {
+            agent: "dev".into(),
+            session: "s1".into(),
+            attempt: 1,
+        };
+        let checkpoint = || WorkflowAction::Checkpoint {
+            worker: first.clone(),
+            note: "resume at test".into(),
+        };
+        store.task_workflow("p", 1, checkpoint()).unwrap();
+        claim().unwrap();
+        assert_eq!(
+            store
+                .task_get("p", 1)
+                .unwrap()
+                .task
+                .workflow
+                .unwrap()
+                .attempts
+                .len(),
+            1
+        );
+        assert!(store.task_heartbeat("p", 1, "dev").is_err());
+        assert!(store.task_release("p", 1, "dev", false).is_err());
+        assert!(store.task_set_status("p", 1, "completed", None).is_err());
+        assert!(store.task_set_human_accepted("p", 1, true).is_err());
+        expire_claim(&dir, 1);
+        assert!(store.task_workflow("p", 1, checkpoint()).is_err());
+        let attempts = claim().unwrap().task.workflow.unwrap().attempts;
+        assert_eq!(attempts.len(), 2);
+        assert_eq!(attempts[0].outcome, Some(workflow::Outcome::Expired));
+        assert_eq!(attempts[0].checkpoints, ["resume at test"]);
+        assert!(store.task_workflow("p", 1, checkpoint()).is_err());
+        let second = Worker {
+            attempt: 2,
+            ..first
+        };
+        store
+            .task_workflow(
+                "p",
+                1,
+                WorkflowAction::Renew {
+                    worker: second.clone(),
+                },
+            )
+            .unwrap();
+        store
+            .task_workflow("p", 1, WorkflowAction::Release { worker: second })
+            .unwrap();
+        assert_eq!(claim().unwrap().task.workflow.unwrap().attempts.len(), 3);
+    }
+
     fn task_with_lease(lease: Option<&str>) -> Task {
         Task {
             id: 1,
@@ -3893,6 +4065,7 @@ mod tests {
             owner: None,
             claimed_by: Some("dev-a".to_string()),
             claimed_at: Some("2026-01-01T00:00:00Z".to_string()),
+            workflow: None,
             lease_until: lease.map(str::to_string),
             blocked_by: Vec::new(),
             created_at: "2026-01-01T00:00:00Z".to_string(),

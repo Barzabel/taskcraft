@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """MCP stdio probe for taskcraft-cli (docs/storage-and-tools-spec.md §5, Р.2–Р.7).
 
-Scenario: initialize -> tools/list (exactly 22) -> project_create -> project page
+Scenario: initialize -> tools/list (exactly 23) -> project_create -> project page
 legacy read/manager update/role and strict refusals -> identity lifecycle
 -> work_type owner/session/claim/next/wait matrix -> task_create -> task_get -> task_list
 -> §11 human_accepted read-only checks
@@ -36,6 +36,7 @@ from pathlib import Path
 
 DEFAULT_EXE = str(Path(__file__).resolve().parent.parent / "target" / "release" / "taskcraft-cli.exe")
 EXPECTED_TOOLS = {
+    "task_workflow",
     "project_list",
     "project_create",
     # #72: страница проекта, 15 → 17

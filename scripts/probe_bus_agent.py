@@ -4,7 +4,7 @@ pick up tasks via task_wait, claim, comment, set result, complete. No live data 
 
 Since #66 it also covers the two robustness scenarios of the runner:
 DB-1 claim race (2 agents, 1 task, loser survives and keeps working) and
-DB-2 quiet bus (client request timeout is "no work", the agent stays alive), plus DB-3 tools=22."""
+DB-2 quiet bus (client request timeout is "no work", the agent stays alive), plus DB-3 tools=23."""
 
 import argparse
 import hashlib
@@ -114,12 +114,14 @@ def scenario_claim_race(exe: str, script: str, data_dir: str, project: str) -> N
 
         # The loser must keep working: two more tasks, each still-idle agent picks one up.
         # (Created BEFORE the agents idle out, otherwise there is nobody left to pick them up.)
+        old_ids = {t["id"] for t in read_tasks(data_dir, project)}
         for i in range(2):
             subprocess.run([exe, "--data-dir", data_dir, "task", "create", project, f"Race tail {i}",
                             "--status", "pending"], check=True, capture_output=True, encoding="utf-8")
+        tail_ids = {t["id"] for t in read_tasks(data_dir, project)} - old_ids
         deadline = time.time() + 25
         while time.time() < deadline:
-            if len([t for t in read_tasks(data_dir, project) if t["status"] == "completed"]) >= 6:
+            if tail_ids <= {t["id"] for t in read_tasks(data_dir, project) if t["status"] == "completed"}:
                 break
             time.sleep(0.25)
 
@@ -137,23 +139,15 @@ def scenario_claim_race(exe: str, script: str, data_dir: str, project: str) -> N
     for agent_id, (rc, _stdout, stderr) in outs.items():
         check(f"race: {agent_id} вышел штатно (rc 0)", rc == 0, stderr[-400:])
         check(f"race: {agent_id} без traceback", "Traceback" not in stderr, stderr[-400:])
-        check(f"race: {agent_id} видит tools OK: 22 (DB-3, #72/#73)",
-              "Tools OK: 22 tools" in stderr and "tools mismatch" not in stderr, stderr[:400])
+        check(f"race: {agent_id} видит tools OK: 23 (DB-3, #72/#73)",
+              "Tools OK: 23 tools" in stderr and "tools mismatch" not in stderr, stderr[:400])
     losses = sum(stderr.count("lost claim race") for _, _, stderr in outs.values())
     check("race: гонка claim реально произошла (проигравший не упал)", losses >= 1, f"losses={losses}")
     log(f"[race] observed claim-race losses: {losses}")
 
-    # The loser must keep working: two more tasks, each still-idle agent picks one up.
-    for i in range(2):
-        subprocess.run([exe, "--data-dir", data_dir, "task", "create", project, f"Race tail {i}",
-                        "--status", "pending"], check=True, capture_output=True, encoding="utf-8")
-    deadline = time.time() + 25
-    while time.time() < deadline:
-        if len([t for t in read_tasks(data_dir, project) if t["status"] == "completed"]) >= 6:
-            break
-        time.sleep(0.25)
-    done = [t for t in read_tasks(data_dir, project) if t["status"] == "completed"]
-    check("race: после гонки выполнены ещё 2 задачи", len(done) >= 6, f"completed={len(done)}")
+    done_ids = {t["id"] for t in done}
+    check("race: both new task IDs completed", len(tail_ids) == 2 and tail_ids <= done_ids,
+          f"expected={sorted(tail_ids)}, completed={sorted(done_ids)}")
     agents_in_results = set()
     for t in done:
         result = t.get("result", "")
@@ -300,7 +294,7 @@ def main() -> int:
                 # We can't easily know original SHA, but at least verify it's readable
                 log(f"Live data tasks.json readable, SHA: {live_sha[:16]}...")
 
-        # --- #66 (DB-1/DB-2/DB-3): claim race, quiet-bus survival, tools=22 after #72/#73 ---
+        # --- #66 (DB-1/DB-2/DB-3): claim race, quiet-bus survival, tools=23 after #72/#73 ---
         scenario_claim_race(args.exe, args.agent_script, data_dir, "probe-race")
         scenario_idle_survival(args.exe, args.agent_script, data_dir, "probe-idle")
 
