@@ -1269,6 +1269,9 @@ def main():
         check("HTML #85: чип ревьюера на карточке",
               "class: 'card-claim card-reviewer'" in html
               and "ревьюер: ' + reviewer" in html)
+        check("HTML #85: чип «Ревью» на карточке и submit, disabled на пустом вводе",
+              "class: 'card-chip card-review-status'" in html
+              and "sendBack.disabled = reason.value.trim() === ''" in html)
         st, body, _ = post_json(port, f"/api/tasks/{review_id}/review?project=alpha",
                                 {"action": "request"})
         check("API #85: request -> review + ревьюер-человек",
