@@ -289,7 +289,13 @@ spawns the next instance exactly like any other completion.
 Surfaces: CLI `task review|approve|return`, MCP `task_review {action: request|approve|return,
 reason?, to?, agent?}` (tools go 23 → 24) and the board route
 `POST /api/tasks/{id}/review {action, reason?, to?, author?, role?}` — `400` for bad input,
-`409` for a wrong task status, with the usual §11 security refusals. `reviewer` is read back in
+`409` for a wrong task status, with the usual §11 security refusals.
+
+On the board the review panel lives in the task drawer: **«На ревью»** for `in_progress`,
+**«Одобрить»** with the **«→ На тестирование»** option for `review`, and a collapsible
+**«Вернуть в разработку»** form whose submit stays disabled until a non-blank reason is typed
+(empty input never reaches the network). The task card carries a «Ревью» chip and `ревьюер: X`;
+API refusals are rendered in human language (`409` → «Задача уже не на ревью (сейчас: Готово)…»). `reviewer` is read back in
 `task_get`/`task_list` and printed by `task get` only when set.
 
 ## MCP server
