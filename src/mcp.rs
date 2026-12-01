@@ -1,4 +1,4 @@
-//! MCP stdio server (rmcp SDK): 22 tools per docs/storage-and-tools-spec.md
+//! MCP stdio server (rmcp SDK): 23 tools per docs/storage-and-tools-spec.md
 //! and docs/bus-spec.md: 15 legacy tools, project_get/project_update (#72),
 //! and five additive identity tools from #73.
 //!
@@ -194,6 +194,14 @@ pub struct JournalReadArgs {
     /// Return only the last N entries.
     #[serde(default)]
     pub limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WorkflowArgs {
+    pub project: String,
+    pub id: u64,
+    pub action: crate::store::WorkflowAction,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -499,6 +507,19 @@ impl TaskCraftServer {
     }
 
     #[tool(
+        description = "Manage one verified task. Start sets expected output and queues development. Claim with session_id, then use the returned attempt id and session for checkpoint, renew, release, submit or verify. Submit names the revision and summary. A different tester reports the check, revision, exit_code and observed output. The store computes pass/fail. Reopen queues a new cycle."
+    )]
+    fn task_workflow(&self, Parameters(args): Parameters<WorkflowArgs>) -> CallToolResult {
+        match self
+            .store
+            .task_workflow(&args.project, args.id, args.action)
+        {
+            Ok(view) => ok(view),
+            Err(error) => err(error),
+        }
+    }
+
+    #[tool(
         description = "Claim a pending task for this agent (atomic; bus-spec 3.1). Sets status=in_progress plus claimed_by/claimed_at/lease_until (now + lease_ttl, default 600 s, allowed 60..86400). Only pending tasks can be claimed, plus an in_progress task whose lease expired (re-claim, #50: the previous holder is recorded in a role=system comment and the task data is kept); claiming your own live claim is a no-op (updated_at unchanged). require_owner=true refuses a task owned by another agent. Typed work additionally requires an active, non-draining registration with a role compatible with work_type; optional session_id must match the current session. General work keeps legacy unregistered claim. Errors include invalid status/agent/lease_ttl, already claimed, assigned to another agent, not registered, expired/draining/stale session and role mismatch."
     )]
     fn task_claim(&self, Parameters(args): Parameters<TaskClaimArgs>) -> CallToolResult {
@@ -741,6 +762,7 @@ impl ServerHandler for TaskCraftServer {
              agent_deregister/agent_list manage per-project registration sessions. General task \
              calls do not require registration; typed work uses registry roles for owner and \
              active-session claim/next/wait eligibility. \
+             Routed cards use task_workflow for progress, release, renewal and tester handoff. \
              Discuss work with append-only comments carrying the author role \
              (task_comment_add/task_comments_read). \
              Statuses: backlog, refinement, \
@@ -790,7 +812,7 @@ mod tests {
     }
 
     #[test]
-    fn router_exposes_exactly_twenty_two_tools() {
+    fn router_exposes_exactly_twenty_three_tools() {
         let router = TaskCraftServer::tool_router();
         let mut names: Vec<String> = router
             .list_all()
@@ -824,6 +846,7 @@ mod tests {
                 "task_release",
                 "task_update",
                 "task_wait",
+                "task_workflow",
             ]
         );
     }

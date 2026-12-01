@@ -92,6 +92,7 @@ mod tests {
                 owner: owner.map(str::to_string),
                 claimed_by: None,
                 claimed_at: None,
+                workflow: None,
                 lease_until: None,
                 blocked_by: vec![],
                 created_at: "2026-11-30T00:00:00Z".into(),

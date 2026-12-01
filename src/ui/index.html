@@ -767,7 +767,7 @@ textarea.input.comment-input { min-height: 72px; }
     card.querySelector('.card-action').hidden = t.status !== 'backlog';
     card.classList.toggle('is-done', t.status === 'completed');
     const pending = pendingMoves.has(moveKey(state.project, t.id));
-    card.draggable = !pending;
+    card.draggable = !pending && !t.workflow;
     card.setAttribute('aria-busy', String(pending));
     hideFieldError(card.querySelector('.card-error'));
   }
@@ -775,7 +775,7 @@ textarea.input.comment-input { min-height: 72px; }
   async function moveTaskToStatus(id, status) {
     const task = state.byId.get(id);
     const entry = cards.get(id);
-    if (!task || !entry || pendingMoves.has(moveKey(state.project, id))) return;
+    if (!task || task.workflow || !entry || pendingMoves.has(moveKey(state.project, id))) return;
     const subject = entry.el.querySelector('.card-subject');
     if (task.status === status) { subject.focus(); return; }
     if (status === 'in_progress' && !task.owner) {
@@ -812,7 +812,7 @@ textarea.input.comment-input { min-height: 72px; }
       if (pendingMoves.get(key) === generation) pendingMoves.delete(key);
       const currentEntry = cards.get(id);
       if (currentEntry && generation === boardGeneration && project === state.project) {
-        currentEntry.el.draggable = !pendingMoves.has(key);
+        currentEntry.el.draggable = !state.byId.get(id)?.workflow && !pendingMoves.has(key);
         currentEntry.el.setAttribute('aria-busy', String(pendingMoves.has(key)));
         const currentSubject = currentEntry.el.querySelector('.card-subject');
         const active = document.activeElement;
@@ -1453,7 +1453,8 @@ textarea.input.comment-input { min-height: 72px; }
         t.claimed_by ? h('span', { class: 'drawer-claim mono', text: 'claim: ' + t.claimed_by }) : null),
       h('h3', { class: 'drawer-subject', text: t.subject }),
       field('Исполнитель', t.owner ? h('span', { text: t.owner }) : h('span', { class: 'chip-none', text: 'не назначен' })),
-      statusField(t),
+      t.workflow ? null : statusField(t),
+      workflowField(t),
       t.description ? field('Описание', h('p', { class: 'drawer-desc', text: t.description })) : null,
       // Result omitted in this temporary view to avoid duplicate string in HTML source
       commentsField(t), // D2 (#65): лента и форма комментариев живут и в drawer с блоком передачи
@@ -1641,6 +1642,48 @@ textarea.input.comment-input { min-height: 72px; }
       .map((rid) => state.byId.get(rid) || null);
     return JSON.stringify([t, links]);
   }
+  function workflowField(task) {
+    const flow = task.workflow;
+    if (!flow) {
+      if (!['backlog', 'pending'].includes(task.status) || task.claimed_by ||
+          !['general', 'development'].includes(task.work_type)) return null;
+      const expected = h('textarea', { required: true, 'aria-label': 'Ожидаемый результат', placeholder: 'Точное ожидаемое значение или вывод проверки' });
+      const submit = h('button', { type: 'submit', text: 'Передать разработчику' });
+      const error = h('p', { class: 'form-error', role: 'alert', hidden: true });
+      const form = h('form', {}, expected, submit, error);
+      const project = state.project;
+      form.addEventListener('submit', async (event) => {
+        event.preventDefault();
+        if (!expected.value.trim()) return expected.focus();
+        submit.disabled = true;
+        try {
+          await postJson('/api/tasks/' + task.id + '/workflow?project=' + encodeURIComponent(project),
+            { expected: expected.value.trim() });
+          schedule(0);
+        } catch (e) {
+          showFieldError(error, e);
+        } finally { submit.disabled = false; }
+      });
+      return h('details', {}, h('summary', { text: 'Добавить проверку тестировщиком' }), form);
+    }
+    const outcomes = { passed: 'Проверка пройдена', failed: 'На доработку', expired: 'Аренда истекла',
+      submitted: 'Передано на проверку', released: 'Возвращено в очередь', deleted: 'Снято' };
+    const stages = { development: 'Разработка', testing: 'Проверка', acceptance: 'Приёмка' };
+    const history = flow.attempts.slice().reverse().map((attempt) => {
+      const report = attempt.report;
+      return h('details', { open: attempt.id === flow.attempts.length },
+        h('summary', { text: '#' + attempt.id + ' · ' + attempt.agent + ' · ' + (outcomes[attempt.outcome] || 'В работе') }),
+        h('p', { text: stages[attempt.work_type] + ' · ' + fmtDateTime(attempt.started_at) }),
+        attempt.revision && h('p', { text: 'Версия: ' + attempt.revision }),
+        attempt.checkpoints.map((note) => h('p', { text: note })),
+        report && h('p', { text: (attempt.captured_by_cli ? 'Запущено Task Craft: ' : 'Отчёт тестировщика: ') + report.check + ' · код выхода ' + report.exit_code }),
+        report && h('pre', { text: 'Получено: ' + report.observed }));
+    });
+    return field('Проверка результата', h('div', {},
+      h('p', { text: 'Этап: ' + stages[task.work_type] }),
+      h('pre', { text: 'Ожидается: ' + flow.expected }), history));
+  }
+
   function renderDrawer(t) {
     el.drawerTitle.textContent = 'Таска #' + t.id;
     el.drawerEdit.hidden = editingTaskId === t.id;
@@ -1659,7 +1702,8 @@ textarea.input.comment-input { min-height: 72px; }
       meta,
       h('h3', { class: 'drawer-subject', text: t.subject }),
       field('Исполнитель', t.owner ? h('span', { text: t.owner }) : h('span', { class: 'chip-none', text: 'не назначен' })),
-      statusField(t),
+      t.workflow ? null : statusField(t),
+      workflowField(t),
       t.description ? field('Описание', h('p', { class: 'drawer-desc', text: t.description })) : null,
       t.result ? field('Ответ исполнителя', h('p', { class: 'drawer-desc', text: t.result })) : null,
       commentsField(t),
