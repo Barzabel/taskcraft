@@ -1827,7 +1827,7 @@
       "project": "taskcraft",
       "subject": "[RUN#79-T] Приёмка: вложения (attachments)",
       "description": "Независимая приёмка фичи вложений #79 (полное ТЗ и acceptance — в description #79). Запускать ТОЛЬКО после отчёта developer о завершении. Родитель прогона — #82.",
-      "result": "#86 ПРИЁМКА ВЛОЖЕНИЙ (#79): PASS по всем 4 AC. Снимок: HEAD bf89a9c4e06f, сборка/прогоны в TEMP (target B:\\Temp\b9\tc-t86b-target, data B:\\Temp\b9\t86\\data); живая доска 7878 и repo data не трогались.\n\nAC1 attach+read через CLI и MCP — PASS. CLI: project create acc79, task create -> #1; task attach --file/--text/--caption/--author/--kind (screenshot и document) даёт запись attachments/1/screen.png; attachments list (5 записей) и get (--full) читают запись, абсолютный path и текст; task get печатает attachment N: file (kind). MCP: свой stdio-клиент, initialize + tools/call task_get — у всех 5 вложений path абсолютный, text_extract инлайн, text_extract_path абсолютный, sha256 совпал с hashlib от файла; длинный текст обрезан ровно до 4000 символов с text_extract_truncated=true, короткий (27 символов) — truncated=false; task_list тоже отдаёт attachments.\n\nAC2 round-trip файлов — PASS: скопированные байты побайтово равны источнику (PNG 70 B); sha256 записи == hashlib.sha256(файл) = c414cd0e204de9...; text_extract на диске UTF-8 без BOM, LF, с завершающим LF (BOM+CRLF на входе нормализованы); tasks.json остаётся лёгким — только 7 ключей (file, kind, caption, text_extract, sha256, added_by, added_at), относительный путь с /, байтов/base64 нет (файл 1.6 КБ); дубль имени не перезаписывает оригинал (screen-2.png), kind по расширению = image; отказы exit 1 с точными текстами: нет файла, kind=video, ghost-имя, задача #99.\n\nAC3 превью в UI — PASS (без браузерного уровня): GET /attachments/1/screen.png?project=acc79 -> 200 image/png 70 B, байты равны файлу, X-Content-Type-Options: nosniff; traversal-путь -> 404; без project -> 400; drawer: img class=attachment-preview src=/attachments/..., caption, meta kind-имя-sha256(12)-автор, сворачиваемый details «Текст»/«Текст (обрезан)». probe_ui.py --port 17879: UI PROBE OK (198 checks), включая served HTML == src/ui/index.html. probe_attachments.py: 26/26 PASS. ОГРАНИЧЕНИЕ: chrome-devtools/Playwright MCP тиммейту не экспонированы, пиксельный рендер превью не проверял — только HTTP+DOM-контракт (то же ограничение в шапке probe_ui).\n\nAC4 docs — PASS: docs/storage-and-tools-spec.md §21 (21.1-21.9 as-built: слои, key order, read-view, точные ошибки, проверки); README: дерево data/attachments, поле Task.attachments, CLI attach/attachments, раздел Attachments (#79), read API и маршрут.\n\nСборка/тесты: cargo build --release exit 0; cargo test --release 202 passed / 0 failed.\n\nЗАМЕЧАНИЯ (не блокеры): 1) живая доска 7878 всё ещё на старом бинаре без поля attachments — при перезаписи tasks.json поле потеряется, нужен перезапуск доски новым бинарём (процедура лидера). 2) во время приёмки дерево двигалось (#90: baa67a1/82149af/bf89a9c): сборка 20:39 вшила index.html без ревью-чипа, из-за чего probe_ui дал 2 FAIL (stale HTML + нет кнопок ревью) — это гонка с #90, не дефект #79; после пересборки на bf89a9c probe_ui 198/198 OK. Приёмку гонять от зафиксированного HEAD.",
+      "result": "#86 ПРИЁМКА ВЛОЖЕНИЙ (#79): PASS по всем 4 AC. Снимок: HEAD bf89a9c4e06f, сборка/прогоны в TEMP (target B:/Temp/109/tc-t86b-target, data B:/Temp/109/t86/data); живая доска 7878 и repo data не трогались.\n\nAC1 attach+read через CLI и MCP — PASS. CLI: project create acc79, task create -> #1; task attach --file/--text/--caption/--author/--kind (screenshot и document) даёт запись attachments/1/screen.png; attachments list (5 записей) и get (--full) читают запись, абсолютный path и текст; task get печатает attachment N: file (kind). MCP: свой stdio-клиент, initialize + tools/call task_get — у всех 5 вложений path абсолютный, text_extract инлайн, text_extract_path абсолютный, sha256 совпал с hashlib от файла; длинный текст обрезан ровно до 4000 символов с text_extract_truncated=true, короткий (27 символов) — truncated=false; task_list тоже отдаёт attachments.\n\nAC2 round-trip файлов — PASS: скопированные байты побайтово равны источнику (PNG 70 B); sha256 записи == hashlib.sha256(файл) = c414cd0e204de9...; text_extract на диске UTF-8 без BOM, LF, с завершающим LF (BOM+CRLF на входе нормализованы); tasks.json остаётся лёгким — только 7 ключей (file, kind, caption, text_extract, sha256, added_by, added_at), относительный путь с /, байтов/base64 нет (файл 1.6 КБ); дубль имени не перезаписывает оригинал (screen-2.png), kind по расширению = image; отказы exit 1 с точными текстами: нет файла, kind=video, ghost-имя, задача #99.\n\nAC3 превью в UI — PASS (без браузерного уровня): GET /attachments/1/screen.png?project=acc79 -> 200 image/png 70 B, байты равны файлу, X-Content-Type-Options: nosniff; traversal-путь -> 404; без project -> 400; drawer: img class=attachment-preview src=/attachments/..., caption, meta kind-имя-sha256(12)-автор, сворачиваемый details «Текст»/«Текст (обрезан)». probe_ui.py --port 17879: UI PROBE OK (198 checks), включая served HTML == src/ui/index.html. probe_attachments.py: 26/26 PASS. ОГРАНИЧЕНИЕ: chrome-devtools/Playwright MCP тиммейту не экспонированы, пиксельный рендер превью не проверял — только HTTP+DOM-контракт (то же ограничение в шапке probe_ui).\n\nAC4 docs — PASS: docs/storage-and-tools-spec.md §21 (21.1-21.9 as-built: слои, key order, read-view, точные ошибки, проверки); README: дерево data/attachments, поле Task.attachments, CLI attach/attachments, раздел Attachments (#79), read API и маршрут.\n\nСборка/тесты: cargo build --release exit 0; cargo test --release 202 passed / 0 failed.\n\nЗАМЕЧАНИЯ (не блокеры): 1) живая доска 7878 всё ещё на старом бинаре без поля attachments — при перезаписи tasks.json поле потеряется, нужен перезапуск доски новым бинарём (процедура лидера). 2) во время приёмки дерево двигалось (#90: baa67a1/82149af/bf89a9c): сборка 20:39 вшила index.html без ревью-чипа, из-за чего probe_ui дал 2 FAIL (stale HTML + нет кнопок ревью) — это гонка с #90, не дефект #79; после пересборки на bf89a9c probe_ui 198/198 OK. Приёмку гонять от зафиксированного HEAD.",
       "attachments": [],
       "status": "completed",
       "work_type": "testing",
@@ -1843,7 +1843,7 @@
         79
       ],
       "created_at": "2026-12-01T16:33:37Z",
-      "updated_at": "2026-12-01T17:48:22Z"
+      "updated_at": "2026-12-01T17:48:55Z"
     },
     {
       "id": 87,
@@ -1852,7 +1852,7 @@
       "description": "Независимая приёмка периодических тасок #80 (полное ТЗ и acceptance — в description #80). Запускать ТОЛЬКО после отчёта developer. Родитель прогона — #82.",
       "result": "",
       "attachments": [],
-      "status": "pending",
+      "status": "in_progress",
       "work_type": "testing",
       "priority": "high",
       "human_accepted": false,
@@ -1866,7 +1866,7 @@
         80
       ],
       "created_at": "2026-12-01T16:33:40Z",
-      "updated_at": "2026-12-01T17:36:09Z"
+      "updated_at": "2026-12-01T17:49:01Z"
     },
     {
       "id": 88,
