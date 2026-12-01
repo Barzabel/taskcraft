@@ -479,7 +479,9 @@ impl TaskCraftServer {
         }
     }
 
-    #[tool(description = "Get one task by id (including deleted tasks).")]
+    #[tool(
+        description = "Get one task by id (including deleted tasks). Every attachment carries the absolute `path` of the original file (read it yourself), the inline `text_extract` capped by `text_extract_truncated`, and `text_extract_path` for the full text."
+    )]
     fn task_get(&self, Parameters(args): Parameters<TaskGetArgs>) -> CallToolResult {
         match self.store.task_get(&args.project, args.id) {
             Ok(v) => ok(v),

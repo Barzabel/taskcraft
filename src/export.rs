@@ -85,6 +85,7 @@ mod tests {
                 subject: subject.into(),
                 description: description.into(),
                 result: String::new(),
+                attachments: Vec::new(),
                 status,
                 work_type: crate::store::WorkType::General,
                 priority,
@@ -99,6 +100,7 @@ mod tests {
                 updated_at: "2026-11-30T00:00:00Z".into(),
             },
             blocks: vec![],
+            attachments: vec![],
         }
     }
 

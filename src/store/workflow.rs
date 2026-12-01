@@ -388,6 +388,6 @@ impl Store {
         task.updated_at = ts;
         let result = task.clone();
         write_json_atomic(&dir, "tasks.json", &data)?;
-        Ok(Self::view(&data, &result))
+        Ok(self.view(&data, &result))
     }
 }

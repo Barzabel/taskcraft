@@ -40,6 +40,8 @@ TASK_KEYS = {
     "human_accepted", "owner", "blocked_by", "created_at", "updated_at", "blocks",
     # v0.5 шина (#46, §12.6): отдаются аддитивно, у незахваченной задачи = null
     "claimed_by", "claimed_at", "lease_until",
+    # #79 вложения: read-view (path + inline text_extract), у задачи без файлов = []
+    "attachments",
 }
 RES_TEXT = "Итог: строка 1\nстрока 2"
 # §11: точные тексты security-ошибок (assert'ы на полное равенство)
