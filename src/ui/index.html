@@ -189,6 +189,9 @@ code { font-size: 12px; color: var(--text); }
 .attachment-caption { margin: 0; font-size: 13px; line-height: 1.5; color: var(--text); overflow-wrap: anywhere; }
 .attachment-meta { margin: 0; font-family: var(--mono); font-size: 12px; line-height: 1.5; color: var(--text-3); overflow-wrap: anywhere; }
 .attachment summary { font-size: 13px; color: var(--accent); cursor: pointer; }
+.review-return { margin-top: 12px; }
+.review-return summary { font-size: 13px; line-height: 1.5; color: var(--accent); cursor: pointer; }
+.review-return .field { margin-top: 8px; margin-bottom: 0; }
 .attachment-text { max-height: 240px; margin: 8px 0 0; padding: 8px 10px; overflow: auto; background: var(--bg); border: 1px solid var(--border); border-radius: var(--radius-chip); font-family: var(--mono); font-size: 12px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
 
 /* ---------- create form (§8.2) ---------- */
@@ -1734,6 +1737,27 @@ textarea.input.comment-input { min-height: 72px; }
     return field('Вложения', h('div', { class: 'attachments' }, blocks));
   }
 
+  // #90: серверные тексты 400/409 для панели ревью — человеческим языком.
+  function reviewErrorText(e) {
+    const raw = String((e && e.message) || '');
+    if (e && e.network) return 'Сервер taskcraft ui не отвечает';
+    let m = raw.match(/must be in review \(current status: ([a-z_]+)\)/);
+    if (m) {
+      const label = (STATUS_BY_KEY[m[1]] || {}).label || m[1];
+      return 'Задача уже не на ревью (сейчас: ' + label + '). Обновите доску.';
+    }
+    m = raw.match(/must be in progress \(current status: ([a-z_]+)\)/);
+    if (m) {
+      const label = (STATUS_BY_KEY[m[1]] || {}).label || m[1];
+      return 'На ревью отправляют только из «В разработке» (сейчас: ' + label + '). Обновите доску.';
+    }
+    if (raw.includes('review reason must not be empty')) return 'Причина возврата обязательна.';
+    if (raw.includes('invalid review target')) return 'Одобрить можно только в «Готово» или «На тестировании».';
+    if (raw.includes('invalid review action')) return 'Неизвестное действие ревью — обновите страницу.';
+    if (raw.includes('deleted')) return 'Задача удалена: действие недоступно.';
+    return raw || 'Не удалось выполнить действие ревью.';
+  }
+
   // #85 (AC16): панель ревью в drawer. «На ревью» — in_progress→review; в review —
   // «Одобрить» (→ completed, галочка «→ На тестирование» меняет цель) и «Вернуть в разработку»
   // с ОБЯЗАТЕЛЬНОЙ причиной: пустой ввод даёт ошибку без HTTP-запроса.
@@ -1746,7 +1770,7 @@ textarea.input.comment-input { min-height: 72px; }
       if (btn) btn.disabled = true;
       return postJson('/api/tasks/' + t.id + '/review?project=' + encodeURIComponent(state.project), payload)
         .then(() => schedule(0))
-        .catch((e) => showFieldError(error, e))
+        .catch((e) => { error.textContent = reviewErrorText(e); error.hidden = false; })
         .finally(() => { if (btn && btn.isConnected) btn.disabled = false; });
     };
     if (t.status === 'in_progress') {
@@ -1782,7 +1806,10 @@ textarea.input.comment-input { min-height: 72px; }
       h('div', { class: 'form-footer' }, approve,
         h('label', { class: 'field-label', for: 'review-to-testing' }, toTesting,
           h('span', { text: '→ На тестирование' }))),
-      h('div', { class: 'field' }, reason, h('div', { class: 'form-footer' }, sendBack)),
+      // #90: форма причины раскрывается по клику на заголовок.
+      h('details', { class: 'review-return', id: 'review-return-form' },
+        h('summary', { text: 'Вернуть в разработку' }),
+        h('div', { class: 'field' }, reason, h('div', { class: 'form-footer' }, sendBack))),
       error));
   }
 
