@@ -466,6 +466,7 @@ textarea.input.comment-input { min-height: 72px; }
     { key: 'refinement', label: 'В проработке', dot: 'hollow accent' },
     { key: 'pending', label: 'Очередь', dot: 'muted' },
     { key: 'in_progress', label: 'В разработке', dot: 'accent' },
+    { key: 'review', label: 'Ревью', dot: 'accent' },
     { key: 'testing', label: 'На тестировании', dot: 'accent' },
     { key: 'blocked', label: 'Заблокированы', dot: 'warn' },
     { key: 'completed', label: 'Готово', dot: 'ok' },
@@ -1394,6 +1395,7 @@ textarea.input.comment-input { min-height: 72px; }
       { key: 'refinement', label: 'В проработке' },
       { key: 'pending', label: 'Очередь' },
       { key: 'in_progress', label: 'В разработке' },
+      { key: 'review', label: 'Ревью' },
       { key: 'testing', label: 'На тестировании' },
       { key: 'blocked', label: 'Заблокированы' },
       { key: 'completed', label: 'Готово' },
@@ -1461,7 +1463,8 @@ textarea.input.comment-input { min-height: 72px; }
         h('span', { class: 'mono', text: '#' + t.id }),
         h('span', { class: 'drawer-status' }, h('span', { class: 'dot ' + statusDot(t), 'aria-hidden': 'true' }), statusLabel(t)),
         h('span', { class: 'card-priority' + (prio.key === 'critical' ? ' is-critical' : ''), text: prio.key }),
-        t.claimed_by ? h('span', { class: 'drawer-claim mono', text: 'claim: ' + t.claimed_by }) : null),
+        t.claimed_by ? h('span', { class: 'drawer-claim mono', text: 'claim: ' + t.claimed_by }) : null,
+        t.reviewer ? h('span', { class: 'drawer-claim mono', text: 'ревьюер: ' + t.reviewer }) : null),
       h('h3', { class: 'drawer-subject', text: t.subject }),
       field('Исполнитель', t.owner ? h('span', { text: t.owner }) : h('span', { class: 'chip-none', text: 'не назначен' })),
       t.workflow ? null : statusField(t),
@@ -1721,6 +1724,55 @@ textarea.input.comment-input { min-height: 72px; }
     return field('Вложения', h('div', { class: 'attachments' }, blocks));
   }
 
+  // #85 (AC16): панель ревью в drawer. «На ревью» — in_progress→review; в review —
+  // «Одобрить» (→ completed, галочка «→ На тестирование» меняет цель) и «Вернуть в разработку»
+  // с ОБЯЗАТЕЛЬНОЙ причиной: пустой ввод даёт ошибку без HTTP-запроса.
+  function reviewField(t) {
+    // Routed/verified карточка живёт по своей семантике (§23.2a, A5) — кнопок ревью у неё нет.
+    if (t.workflow) return null;
+    const error = h('p', { class: 'form-error', role: 'alert', hidden: true });
+    const post = (payload, btn) => {
+      hideFieldError(error);
+      if (btn) btn.disabled = true;
+      return postJson('/api/tasks/' + t.id + '/review?project=' + encodeURIComponent(state.project), payload)
+        .then(() => schedule(0))
+        .catch((e) => showFieldError(error, e))
+        .finally(() => { if (btn && btn.isConnected) btn.disabled = false; });
+    };
+    if (t.status === 'in_progress') {
+      const request = h('button', { type: 'button', class: 'btn btn-primary', id: 'review-request', text: 'На ревью' });
+      request.addEventListener('click', () => post({ action: 'request' }, request));
+      return field('Ревью', h('div', { class: 'form-footer' }, request), error);
+    }
+    if (t.status !== 'review') return null;
+    const toTesting = h('input', { type: 'checkbox', id: 'review-to-testing' });
+    const approve = h('button', { type: 'button', class: 'btn btn-primary', id: 'review-approve', text: 'Одобрить' });
+    approve.addEventListener('click', () =>
+      post(toTesting.checked ? { action: 'approve', to: 'testing' } : { action: 'approve' }, approve));
+    const reason = h('textarea', {
+      class: 'input', id: 'review-reason', required: true,
+      placeholder: 'Причина возврата (обязательно)', 'aria-label': 'Причина возврата в разработку',
+    });
+    const sendBack = h('button', { type: 'button', class: 'btn', id: 'review-return', text: 'Вернуть в разработку' });
+    sendBack.addEventListener('click', () => {
+      const text = reason.value.trim();
+      if (!text) {
+        // AC16: обязательная причина проверяется ДО запроса — HTTP не уходит.
+        error.textContent = 'причина возврата обязательна';
+        error.hidden = false;
+        reason.focus();
+        return;
+      }
+      post({ action: 'return', reason: text }, sendBack);
+    });
+    return field('Ревью', h('div', {},
+      h('div', { class: 'form-footer' }, approve,
+        h('label', { class: 'field-label', for: 'review-to-testing' }, toTesting,
+          h('span', { text: '→ На тестирование' }))),
+      h('div', { class: 'field' }, reason, h('div', { class: 'form-footer' }, sendBack)),
+      error));
+  }
+
   function renderDrawer(t) {    el.drawerTitle.textContent = 'Таска #' + t.id;
     el.drawerEdit.hidden = editingTaskId === t.id;
     const prio = priorityInfo(t);
@@ -1728,7 +1780,8 @@ textarea.input.comment-input { min-height: 72px; }
       h('span', { class: 'mono', text: '#' + t.id }),
       h('span', { class: 'drawer-status' }, h('span', { class: 'dot ' + statusDot(t), 'aria-hidden': 'true' }), statusLabel(t)),
       h('span', { class: 'card-priority' + (prio.key === 'critical' ? ' is-critical' : ''), text: prio.key }),
-      t.claimed_by ? h('span', { class: 'drawer-claim mono', text: 'claim: ' + t.claimed_by }) : null);
+      t.claimed_by ? h('span', { class: 'drawer-claim mono', text: 'claim: ' + t.claimed_by }) : null,
+      t.reviewer ? h('span', { class: 'drawer-claim mono', text: 'ревьюер: ' + t.reviewer }) : null);
     if (editingTaskId === t.id) {
       replaceDrawerChildren(meta, editForm(t, editSessionGeneration));
       drawerSnap = drawerSnapshot(t.id);
@@ -1740,6 +1793,7 @@ textarea.input.comment-input { min-height: 72px; }
       field('Исполнитель', t.owner ? h('span', { text: t.owner }) : h('span', { class: 'chip-none', text: 'не назначен' })),
       t.workflow ? null : statusField(t),
       workflowField(t),
+      reviewField(t),
       t.description ? field('Описание', h('p', { class: 'drawer-desc', text: t.description })) : null,
       t.result ? field('Ответ исполнителя', h('p', { class: 'drawer-desc', text: t.result })) : null,
       attachmentsField(t),

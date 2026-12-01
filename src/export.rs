@@ -91,6 +91,7 @@ mod tests {
                 priority,
                 human_accepted: false,
                 owner: owner.map(str::to_string),
+                reviewer: None,
                 claimed_by: None,
                 claimed_at: None,
                 workflow: None,
@@ -262,7 +263,7 @@ mod tests {
         let err = store.task_export("p", &["nope".to_string()]).unwrap_err();
         assert_eq!(
             err.to_string(),
-            "invalid status: 'nope' (allowed: backlog, refinement, pending, in_progress, testing, blocked, completed, deleted)"
+            "invalid status: 'nope' (allowed: backlog, refinement, pending, in_progress, review, testing, blocked, completed, deleted)"
         );
     }
 }

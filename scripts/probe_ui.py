@@ -34,7 +34,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_EXE = ROOT / "target" / "release" / "taskcraft-cli.exe"
-LABELS = ["Бэклог", "В проработке", "Очередь", "В разработке", "На тестировании", "Заблокированы", "Готово"]
+LABELS = ["Бэклог", "В проработке", "Очередь", "В разработке", "Ревью", "На тестировании", "Заблокированы", "Готово"]
 TASK_KEYS = {
     "id", "project", "subject", "description", "result", "status", "work_type", "priority",
     "human_accepted", "owner", "blocked_by", "created_at", "updated_at", "blocks",
@@ -44,6 +44,9 @@ TASK_KEYS = {
     "attachments",
     # #80 периодические: правило повтора и ссылка на закрытый цикл (null у обычных задач)
     "repeat", "recurring_from",
+    # #85 стадия ревью: read-shape всегда отдаёт ключ (null, пока ревьюер не назначен),
+    # в файле ключ появляется только когда задан (skip_serializing_if none).
+    "reviewer",
 }
 RES_TEXT = "Итог: строка 1\nстрока 2"
 # §11: точные тексты security-ошибок (assert'ы на полное равенство)
@@ -321,7 +324,8 @@ def main():
               html.lstrip().lower().startswith("<!doctype html>")
               and "http://" not in html.replace("http://www.w3.org/2000/svg", "")
               and "https://" not in html)
-        check("7 колонок-статусов в HTML", all(label in html for label in LABELS))
+        check("8 колонок-статусов в HTML", all(label in html for label in LABELS))
+        check("drawer показывает ревьюера (#85)", "ревьюер: ' + t.reviewer" in html)
         check("HTML #76: graphite contrast, responsive shell и claim отдельно от owner",
               "--text-3: #65707A;" in html and "width: 440px;" in html
               and "grid-template-columns: auto minmax(0, 1fr) auto;" in html
@@ -1251,6 +1255,40 @@ def main():
         check("netstat: сервер слушает только 127.0.0.1:<port> (один сокет, pid процесса)",
               len(own) == 1 and own[0][0] == f"127.0.0.1:{port}"
               and all(r[0].startswith("127.0.0.1:") for r in rows), rows)
+
+        # --- #85 (AC16): панель ревью в drawer + API-переходы ---
+        review_cli = run_cli(exe, data_dir, "task", "create", "alpha", "Ревью UI",
+                             "--status", "in_progress")
+        review_id = review_cli.splitlines()[0].split("#")[1].split(" ")[0]
+        check("HTML #85: кнопки ревью и форма причины в drawer",
+              all(s in html for s in [
+                  "id: 'review-request'", "id: 'review-approve'", "id: 'review-return'",
+                  "id: 'review-to-testing'", "причина возврата обязательна",
+                  "/review?project=", "text: 'На ревью'", "text: 'Одобрить'",
+                  "text: 'Вернуть в разработку'"]))
+        st, body, _ = post_json(port, f"/api/tasks/{review_id}/review?project=alpha",
+                                {"action": "request"})
+        check("API #85: request -> review + ревьюер-человек",
+              st == 200 and body.get("status") == "review" and body.get("reviewer") == "человек",
+              (st, body))
+        st, body, _ = post_json(port, f"/api/tasks/{review_id}/review?project=alpha",
+                                {"action": "return"})
+        check("API #85: return без причины -> 400 без мутации",
+              st == 400 and body.get("error") == "review reason must not be empty", (st, body))
+        st, body, _ = post_json(port, f"/api/tasks/{review_id}/review?project=alpha",
+                                {"action": "return", "reason": "нужен тест"})
+        check("API #85: return с причиной -> in_progress",
+              st == 200 and body.get("status") == "in_progress", (st, body))
+        st, body, _ = post_json(port, f"/api/tasks/{review_id}/review?project=alpha",
+                                {"action": "approve"})
+        check("API #85: approve вне review -> 409 с точным текстом",
+              st == 409 and body.get("error") ==
+              f"task #{review_id} must be in review (current status: in_progress)", (st, body))
+        post_json(port, f"/api/tasks/{review_id}/review?project=alpha", {"action": "request"})
+        st, body, _ = post_json(port, f"/api/tasks/{review_id}/review?project=alpha",
+                                {"action": "approve", "to": "testing"})
+        check("API #85: approve to=testing -> testing",
+              st == 200 and body.get("status") == "testing", (st, body))
 
         # --- остановка ---
         proc.terminate()

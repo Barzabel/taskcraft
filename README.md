@@ -42,9 +42,9 @@ data/<project>/
 
 The project page is available through **О проекте** in the board. A human edits its description, absolute HTTP(S) links and `ABOUT.md` through the UI; an agent reads it with `project_get` and can edit it with `project_update` only when `role="manager"`. Actual changes record `author` and server-side `updated_at`; legacy projects need no migration. This editable state is separate from the append-only journal.
 
-**Task fields (key order is part of the file format):** `id`, `project`, `subject`, `description`, `result`, `attachments` (light records of attached files, `[]` by default), `status`, `work_type` (`general|analysis|design|development|testing|coordination|acceptance`, default `general`), `priority` (`low|medium|high|critical`, default `medium`), `human_accepted` (bool, default `false`), `owner` (nullable), `claimed_by`, `claimed_at`, `lease_until`, `repeat` (recurrence rule or `null`), `recurring_from` (id of the completed instance this one was generated from), `blocked_by` (stored), `created_at`, `updated_at`. Responses add computed `blocks` and the attachment read view. Fields introduced in later versions carry `#[serde(default)]`, so older files keep reading cleanly. There is no separately editable `required_role`: the role mapping is derived from `work_type`.
+**Task fields (key order is part of the file format):** `id`, `project`, `subject`, `description`, `result`, `attachments` (light records of attached files, `[]` by default), `status`, `work_type` (`general|analysis|design|development|testing|coordination|acceptance`, default `general`), `priority` (`low|medium|high|critical`, default `medium`), `human_accepted` (bool, default `false`), `owner` (nullable), `reviewer` (omitted while unset, #85), `claimed_by`, `claimed_at`, `lease_until`, `repeat` (recurrence rule or `null`), `recurring_from` (id of the completed instance this one was generated from), `blocked_by` (stored), `created_at`, `updated_at`. Responses add computed `blocks` and the attachment read view. Fields introduced in later versions carry `#[serde(default)]`, so older files keep reading cleanly. There is no separately editable `required_role`: the role mapping is derived from `work_type`.
 
-**Statuses:** `backlog → refinement → pending → in_progress → testing → blocked → completed`, plus hidden `deleted` (visible via `task_get` or explicit filter). Ids are sequential per project and never reused.
+**Statuses:** `backlog → refinement → pending → in_progress → review → testing → blocked → completed`, plus hidden `deleted` (visible via `task_get` or explicit filter). Transitions are not gated (any → any is allowed by convention); the `review` stage adds operations, not prohibitions. Ids are sequential per project and never reused.
 
 **Durability & concurrency:** writes go through a per-project lock file (retry 20 ms up to 5 s, stale locks > 10 s removed); `tasks.json`, `agents.json`, `project.json` and `ABOUT.md` are replaced atomically (tmp + rename), readers never block. Files are UTF-8 without BOM, LF, 2-space indent. Safe for several agent processes writing at once. A corrupt registry returns `corrupt file: …` and is never replaced implicitly. The two project-page files share the lock but are not a cross-file transaction.
 
@@ -66,6 +66,9 @@ taskcraft-cli task next [<project>] --agent <a> [--role <r>] [--require-owner] [
 taskcraft-cli task wait [<project>] --agent <a> [--timeout-ms <ms>] [--poll-ms <ms>] [--session-id <id>]
 taskcraft-cli task comment add [<project>] <id> --author <a> --role <r> --text <text>
 taskcraft-cli task comment list [<project>] <id> [--limit <n>]
+taskcraft-cli task review [<project>] <id> [--agent <a>]
+taskcraft-cli task approve [<project>] <id> [--to testing] [--agent <a>]
+taskcraft-cli task return [<project>] <id> --reason <text> [--agent <a>] [--role <r>]
 taskcraft-cli task attach [<project>] <id> --file <path> [--text <path>] [--caption <text>] [--kind image|screenshot|document] [--author <name>]
 taskcraft-cli task attachments list [<project>] <id>
 taskcraft-cli task attachments get [<project>] <id> --file <name|path> [--full]
@@ -259,6 +262,36 @@ of the task shape; MCP `task_get` is the read path an agent uses to see that a t
 
 
 
+### Review stage: `review` and the reviewer (#85)
+
+After development a task can go to review instead of straight to `completed`. There is no
+permission model behind it — the stage adds three operations on top of the existing any→any
+status convention (verified workflow `development → testing → acceptance` is untouched and
+orthogonal; a task in `review` is never claimed or handed out by the bus because claim/next only
+look at `pending` and expired leases).
+
+```sh
+taskcraft-cli task review ticket 12 --agent lead   # in_progress -> review (idempotent)
+taskcraft-cli task return ticket 12 --reason "нет теста на пустой ответ" --agent lead
+taskcraft-cli task approve ticket 12 --agent lead  # review -> completed
+taskcraft-cli task approve ticket 12 --to testing  # review -> testing
+taskcraft-cli task update ticket 12 --reviewer qa  # set/clear the reviewer ("")
+```
+
+`return` requires a non-empty reason: the status change and the append-only comment are written
+under one project lock (two atomic writes, not a transaction), and a refused call touches neither
+`tasks.json` nor `comments/<id>.json`. Wrong status errors are exact:
+`task #12 must be in review (current status: in_progress)` for approve/return and
+`task #12 must be in progress (current status: pending)` for request. `approve` leaves
+`human_accepted` alone — approval is not human acceptance — and closing a recurring cycle there
+spawns the next instance exactly like any other completion.
+
+Surfaces: CLI `task review|approve|return`, MCP `task_review {action: request|approve|return,
+reason?, to?, agent?}` (tools go 23 → 24) and the board route
+`POST /api/tasks/{id}/review {action, reason?, to?, author?, role?}` — `400` for bad input,
+`409` for a wrong task status, with the usual §11 security refusals. `reviewer` is read back in
+`task_get`/`task_list` and printed by `task get` only when set.
+
 ## MCP server
 
 ```sh
@@ -267,7 +300,7 @@ taskcraft-cli mcp
 
 Newline-delimited JSON-RPC over stdio; stdout carries protocol only, logs go to stderr; clean exit on stdin EOF. Built on [rmcp](https://crates.io/crates/rmcp).
 
-**Tools (23):** `project_list`, `project_create`, `project_get`, `project_update`, `task_create`, `task_update`, `task_list`, `task_get`, `journal_append`, `journal_read`, `task_claim`, `task_release`, `task_next`, `task_wait`, `task_heartbeat`, `task_comment_add`, `task_comments_read`, `task_workflow`, plus additive identity tools `agent_register`, `agent_heartbeat`, `agent_drain`, `agent_deregister`, `agent_list`. Create/update/import expose optional `work_type`; claim/next/wait expose optional `session_id`.
+**Tools (24):** `project_list`, `project_create`, `project_get`, `project_update`, `task_create`, `task_update`, `task_list`, `task_get`, `journal_append`, `journal_read`, `task_claim`, `task_release`, `task_next`, `task_wait`, `task_heartbeat`, `task_comment_add`, `task_comments_read`, `task_workflow`, `task_review`, plus additive identity tools `agent_register`, `agent_heartbeat`, `agent_drain`, `agent_deregister`, `agent_list`. Create/update/import expose optional `work_type`; claim/next/wait expose optional `session_id`.
 
 `project_get {project}` returns `{name, created_at, description, links, about, updated_at, author}`. `project_update` requires `{project, author, role}` plus optional `description`, `links`, `about`; payloads are strict, absent content is unchanged, empty values clear it. Only `role="manager"` can write through MCP; this self-declared role is a local workflow boundary, not authentication against a hostile local process.
 
@@ -327,9 +360,10 @@ POST /api/tasks/{id}/transfer?project=<name>    { owner }
 POST /api/tasks/{id}/accept?project=<name>      { accepted }
 POST /api/tasks/{id}/status?project=<name>      { status, owner? }
 POST /api/tasks/{id}/edit?project=<name>        { subject?, description?, priority?, owner?, blocked_by? }
+POST /api/tasks/{id}/review?project=<name>      { action, reason?, to?, author?, role? }
 ```
 
-- Payloads are strict — unknown keys give `400`. Project creation accepts only `name`, returns `201` with `{name, created_at}`, maps an existing directory to `409 project already exists: '<name>'` and invalid names to the existing `400 invalid project name: …` validation. Task create always lands in `backlog`; transfer works only from `backlog`, accept only on `completed` (otherwise `409`). Status change: `status` must be one of `backlog, refinement, pending, in_progress, testing, blocked, completed` (not `deleted`); `in_progress` requires `owner` (existing or provided); `deleted` is not allowed via UI.
+- Payloads are strict — unknown keys give `400`. Project creation accepts only `name`, returns `201` with `{name, created_at}`, maps an existing directory to `409 project already exists: '<name>'` and invalid names to the existing `400 invalid project name: …` validation. Task create always lands in `backlog`; transfer works only from `backlog`, accept only on `completed` (otherwise `409`). Status change: `status` must be one of `backlog, refinement, pending, in_progress, review, testing, blocked, completed` (not `deleted`); `in_progress` requires `owner` (existing or provided); `deleted` is not allowed via UI.
 - Anti-CSRF / DNS-rebind: `Content-Type: application/json` is required (else `415`); `Origin` (when present) and `Host` must match the actual listener on `127.0.0.1:<port>` or `localhost:<port>` (else `403`). A refused request never touches the files.
 - Writes go through the same store as CLI/MCP (per-project lock file + atomic replace), so board and agent writes cannot corrupt the files.
 - Read API: `GET /api/projects`, `GET /api/project?project=<name>`, `GET /api/tasks?project=<name>`. Task JSON includes `work_type` and the attachment read view (`[]` when none); legacy files report `general`. Attachments are served by `GET /attachments/<task_id>/<name>?project=<name>` — recorded files only, content type by extension, traversal → `404`, missing `project` → `400`. Any other method or path → `405` / `404`. Errors are `{ "error": "..." }`. UI create/edit payloads do not accept `work_type`; edits to existing typed tasks still validate the resulting owner through the same store path.
@@ -343,6 +377,7 @@ python scripts/probe_parallel.py # concurrent writers: 2 processes × 5 creates 
 python scripts/probe_ui.py       # board HTTP contract + human write actions → UI PROBE OK
 python scripts/probe_attachments.py # attachments: CLI + MCP task_get + preview route → PROBE ATTACHMENTS OK
 python scripts/probe_recurring.py   # repeat + spawned instance + reopen safety → PROBE RECURRING OK
+python scripts/probe_review.py      # review stage over CLI + MCP + API → PROBE REVIEW OK
 python scripts/probe_bus_agent.py# bus agent POC: 2 agents × task_wait/claim/complete → BUS AGENT POC OK
 ```
 

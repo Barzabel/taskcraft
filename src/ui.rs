@@ -339,6 +339,26 @@ struct CommentPayload {
     text: String,
 }
 
+/// POST /api/tasks/{id}/review (#85): strictly {action, reason?, to?, author?, role?}.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReviewPayload {
+    /// request | approve | return
+    action: String,
+    /// Mandatory for `return`: the reason appended as a comment.
+    #[serde(default)]
+    reason: Option<String>,
+    /// approve target: absent = completed, testing = testing.
+    #[serde(default)]
+    to: Option<String>,
+    /// Reviewer recorded on the task (default: человек — the only UI actor).
+    #[serde(default)]
+    author: Option<String>,
+    /// Comment author role for the reason (default: человек).
+    #[serde(default)]
+    role: Option<String>,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ProjectEditPayload {
@@ -362,6 +382,8 @@ enum WriteRoute<'a> {
     Edit(&'a str),
     /// v0.5 #47: append-only comment.
     Comment(&'a str),
+    /// #85: review stage transitions (request/approve/return).
+    Review(&'a str),
 }
 
 /// Human write routes (§11, §5.3, #2); anything else is not a write route.
@@ -385,6 +407,7 @@ fn write_route_for(path: &str) -> Option<WriteRoute<'_>> {
                 "status" => Some(WriteRoute::Status(id)),
                 "edit" => Some(WriteRoute::Edit(id)),
                 "comments" => Some(WriteRoute::Comment(id)),
+                "review" => Some(WriteRoute::Review(id)),
                 _ => None,
             };
         }
@@ -601,6 +624,39 @@ fn handle_status(req: &Request, store: &Store, id: u64) -> Vec<u8> {
     }
 }
 
+/// POST /api/tasks/{id}/review?project=<p> (#85): one human write route for the review stage.
+/// Security (§11) already ran; an unknown action is `400`, a wrong task status is `409`, and a
+/// refused request never mutates `tasks.json` or the comments file.
+fn handle_review(req: &Request, store: &Store, id: u64) -> Vec<u8> {
+    let Some(project) = query_param(&req.query, "project") else {
+        return json_response(400, &error_body("missing query parameter: project"));
+    };
+    let payload: ReviewPayload = match serde_json::from_slice(&req.body) {
+        Ok(p) => p,
+        Err(e) => return json_response(400, &error_body(&e.to_string())),
+    };
+    let author = payload.author.as_deref().unwrap_or("человек");
+    let role = payload.role.as_deref().unwrap_or("человек");
+    let result = match crate::store::ReviewAction::parse(&payload.action) {
+        Ok(crate::store::ReviewAction::Request) => store.task_review_request(&project, id, author),
+        Ok(crate::store::ReviewAction::Approve) => {
+            store.task_review_approve(&project, id, author, payload.to.as_deref())
+        }
+        Ok(crate::store::ReviewAction::Return) => store.task_review_return(
+            &project,
+            id,
+            author,
+            role,
+            payload.reason.as_deref().unwrap_or(""),
+        ),
+        Err(e) => Err(e),
+    };
+    match result {
+        Ok(v) => task_json_response(&v),
+        Err(e) => json_response(error_status(&e), &error_body(&e.to_string())),
+    }
+}
+
 fn handle_edit(req: &Request, store: &Store, id: u64) -> Vec<u8> {
     let Some(project) = query_param(&req.query, "project") else {
         return json_response(400, &error_body("missing query parameter: project"));
@@ -701,6 +757,8 @@ fn error_status(e: &StoreError) -> u16 {
         | StoreError::TaskNotFound(_, _)
         | StoreError::AttachmentNotFound { .. } => 404,
         StoreError::Workflow(_) => 409,
+        // #85: a review action on a task in the wrong status is a conflict, not bad input.
+        StoreError::ReviewStatusWrong { .. } | StoreError::ReviewRequestStatusWrong { .. } => 409,
         StoreError::Corrupt(_) | StoreError::Busy(_) | StoreError::Io(_) => 500,
         // User input errors (empty subject, invalid status/priority, blocked_by, ...).
         _ => 400,
@@ -826,6 +884,10 @@ fn route(req: &Request, store: &Store) -> Vec<u8> {
                 },
                 WriteRoute::Comment(id) => match id.parse::<u64>() {
                     Ok(n) => handle_comment_post(req, store, n),
+                    Err(_) => json_response(400, &error_body(&format!("invalid task id: '{id}'"))),
+                },
+                WriteRoute::Review(id) => match id.parse::<u64>() {
+                    Ok(n) => handle_review(req, store, n),
                     Err(_) => json_response(400, &error_body(&format!("invalid task id: '{id}'"))),
                 },
             };
@@ -954,6 +1016,99 @@ mod tests {
         assert!(!INDEX_HTML.contains("http://"));
         assert!(!INDEX_HTML.contains("https://"));
         assert!(!INDEX_HTML.contains("//cdn."));
+    }
+
+    #[test]
+    fn review_route_transitions_and_status_codes() {
+        let (dir, store) = write_store();
+        store
+            .task_create("p", "dev work", "", Some("in_progress"), None, None, None)
+            .unwrap();
+        let route_json = |action: serde_json::Value| {
+            let r = post_json("/api/tasks/1/review", "project=p", action);
+            resp_parts(&route(&r, &store))
+        };
+
+        let (status, _, view) = route_json(serde_json::json!({"action": "request"}));
+        assert_eq!(status, 200);
+        assert_eq!(view["status"], "review");
+        assert_eq!(view["reviewer"], "человек");
+
+        // return without a reason: 400, nothing mutates
+        let tasks_before = std::fs::read(dir.path().join("p/tasks.json")).unwrap();
+        let (status, _, body) = route_json(serde_json::json!({"action": "return"}));
+        assert_eq!(status, 400);
+        assert_eq!(body["error"], "review reason must not be empty");
+        assert_eq!(
+            std::fs::read(dir.path().join("p/tasks.json")).unwrap(),
+            tasks_before
+        );
+
+        let (status, _, view) = route_json(
+            serde_json::json!({"action": "return", "reason": "нужен тест на пустой ответ"}),
+        );
+        assert_eq!(status, 200);
+        assert_eq!(view["status"], "in_progress");
+        let comments = store.comments_read("p", 1, None).unwrap().comments;
+        assert_eq!(comments.len(), 1);
+        assert_eq!(comments[0].text, "нужен тест на пустой ответ");
+        assert_eq!(comments[0].role, "человек");
+
+        // approve on a task that is not in review → 409 with the exact text
+        let (status, _, body) = route_json(serde_json::json!({"action": "approve"}));
+        assert_eq!(status, 409);
+        assert_eq!(
+            body["error"],
+            "task #1 must be in review (current status: in_progress)"
+        );
+
+        route_json(serde_json::json!({"action": "request"}));
+        let (status, _, view) = route_json(serde_json::json!({"action": "approve"}));
+        assert_eq!(status, 200);
+        assert_eq!(view["status"], "completed");
+        assert_eq!(view["human_accepted"], false);
+
+        // unknown action is bad input (400), before any status check
+        let (status, _, body) = route_json(serde_json::json!({"action": "ship"}));
+        assert_eq!(status, 400);
+        assert_eq!(
+            body["error"],
+            "invalid review action: 'ship' (allowed: request, approve, return)"
+        );
+        let (status, _, body) = route_json(serde_json::json!({"action": "ship", "extra": 1}));
+        assert_eq!(status, 400);
+        assert!(body["error"].as_str().unwrap().contains("unknown field"));
+
+        // security: JSON content-type is mandatory, a foreign Origin is refused
+        let no_type = write_req(
+            "/api/tasks/1/review",
+            "project=p",
+            &[("host", "127.0.0.1:7878")],
+            br#"{"action":"request"}"#,
+        );
+        assert_eq!(resp_parts(&route(&no_type, &store)).0, 415);
+        let bad_origin = write_req(
+            "/api/tasks/1/review",
+            "project=p",
+            &[
+                ("content-type", "application/json"),
+                ("host", "127.0.0.1:7878"),
+                ("origin", "http://evil.example"),
+            ],
+            br#"{"action":"request"}"#,
+        );
+        assert_eq!(resp_parts(&route(&bad_origin, &store)).0, 403);
+        // missing project
+        let (status, _, body) = resp_parts(&route(
+            &post_json(
+                "/api/tasks/1/review",
+                "",
+                serde_json::json!({"action": "request"}),
+            ),
+            &store,
+        ));
+        assert_eq!(status, 400);
+        assert_eq!(body["error"], "missing query parameter: project");
     }
 
     /// #79: the drawer preview reads bytes from a recorded attachment only.
