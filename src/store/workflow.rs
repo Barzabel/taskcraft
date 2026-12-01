@@ -266,7 +266,7 @@ impl Store {
         captured_by_cli: bool,
     ) -> Result<TaskView> {
         let dir = self.project_dir(project)?;
-        let _lock = acquire_lock(&dir)?;
+        let lock = acquire_lock(&dir)?;
         let mut data = self.load_tasks(&dir, project)?;
         let task = data
             .tasks
@@ -274,6 +274,7 @@ impl Store {
             .find(|t| t.id == id)
             .ok_or_else(|| StoreError::TaskNotFound(id, project.into()))?;
         let ts = now();
+        let mut completed_now = false;
         match action {
             WorkflowAction::Start { expected } => {
                 required(&expected, "expected")?;
@@ -376,6 +377,7 @@ impl Store {
                         if passed {
                             queue(task, WorkType::Acceptance);
                             task.status = Status::Completed;
+                            completed_now = true;
                         } else {
                             flow.candidate = None;
                             queue(task, WorkType::Development);
@@ -385,9 +387,29 @@ impl Store {
                 }
             }
         }
-        task.updated_at = ts;
+        task.updated_at = ts.clone();
         let result = task.clone();
+        // #80: a passed verification closes the cycle — the next instance lands in the same write.
+        let spawned = if completed_now {
+            let idx = data
+                .tasks
+                .iter()
+                .position(|t| t.id == id)
+                .expect("task was found above");
+            super::spawn_next_instance(&mut data, idx, &ts)
+        } else {
+            None
+        };
         write_json_atomic(&dir, "tasks.json", &data)?;
-        Ok(self.view(&data, &result))
+        let view = self.view(&data, &result);
+        if let Some(next_id) = spawned {
+            drop(lock);
+            self.journal_append(
+                project,
+                &super::recurring_journal_entry(result.repeat, id, next_id),
+                None,
+            )?;
+        }
+        Ok(view)
     }
 }

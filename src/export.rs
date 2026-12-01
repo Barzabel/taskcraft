@@ -95,6 +95,8 @@ mod tests {
                 claimed_at: None,
                 workflow: None,
                 lease_until: None,
+                repeat: None,
+                recurring_from: None,
                 blocked_by: vec![],
                 created_at: "2026-11-30T00:00:00Z".into(),
                 updated_at: "2026-11-30T00:00:00Z".into(),

@@ -456,3 +456,26 @@ Out of scope (deferred): полное UI-редактирование subject/de
 
 21.9. Проверки реализации (developer, 2026-12-01): `cargo test` — 184 passed / 0 failed (8 новых: 7 store + 1 ui route); `probe_attachments.py` — 26/26 PASS (CLI attach/list/get/--full/отказы/legacy, MCP `task_get`/`task_list`, UI route + traversal, HTML доски); `probe_mcp.py` — PROBE OK (23 tools); `probe_ui.py` — 189 checks OK (контракт `TASK_KEYS` дополнен `attachments`); `probe_parallel.py` — PARALLEL OK. TDD: тесты store/ui написаны до реализации, GREEN зафиксирован, PROVE — мутация отключения инлайнового лимита роняет `attach_text_extract_is_normalized_and_inlined_with_limit`, после отката снова 184/0.
 
+## 22. Дельта: периодические таски — `repeat` и автогенерация следующего инстанса (таска #80)
+
+22.1. Модель. В `Task` добавлены два аддитивных поля: `repeat: { interval_days: 1..365, anchor: completion|scheduled } | null` и `recurring_from: number | null` (id закрытого инстанса, из которого сгенерирована запись; `null` = задача создана руками). Оба с `#[serde(default)]`, позиция в key order — `…, lease_until, repeat, recurring_from, blocked_by, …`. Файлы без этих ключей читаются как `null` и при чтении не переписываются; любая последующая запись добавляет оба ключа всем задачам файла (миграция одним шагом). `anchor` записывается как есть; сегодня генерация всегда событийная (демона нет), `scheduled` — маркер для будущего планировщика, поведение идентично `completion`.
+
+22.2. Генерация. Ровно на переходе статуса В `completed` (`task_update`, ручная смена через доску `task_set_status`, `workflow`-действие `verify` с вердиктом passed) в ТОЙ ЖЕ атомарной записи `tasks.json` добавляется следующий инстанс:
+- копируются `subject`, `description`, `owner`, `work_type`, `priority`, `repeat`;
+- новый `id` (из `next_id`), `status = pending`, `result = ""`, `human_accepted = false`, `attachments = []`, `claimed_by/claimed_at/lease_until = null`, `created_at/updated_at = now`;
+- `blocked_by` НЕ копируется (решение лидера 2026-12-01: id прошлого цикла указывают на уже закрытые задачи, и новый инстанс остался бы заблокированным навсегда);
+- `workflow = null` (цикл разработки→тестирования принадлежит закрытому инстансу), `recurring_from = <id закрытого>`.
+Дублей нет по построению: если в файле уже есть задача с `recurring_from == <id закрытого>` (в любом статусе, `deleted` включительно), повторная генерация не выполняется — поэтому reopen → повторное закрытие не создаёт второй инстанс, а удаление сгенерированного инстанса не «воскрешает» его при следующем закрытии. История закрытого цикла (его `result`, комментарии, вложения и файлы вложений, журнал) остаётся у него.
+
+22.3. Журнал. Одна append-only строка на генерацию: `recurring task #<id> completed: next instance #<new> created (every <N> days, anchor <anchor>)`. Лок каталога отпускается до `journal_append` (журнал берёт свой лок), ошибка записи журнала не откатывает уже созданный инстанс.
+
+22.4. CLI. `--repeat <N>d|<N>|off` (1..365, `off`/`none` снимает периодичность), `--repeat-anchor completion|scheduled` (только вместе с `--repeat`). `task create --repeat` создаёт задачу и сразу ставит правило (две записи; `updated_at` в пределах секунды). `task update --repeat` применяется ДО смены статуса, поэтому `--repeat 7d --status completed` в одной команде закрывает цикл уже с новым правилом. `task list --recurring` фильтрует только периодические; короткий список помечает их маркером ` [repeat <N>d]`. `task get` печатает `repeat: <N>d (anchor <anchor>)` и `recurring_from: #<id>` только когда они заданы — вывод задач без периодичности не меняется.
+
+22.5. MCP. Число инструментов не меняется (**23**): `repeat` и `recurring_from` едут в shape задачи, `task_get`/`task_list` возвращают их как есть. Write-путь `repeat` остаётся в CLI (расширение MCP-схем ТЗ не требовало).
+
+22.6. Store API: `task_set_repeat(project, id, Option<Repeat>)` — атомарная запись под существующим локом; no-op правило (то же значение → без записи и без `updated_at`); удалённая задача отклоняется. Валидация `repeat.validate()` (1..365) выполняется и на создании правила, и в CLI-парсере.
+
+22.7. Точные тексты ошибок: `invalid repeat: '<v>' (allowed: <days>d in 1..=365, or 'off')`; `invalid repeat interval: <n> (allowed: 1..365 days)`; `invalid repeat anchor: '<v>' (allowed: completion, scheduled)`; `task #<id> is deleted: repeat cannot be changed`; в CLI отдельно `--repeat-anchor requires --repeat`. Все отказы не меняют `tasks.json`.
+
+22.8. Проверки реализации (developer, 2026-12-01): `cargo test` — 191 passed / 0 failed (7 новых: парсинг аргумента, set/clear/no-op/legacy, генерация при завершении, отсутствие дублей при reopen, отсутствие копирования `blocked_by`/вложений, генерация из UI-маршрута, генерация из пройденной проверки workflow); `probe_recurring.py` — 24/24 PASS (CLI create/list/--recurring/complete/reopen/off/anchors/отказы, журнал, legacy, MCP `task_get`/`task_list`); `probe_mcp.py` — PROBE OK (23), `probe_attachments.py` — 26/26, `probe_ui.py` — 189 checks OK (`TASK_KEYS` дополнен `repeat`/`recurring_from`), `probe_parallel.py` — PARALLEL OK. PROVE: снятие guard-а «инстанс уже есть» роняет `reopen_and_recomplete_does_not_duplicate` (3 задачи вместо 2), после отката снова 191/0.
+

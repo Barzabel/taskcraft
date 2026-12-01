@@ -1236,6 +1236,56 @@ fn clear_claim_if_finished(task: &mut Task) {
     }
 }
 
+/// #80: spawn the next instance of a recurring task on the transition INTO `completed`.
+///
+/// Exactly once per cycle: a task with `recurring_from == source.id` already present in the file
+/// (any status, deleted included) suppresses a second spawn, so reopen → re-complete never
+/// duplicates. The closed cycle keeps its own history (result, comments, attachments, workflow);
+/// the fresh instance gets a new id, copies subject/description/owner/priority/work_type/repeat,
+/// starts `pending` and unclaimed, and deliberately does NOT copy `blocked_by` — those ids point
+/// at the previous cycle and would keep the new instance blocked forever.
+fn spawn_next_instance(data: &mut TasksFile, idx: usize, ts: &str) -> Option<u64> {
+    let template = data.tasks[idx].clone();
+    template.repeat?;
+    if data
+        .tasks
+        .iter()
+        .any(|t| t.recurring_from == Some(template.id))
+    {
+        return None;
+    }
+    let id = data.next_id;
+    let mut next = template.clone();
+    next.id = id;
+    next.status = Status::Pending;
+    next.result = String::new();
+    next.attachments = Vec::new();
+    next.human_accepted = false;
+    next.claimed_by = None;
+    next.claimed_at = None;
+    next.lease_until = None;
+    next.blocked_by = Vec::new();
+    // A workflow belongs to one development→testing cycle: the new instance starts unrouted.
+    next.workflow = None;
+    next.recurring_from = Some(template.id);
+    next.created_at = ts.to_string();
+    next.updated_at = ts.to_string();
+    data.next_id += 1;
+    data.tasks.push(next);
+    Some(id)
+}
+
+/// One journal line per generation (#80).
+fn recurring_journal_entry(repeat: Option<Repeat>, source_id: u64, next_id: u64) -> String {
+    match repeat {
+        Some(rule) => format!(
+            "recurring task #{source_id} completed: next instance #{next_id} created (every {} days, anchor {})",
+            rule.interval_days, rule.anchor
+        ),
+        None => format!("recurring task #{source_id} completed: next instance #{next_id} created"),
+    }
+}
+
 /// Directory lock: `tasks.json.lock` via create_new, retry every 20 ms up to/// 5 s; a lock older than 10 s is considered broken and removed.
 struct ProjectLock {
     path: PathBuf,
@@ -1950,6 +2000,8 @@ impl Store {
             claimed_at: None,
             workflow: None,
             lease_until: None,
+            repeat: None,
+            recurring_from: None,
             blocked_by,
             created_at: ts.clone(),
             updated_at: ts,
@@ -2090,6 +2142,8 @@ impl Store {
                     claimed_at: None,
                     workflow: None,
                     lease_until: None,
+                    repeat: None,
+                    recurring_from: None,
                     blocked_by: Vec::new(),
                     created_at: ts.clone(),
                     updated_at: ts.clone(),
@@ -2188,7 +2242,7 @@ impl Store {
             Some(w) => Some(WorkType::parse(w)?),
         };
         let dir = self.project_dir(project)?;
-        let _lock = acquire_lock(&dir)?;
+        let lock = acquire_lock(&dir)?;
         let mut data = self.load_tasks(&dir, project)?;
         let idx = data
             .tasks
@@ -2263,12 +2317,32 @@ impl Store {
             // No-op: return the task without writing, updated_at untouched.
             return Ok(self.view(&data, &original));
         }
+        let ts = now();
         if task_changed {
-            updated.updated_at = now();
+            updated.updated_at = ts.clone();
         }
         data.tasks[idx] = updated.clone();
+        // #80: closing a recurring cycle spawns the next instance in the SAME write.
+        let spawned = if task_changed
+            && original.status != Status::Completed
+            && updated.status == Status::Completed
+        {
+            spawn_next_instance(&mut data, idx, &ts)
+        } else {
+            None
+        };
         write_json_atomic(&dir, "tasks.json", &data)?;
-        Ok(self.view(&data, &updated))
+        let view = self.view(&data, &updated);
+        if let Some(next_id) = spawned {
+            // Journal takes its own lock — release ours first.
+            drop(lock);
+            self.journal_append(
+                project,
+                &recurring_journal_entry(updated.repeat, id, next_id),
+                None,
+            )?;
+        }
+        Ok(view)
     }
 
     /// §13/#35: manual status change via UI (slice A). Goes through the same
@@ -2289,7 +2363,7 @@ impl Store {
             return Err(StoreError::StatusDeletedForbidden);
         }
         let dir = self.project_dir(project)?;
-        let _lock = acquire_lock(&dir)?;
+        let lock = acquire_lock(&dir)?;
         let mut data = self.load_tasks(&dir, project)?;
         let idx = data
             .tasks
@@ -2357,10 +2431,27 @@ impl Store {
         if !task_changed {
             return Ok(self.view(&data, &original));
         }
-        updated.updated_at = now();
+        let ts = now();
+        updated.updated_at = ts.clone();
         data.tasks[idx] = updated.clone();
+        // #80: the board route closes cycles too, so it spawns the next instance as well.
+        let spawned = if original.status != Status::Completed && updated.status == Status::Completed
+        {
+            spawn_next_instance(&mut data, idx, &ts)
+        } else {
+            None
+        };
         write_json_atomic(&dir, "tasks.json", &data)?;
-        Ok(self.view(&data, &updated))
+        let view = self.view(&data, &updated);
+        if let Some(next_id) = spawned {
+            drop(lock);
+            self.journal_append(
+                project,
+                &recurring_journal_entry(updated.repeat, id, next_id),
+                None,
+            )?;
+        }
+        Ok(view)
     }
 
     /// §11: human confirmation flag. Deliberately NOT part of `task_update` —
@@ -2392,6 +2483,42 @@ impl Store {
         }
         let mut updated = original;
         updated.human_accepted = accepted;
+        updated.updated_at = now();
+        data.tasks[idx] = updated.clone();
+        write_json_atomic(&dir, "tasks.json", &data)?;
+        Ok(self.view(&data, &updated))
+    }
+
+    /// #80: set or clear the recurrence rule. Deliberately separate from `task_update` so a
+    /// status change and a schedule change stay independent operations. No-op rule: the same
+    /// value writes nothing and leaves `updated_at` untouched. Deleted tasks refuse the change.
+    pub fn task_set_repeat(
+        &self,
+        project: &str,
+        id: u64,
+        repeat: Option<Repeat>,
+    ) -> Result<TaskView> {
+        if let Some(rule) = repeat {
+            rule.validate()?;
+        }
+        let dir = self.project_dir(project)?;
+        let _lock = acquire_lock(&dir)?;
+        let mut data = self.load_tasks(&dir, project)?;
+        let idx = data
+            .tasks
+            .iter()
+            .position(|t| t.id == id)
+            .ok_or_else(|| StoreError::TaskNotFound(id, project.to_string()))?;
+        let original = data.tasks[idx].clone();
+        if original.status == Status::Deleted {
+            return Err(StoreError::RepeatDeletedTask(id));
+        }
+        if original.repeat == repeat {
+            // No-op: return the task without writing, updated_at untouched.
+            return Ok(self.view(&data, &original));
+        }
+        let mut updated = original;
+        updated.repeat = repeat;
         updated.updated_at = now();
         data.tasks[idx] = updated.clone();
         write_json_atomic(&dir, "tasks.json", &data)?;
@@ -4664,6 +4791,8 @@ mod tests {
             claimed_at: Some("2026-01-01T00:00:00Z".to_string()),
             workflow: None,
             lease_until: lease.map(str::to_string),
+            repeat: None,
+            recurring_from: None,
             blocked_by: Vec::new(),
             created_at: "2026-01-01T00:00:00Z".to_string(),
             updated_at: "2026-01-01T00:00:00Z".to_string(),
@@ -6815,7 +6944,10 @@ mod tests {
     fn repeat_argument_parsing() {
         assert_eq!(parse_repeat_arg("7d").unwrap(), Some(weekly()));
         assert_eq!(parse_repeat_arg("7").unwrap(), Some(weekly()));
-        assert_eq!(parse_repeat_arg(" 1 DAY ").unwrap().unwrap().interval_days, 1);
+        assert_eq!(
+            parse_repeat_arg(" 1 DAY ").unwrap().unwrap().interval_days,
+            1
+        );
         assert_eq!(parse_repeat_arg("30d").unwrap().unwrap().interval_days, 30);
         assert_eq!(parse_repeat_arg("off").unwrap(), None);
         assert_eq!(parse_repeat_arg("none").unwrap(), None);
@@ -6879,7 +7011,17 @@ mod tests {
         let off = store.task_set_repeat("p", 1, None).unwrap();
         assert_eq!(off.task.repeat, None);
         store
-            .task_update("p", 1, None, None, None, Some("completed"), None, None, None)
+            .task_update(
+                "p",
+                1,
+                None,
+                None,
+                None,
+                Some("completed"),
+                None,
+                None,
+                None,
+            )
             .unwrap();
         assert_eq!(store.task_list("p", None, None, None).unwrap().len(), 1);
         // deleted tasks refuse the change
@@ -6900,17 +7042,45 @@ mod tests {
         let (dir, store) = setup();
         store.project_create("p").unwrap();
         store
-            .task_create("p", "weekly audit", "сверить логи", Some("pending"), Some("high"), None, None)
+            .task_create(
+                "p",
+                "weekly audit",
+                "сверить логи",
+                Some("pending"),
+                Some("high"),
+                None,
+                None,
+            )
             .unwrap();
         store.task_set_repeat("p", 1, Some(weekly())).unwrap();
         store
             .comment_add("p", 1, "human", "человек", "цикл 1 закрыт вручную")
             .unwrap();
         store
-            .task_update("p", 1, None, None, Some("итог цикла 1"), None, None, None, None)
+            .task_update(
+                "p",
+                1,
+                None,
+                None,
+                Some("итог цикла 1"),
+                None,
+                None,
+                None,
+                None,
+            )
             .unwrap();
         store
-            .task_update("p", 1, None, None, None, Some("completed"), None, None, None)
+            .task_update(
+                "p",
+                1,
+                None,
+                None,
+                None,
+                Some("completed"),
+                None,
+                None,
+                None,
+            )
             .unwrap();
 
         let tasks = store.task_list("p", None, None, None).unwrap();
@@ -6933,13 +7103,11 @@ mod tests {
         assert_eq!(old.task.status, Status::Completed);
         assert_eq!(old.task.result, "итог цикла 1");
         assert_eq!(old.task.repeat, Some(weekly()));
-        assert_eq!(store.comments_read("p", 1).unwrap().comments.len(), 1);
+        assert_eq!(store.comments_read("p", 1, None).unwrap().comments.len(), 1);
         // the generation is journaled, the file stays valid and is written once
         let journal = store.journal_read("p", None).unwrap();
         assert!(
-            journal
-                .iter()
-                .any(|e| e.text.contains("next instance #2")),
+            journal.iter().any(|e| e.text.contains("next instance #2")),
             "{journal:?}"
         );
         let persisted: serde_json::Value =
@@ -6979,7 +7147,17 @@ mod tests {
             .task_create("p", "one-off", "", None, None, None, None)
             .unwrap();
         store
-            .task_update("p", 3, None, None, None, Some("completed"), None, None, None)
+            .task_update(
+                "p",
+                3,
+                None,
+                None,
+                None,
+                Some("completed"),
+                None,
+                None,
+                None,
+            )
             .unwrap();
         assert_eq!(store.task_list("p", None, None, None).unwrap().len(), 3);
     }
@@ -6990,10 +7168,15 @@ mod tests {
         store.project_create("p").unwrap();
         create_task(&store, "p", "blocker");
         store
-            .task_update("p", 3, None, None, None, Some("deleted"), None, None, None)
-            .ok();
-        store
-            .task_create("p", "recurring with links", "", None, None, None, Some(vec![1]))
+            .task_create(
+                "p",
+                "recurring with links",
+                "",
+                None,
+                None,
+                None,
+                Some(vec![1]),
+            )
             .unwrap();
         store.task_set_repeat("p", 2, Some(weekly())).unwrap();
         let src = dir.path().join("menu.jpg");
@@ -7002,10 +7185,20 @@ mod tests {
             .task_attach("p", 2, &src, None, "цикл 1", None, None)
             .unwrap();
         store
-            .task_update("p", 2, None, None, None, Some("completed"), None, None, None)
+            .task_update(
+                "p",
+                2,
+                None,
+                None,
+                None,
+                Some("completed"),
+                None,
+                None,
+                None,
+            )
             .unwrap();
 
-        let next = store.task_get("p", 4).unwrap();
+        let next = store.task_get("p", 3).unwrap();
         assert_eq!(next.task.recurring_from, Some(2));
         assert!(
             next.task.blocked_by.is_empty(),
@@ -7093,7 +7286,11 @@ mod tests {
             )
             .unwrap();
         let tasks = store.task_list("p", None, None, None).unwrap();
-        assert_eq!(tasks.len(), 2, "verified completion spawns the next instance");
+        assert_eq!(
+            tasks.len(),
+            2,
+            "verified completion spawns the next instance"
+        );
         assert_eq!(tasks[0].task.status, Status::Completed);
         assert_eq!(tasks[1].task.recurring_from, Some(1));
         assert_eq!(tasks[1].task.status, Status::Pending);
