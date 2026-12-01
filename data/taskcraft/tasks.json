@@ -1,6 +1,6 @@
 {
   "project": "taskcraft",
-  "next_id": 91,
+  "next_id": 92,
   "tasks": [
     {
       "id": 1,
@@ -1850,6 +1850,29 @@
       "project": "taskcraft",
       "subject": "[RUN#80-T] Приёмка: периодические таски (repeat)",
       "description": "Независимая приёмка периодических тасок #80 (полное ТЗ и acceptance — в description #80). Запускать ТОЛЬКО после отчёта developer. Родитель прогона — #82.",
+      "result": "#87 ПРИЁМКА ПЕРИОДИЧЕСКИХ ТАСОК (#80): ВЕРДИКТ FAIL — 4/4 AC выполнены, но найден 1 дефект в границах фичи (D1). Снимок HEAD bf89a9c4e06f; сборка/данные в TEMP (B:/Temp/109/tc-t86b-target, B:/Temp/109/t87/data); живая доска 7878 и repo data не трогались.\n\nПО КРИТЕРИЯМ:\nAC1 юнит-тесты генерации при completed — PASS: cargo test --release = 202 passed / 0 failed; тесты по фиче: store::tests::completion_spawns_exactly_one_next_instance, status_route_completion_spawns_next_instance, workflow_passed_completion_spawns_next_instance, review_approve_to_completed_spawns_the_recurring_instance, next_instance_drops_blocked_by_and_attachment_records, repeat_argument_parsing, repeat_set_clear_noop_and_legacy_read (cargo test --list, HEAD build).\nAC2 нет дублей при reopen — PASS: свой сценарий: repeat 7d, completed с result -> ровно #2 (pending, recurring_from=1); reopen #1 в in_progress + повторный completed -> по-прежнему 2 задачи, #3 нет; повторное закрытие #2 после --repeat off -> тоже ничего не создано.\nAC3 legacy-файлы без repeat читаются — PASS: probe_recurring.py 24/24 PASS на моём HEAD-бинаре, в т.ч. legacy tasks.json без repeat/recurring_from читается и не переписывается; MCP: task_get(rt,9) отдаёт repeat {interval_days:5, anchor:completion} и recurring_from=7, task_list отдаёт repeat и recurring_from по всем задачам.\nAC4 README и спека обновлены — PASS: docs/storage-and-tools-spec.md §22 (22.1-22.9: модель, генерация, журнал, CLI, MCP, API, ошибки, проверки), README: поля Task (repeat/recurring_from), CLI --repeat/--repeat-anchor/--recurring, раздел Recurring tasks (#80).\n\nДОПОЛНИТЕЛЬНО ПРОВЕРЕНО: генерация на 3 путях — CLI update --status completed, доска POST /api/tasks/7/status?project=rt (создан #9 с recurring_from=7), workflow covered юнит-тестом; инстанс копирует subject/description/owner/work_type/priority/repeat, claim-поля null, result пустой, attachments [], blocked_by не копируется; история закрытого цикла (result, комментарий, repeat) остаётся у #1; JOURNAL.md: «recurring task #1 completed: next instance #2 created (every 7 days, anchor completion)»; task list маркер [repeat 7d] и фильтр --recurring работают; --repeat 7d --status completed одной командой закрывает цикл с новым правилом (#3 spawned); отказы 0d/366d/abc/anchor-без-repeat дают точные тексты ошибок.\n\nДЕФЕКТ D1 (medium, FAIL-причина): task create --repeat <невалидный> и task create --repeat-anchor без --repeat: exit 1 с ошибкой, НО задача уже создана и сохранена. Репро на чистом проекте rt2: task create rt2 junk1 --repeat 0d -> «error: invalid repeat interval: 0 (allowed: 1..365 days)», затем task list rt2 -> «#1 [pending] junk1». Аналогично <<--repeat-anchor scheduled>> без --repeat -> задача badanchor/#6 сохраняется. Причина: src/main.rs:996 task_create_with_work_type вызывается ДО валидации main.rs:1008 repeat_rule(...), т.е. вторая запись отваливается, а первая остаётся; для сравнения --blocked-by zz и --priority urgent задачу не создают (валидация до записи). Следствие: §22.7 спеки утверждает «Все отказы не меняют tasks.json» — для create это неверно; probe_recurring проверяет только exit code отказов, а не отсутствие мутации. ФИКС: валидировать repeat_rule (и --repeat-anchor без --repeat) ДО task_create_with_work_type; добавить проверку «отказ не создаёт задачу» в probe_recurring и/или unit-тест. После фикса готов перепроверить (эта же таска).\n\nОграничение: браузерный уровень (chrome-devtools MCP) тиммейту не экспонирован — UI-срез проверен HTTP+DOM-контрактом (probe_ui 198/198 на HEAD) и unit-тестом API-маршрута.",
+      "attachments": [],
+      "status": "blocked",
+      "work_type": "testing",
+      "priority": "high",
+      "human_accepted": false,
+      "owner": "tester2",
+      "claimed_by": null,
+      "claimed_at": null,
+      "lease_until": null,
+      "repeat": null,
+      "recurring_from": null,
+      "blocked_by": [
+        91
+      ],
+      "created_at": "2026-12-01T16:33:40Z",
+      "updated_at": "2026-12-01T17:52:16Z"
+    },
+    {
+      "id": 88,
+      "project": "taskcraft",
+      "subject": "[RUN#81-D] Приёмка: стадия ревью",
+      "description": "Независимая приёмка стадии ревью #81 по AC из спеки analyst (#83) и UI-спеки designer (#84). Запускать ТОЛЬКО после отчёта developer по #85. Родитель прогона — #82.",
       "result": "",
       "attachments": [],
       "status": "in_progress",
@@ -1862,32 +1885,9 @@
       "lease_until": null,
       "repeat": null,
       "recurring_from": null,
-      "blocked_by": [
-        80
-      ],
-      "created_at": "2026-12-01T16:33:40Z",
-      "updated_at": "2026-12-01T17:49:01Z"
-    },
-    {
-      "id": 88,
-      "project": "taskcraft",
-      "subject": "[RUN#81-D] Приёмка: стадия ревью",
-      "description": "Независимая приёмка стадии ревью #81 по AC из спеки analyst (#83) и UI-спеки designer (#84). Запускать ТОЛЬКО после отчёта developer по #85. Родитель прогона — #82.",
-      "result": "",
-      "attachments": [],
-      "status": "pending",
-      "work_type": "testing",
-      "priority": "high",
-      "human_accepted": false,
-      "owner": "tester2",
-      "claimed_by": null,
-      "claimed_at": null,
-      "lease_until": null,
-      "repeat": null,
-      "recurring_from": null,
       "blocked_by": [],
       "created_at": "2026-12-01T16:33:43Z",
-      "updated_at": "2026-12-01T17:43:13Z"
+      "updated_at": "2026-12-01T17:52:04Z"
     },
     {
       "id": 89,
@@ -1930,6 +1930,27 @@
       "blocked_by": [],
       "created_at": "2026-12-01T17:33:35Z",
       "updated_at": "2026-12-01T17:50:39Z"
+    },
+    {
+      "id": 91,
+      "project": "taskcraft",
+      "subject": "[FIX #87 D1] task create с невалидным --repeat создаёт задачу до валидации",
+      "description": "Дефект D1 из приёмки #87 (периодические, фича #80). Родитель прогона — #82.",
+      "result": "#91 D1 (из приёмки #87): ИСПРАВЛЕНО (developer, 2026-12-01). Не закоммичено (коммит — лидер), push нет, доска 7878 не трогалась.\n\nДЕФЕКТ: `task create --repeat <невалидное>` создавал задачу ДО валидации правила — опечатка (`0d`, `366`, `неделя`, неверный anchor) возвращала ошибку, но в tasks.json оставалась полу-созданная таска без периодичности.\n\nИСПРАВЛЕНИЕ (src/main.rs): в ветке TaskCmd::Create `repeat_rule(repeat, repeat_anchor)?` теперь вызывается ДО `task_create_with_work_type`; результат применяется после создания. Один порядок, без дублей и без изменения поведения валидных вызовов.\n\nТЕСТЫ/ПРОВЕРКИ:\n- Новый регресс-тест `cli_create_with_invalid_repeat_creates_nothing` (src/main.rs, tokio): для `0d`, `366`, `неделя` → ошибка `invalid repeat…` и tasks.json БАЙТ-В-БАЙТ прежний (задача не создана); неверный `--repeat-anchor weekly` при валидном `7d` → `invalid repeat anchor` и файл прежний; контрольный валидный `--repeat 7d` создаёт ровно одну периодическую задачу с interval_days=7.\n- probe_recurring.py: добавлена проверка «D1 (#91): невалидный repeat/anchor не создаёт задачу (tasks.json байт-в-байт)» → PROBE RECURRING OK, 25/25 PASS (было 24).\n- PROVE: перенос разбора `--repeat` обратно ПОСЛЕ создания роняет новый тест с «no task may be created for --repeat 0d» и показывает появившуюся таску в файле; после откáта снова 203/0.\n- cargo test → 203 passed / 0 failed · cargo build --release (TEMP target-dir) exit 0 · probe_mcp → PROBE OK (24 tools) · cargo fmt --all -- --check чисто · clippy 9 предсуществующих warnings, новых нет.\n\nДОКИ: docs/storage-and-tools-spec.md §22.7a — порядок валидации в `task create` (правило проверяется до создания, файл не меняется на отказе) + упоминание регресс-теста и проверки D1 в probe_recurring.\n\nИЗМЕНЁННЫЕ ФАЙЛЫ: src/main.rs (порядок валидации + регресс-тест), scripts/probe_recurring.py (проверка D1), docs/storage-and-tools-spec.md (§22.7a). Store/API/MCP не менялись.",
+      "attachments": [],
+      "status": "completed",
+      "work_type": "development",
+      "priority": "high",
+      "human_accepted": false,
+      "owner": "developer",
+      "claimed_by": null,
+      "claimed_at": null,
+      "lease_until": null,
+      "repeat": null,
+      "recurring_from": null,
+      "blocked_by": [],
+      "created_at": "2026-12-01T17:52:13Z",
+      "updated_at": "2026-12-01T17:58:21Z"
     }
   ]
 }
