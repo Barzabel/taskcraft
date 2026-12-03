@@ -1,0 +1,1565 @@
+//! Role-aware agent runner (P1–P3): taskcraft owns the lifecycle, Qwen Code
+//! headless owns the model/tool loop. No provider keys are stored here.
+
+use crate::models::{self, ErrorClass, ResolvedModel, ResolvedPlan, Tier};
+use crate::store::{Store, TaskView, WorkType};
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+pub const DEFAULT_LEASE_TTL_SECS: u64 = 600;
+pub const DEFAULT_REGISTRATION_TTL_SECS: u64 = 120;
+pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Lifecycle/mutating MCP tools the model must not call; the harness owns them.
+pub const EXCLUDED_TOOLS: &[&str] = &[
+    "mcp__taskcraft__task_create",
+    "mcp__taskcraft__task_update",
+    "mcp__taskcraft__task_claim",
+    "mcp__taskcraft__task_release",
+    "mcp__taskcraft__task_heartbeat",
+    "mcp__taskcraft__task_next",
+    "mcp__taskcraft__task_wait",
+    "mcp__taskcraft__task_workflow",
+    "mcp__taskcraft__task_review",
+    "mcp__taskcraft__agent_register",
+    "mcp__taskcraft__agent_heartbeat",
+    "mcp__taskcraft__agent_drain",
+    "mcp__taskcraft__agent_deregister",
+    "mcp__taskcraft__project_create",
+    "mcp__taskcraft__project_update",
+    "mcp__taskcraft__journal_append",
+];
+
+#[derive(Debug, Clone)]
+pub struct RunOptions {
+    pub project: String,
+    pub role: String,
+    pub agent_id: String,
+    pub task_id: Option<u64>,
+    pub model_config: Option<PathBuf>,
+    pub qwen_bin: PathBuf,
+    pub workdir: PathBuf,
+    pub once: bool,
+    pub dry_run: bool,
+    pub require_owner: bool,
+    pub lease_ttl: u64,
+    pub registration_ttl: u64,
+    pub idle_timeout: Duration,
+    pub poll_interval: Duration,
+    pub heartbeat_interval: Option<Duration>,
+    pub trace_dir: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunOutcome {
+    Done,
+    Blocked,
+    Failed,
+}
+
+impl RunOutcome {
+    fn as_str(self) -> &'static str {
+        match self {
+            RunOutcome::Done => "done",
+            RunOutcome::Blocked => "blocked",
+            RunOutcome::Failed => "failed",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunReport {
+    pub outcome: RunOutcome,
+    pub summary: String,
+    #[serde(default)]
+    pub checks: Vec<String>,
+    #[serde(default)]
+    pub risks: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AttemptRecord {
+    pub alias: String,
+    pub model: String,
+    pub provider_id: String,
+    pub outcome: String,
+    pub error_class: Option<ErrorClass>,
+    pub duration_ms: u64,
+    pub usage: Option<serde_json::Value>,
+    pub message: Option<String>,
+}
+
+#[derive(Debug)]
+enum AttemptOutcome {
+    Success {
+        report: RunReport,
+        usage: Option<serde_json::Value>,
+    },
+    Rejected {
+        report: RunReport,
+        usage: Option<serde_json::Value>,
+    },
+    Failure {
+        class: ErrorClass,
+        message: String,
+        usage: Option<serde_json::Value>,
+    },
+}
+
+#[derive(Debug)]
+enum ParsedOutput {
+    Success {
+        report: RunReport,
+        usage: Option<serde_json::Value>,
+    },
+    Rejected {
+        report: RunReport,
+        usage: Option<serde_json::Value>,
+    },
+    Error {
+        message: String,
+        usage: Option<serde_json::Value>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct Trace {
+    path: PathBuf,
+    run_id: String,
+}
+
+impl Trace {
+    pub fn create(dir: &Path, run_id: &str) -> std::io::Result<Self> {
+        std::fs::create_dir_all(dir)?;
+        Ok(Self {
+            path: dir.join(format!("{run_id}.jsonl")),
+            run_id: run_id.to_string(),
+        })
+    }
+
+    pub fn emit(&self, event: &str, fields: serde_json::Value) {
+        let mut object = serde_json::Map::new();
+        object.insert(
+            "ts".into(),
+            serde_json::json!(chrono::Utc::now().to_rfc3339()),
+        );
+        object.insert("run_id".into(), serde_json::json!(self.run_id));
+        object.insert("event".into(), serde_json::json!(event));
+        if let Some(fields) = fields.as_object() {
+            for (key, value) in fields {
+                object.insert(key.clone(), value.clone());
+            }
+        }
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)
+        {
+            let _ = writeln!(file, "{}", serde_json::Value::Object(object));
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(prefix: &str) -> std::io::Result<Self> {
+        let path = std::env::temp_dir().join(format!(
+            "{prefix}-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&path)?;
+        Ok(Self { path })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+struct Heartbeat {
+    stop: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Heartbeat {
+    fn start(
+        store: Store,
+        project: String,
+        agent_id: String,
+        session_id: String,
+        task_id: u64,
+        interval: Duration,
+        trace: Trace,
+    ) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_thread = Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            let mut last = Instant::now();
+            while !stop_thread.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(100));
+                if stop_thread.load(Ordering::Relaxed) {
+                    break;
+                }
+                if last.elapsed() < interval {
+                    continue;
+                }
+                last = Instant::now();
+                let agent = store.agent_heartbeat(&project, &agent_id, &session_id, None, None);
+                let task = store.task_heartbeat(&project, task_id, &agent_id);
+                trace.emit(
+                    "heartbeat",
+                    serde_json::json!({
+                        "task_id": task_id,
+                        "agent_ok": agent.is_ok(),
+                        "task_ok": task.is_ok(),
+                    }),
+                );
+            }
+        });
+        Self {
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    fn stop(mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+pub fn role_contract(role: &str) -> &'static str {
+    match role {
+        "analyst" => "Investigate and report findings with exact sources. Do not modify code.",
+        "designer" => "Produce a concrete design/spec. Do not modify code unless the task asks for it.",
+        "developer" => {
+            "Implement the task in the workdir, run relevant checks, and report changed paths and commands."
+        }
+        "tester" => "Verify the result independently, run the checks, and report expected versus actual.",
+        "leader" | "manager" => {
+            "Coordinate through task comments; do not change code or task lifecycle fields."
+        }
+        _ => "Complete the task in the workdir and report evidence.",
+    }
+}
+
+pub fn build_prompt(
+    project: &str,
+    id: u64,
+    subject: &str,
+    work_type: WorkType,
+    role: &str,
+    workdir: &Path,
+) -> String {
+    format!(
+        "You are the {role} agent for taskcraft task #{id} in project '{project}'.\n\
+         Read the task with task_get (project=\"{project}\", id={id}). Work only inside: {}.\n\
+         Do not change task status, owner, work_type, claims or other tasks; the harness owns lifecycle.\n\
+         Finish with a JSON object containing outcome (done|blocked|failed), summary, checks array and risks array.\n\
+         Task subject: {subject}\n\
+         Work type: {}\n",
+        workdir.display(),
+        work_type.as_str()
+    )
+}
+
+pub fn build_settings_json(model: &ResolvedModel) -> serde_json::Value {
+    let env_key = model
+        .api_key_env
+        .clone()
+        .unwrap_or_else(|| "TASKCRAFT_LOCAL_API_KEY".to_string());
+    let mut entry = serde_json::json!({
+        "id": model.model,
+        "name": model.alias,
+        "baseUrl": model.base_url,
+        "envKey": env_key,
+    });
+    if let Some(context) = model.context {
+        entry["generationConfig"] = serde_json::json!({ "contextWindowSize": context });
+    }
+    serde_json::json!({
+        "modelProviders": { "openai": [entry] },
+        "security": { "auth": { "selectedType": "openai" } },
+        "telemetry": { "enabled": false }
+    })
+}
+
+pub fn build_mcp_config(exe: &Path, data_dir: &Path) -> serde_json::Value {
+    serde_json::json!({
+        "mcpServers": {
+            "taskcraft": {
+                "command": exe.display().to_string(),
+                "args": ["mcp"],
+                "env": { "TASKCRAFT_DATA_DIR": data_dir.display().to_string() }
+            }
+        }
+    })
+}
+
+fn safe_env(tier: Tier) -> Vec<(String, String)> {
+    const BASE: &[&str] = &[
+        "PATH",
+        "SystemRoot",
+        "SYSTEMROOT",
+        "windir",
+        "COMSPEC",
+        "PATHEXT",
+        "TEMP",
+        "TMP",
+        "USERPROFILE",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "ProgramData",
+        "HOME",
+        "LANG",
+        "LC_ALL",
+        "NUMBER_OF_PROCESSORS",
+        "PROCESSOR_ARCHITECTURE",
+        "OS",
+        "HOMEDRIVE",
+        "HOMEPATH",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "NODE_EXTRA_CA_CERTS",
+    ];
+    let mut env = Vec::new();
+    for (key, value) in std::env::vars() {
+        let base = BASE.iter().any(|item| item.eq_ignore_ascii_case(&key));
+        let proxy = matches!(tier, Tier::Cheap | Tier::Strong)
+            && matches!(
+                key.to_ascii_uppercase().as_str(),
+                "HTTP_PROXY" | "HTTPS_PROXY" | "ALL_PROXY" | "NO_PROXY"
+            );
+        if base || proxy {
+            env.push((key, value));
+        }
+    }
+    env
+}
+
+fn resolve_executable(name: &Path) -> PathBuf {
+    if name.is_absolute() || name.components().count() > 1 {
+        return name.to_path_buf();
+    }
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return name.to_path_buf();
+    };
+    #[cfg(windows)]
+    let extensions: &[&str] = &["exe", "cmd", "bat", "com"];
+    #[cfg(not(windows))]
+    let extensions: &[&str] = &[""];
+    for dir in std::env::split_paths(&path_var) {
+        if name.extension().is_some() {
+            let exact = dir.join(name);
+            if exact.is_file() {
+                return exact;
+            }
+        }
+        for extension in extensions {
+            let candidate = if extension.is_empty() {
+                dir.join(name)
+            } else {
+                dir.join(format!("{}.{extension}", name.display()))
+            };
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+    name.to_path_buf()
+}
+
+fn command_for_binary(name: &Path) -> Command {
+    let resolved = resolve_executable(name);
+    #[cfg(windows)]
+    {
+        let extension = resolved
+            .extension()
+            .and_then(|value| value.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if extension == "cmd" || extension == "bat" {
+            let mut command = Command::new("cmd");
+            command.arg("/c").arg(&resolved);
+            return command;
+        }
+    }
+    Command::new(resolved)
+}
+
+pub fn build_qwen_command(
+    opts: &RunOptions,
+    model: &ResolvedModel,
+    plan: &ResolvedPlan,
+    qwen_home: &Path,
+    mcp_config: &serde_json::Value,
+    prompt: &str,
+    attempt_index: usize,
+) -> anyhow::Result<Command> {
+    let mut command = command_for_binary(&opts.qwen_bin);
+    command
+        .current_dir(&opts.workdir)
+        .arg("--bare")
+        .arg("--approval-mode")
+        .arg("yolo")
+        .arg("--auth-type")
+        .arg("openai")
+        .arg("--openai-base-url")
+        .arg(&model.base_url)
+        .arg("--model")
+        .arg(&model.model)
+        .arg("--output-format")
+        .arg("json")
+        .arg("--mcp-config")
+        .arg(mcp_config.to_string())
+        .arg("--exclude-tools")
+        .args(EXCLUDED_TOOLS)
+        .arg("--append-system-prompt")
+        .arg(role_contract(&opts.role))
+        .arg(prompt);
+    if let Some(max_wall_time) = &plan.max_wall_time {
+        command.arg("--max-wall-time").arg(max_wall_time);
+    }
+    if let Some(max_tool_calls) = plan.max_tool_calls {
+        command
+            .arg("--max-tool-calls")
+            .arg(max_tool_calls.to_string());
+    }
+    command.env_clear();
+    for (key, value) in safe_env(model.tier) {
+        command.env(key, value);
+    }
+    command.env("QWEN_HOME", qwen_home);
+    command.env("QWEN_CODE_SUPPRESS_YOLO_WARNING", "1");
+    command.env("TASKCRAFT_ATTEMPT", (attempt_index + 1).to_string());
+    if let Some(env_name) = &model.api_key_env {
+        // `--bare` ignores modelProviders settings: the OpenAI-compatible
+        // endpoint and key must come from CLI/env. Keep the original name too
+        // for non-bare compatibility, but never put the value in argv.
+        // `run` preflights that the variable is set before claiming a task.
+        let value = std::env::var(env_name).unwrap_or_default();
+        command.env(env_name, &value);
+        command.env("OPENAI_API_KEY", value);
+    } else {
+        command.env("TASKCRAFT_LOCAL_API_KEY", "local");
+        command.env("OPENAI_API_KEY", "local");
+    }
+    #[cfg(test)]
+    for (key, value) in std::env::vars() {
+        if key.starts_with("FAKE_QWEN_") {
+            command.env(key, value);
+        }
+    }
+    Ok(command)
+}
+
+fn truncate(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max_chars).collect();
+    out.push('…');
+    out
+}
+
+fn format_result(report: &RunReport, model: &ResolvedModel, attempts: &[AttemptRecord]) -> String {
+    let mut out = format!(
+        "summary: {}\nfinal_model: {} ({}/{})\nattempts:\n",
+        report.summary, model.alias, model.provider_id, model.model
+    );
+    for attempt in attempts {
+        out.push_str(&format!(
+            "- {} ({}): {}{}{}\n",
+            attempt.alias,
+            attempt.model,
+            attempt.outcome,
+            attempt
+                .error_class
+                .map(|class| format!(" [{class}]"))
+                .unwrap_or_default(),
+            attempt
+                .message
+                .as_deref()
+                .map(|message| format!(" — {}", truncate(message, 200)))
+                .unwrap_or_default()
+        ));
+    }
+    if !report.checks.is_empty() {
+        out.push_str("checks:\n");
+        for check in &report.checks {
+            out.push_str(&format!("- {check}\n"));
+        }
+    }
+    if !report.risks.is_empty() {
+        out.push_str("risks:\n");
+        for risk in &report.risks {
+            out.push_str(&format!("- {risk}\n"));
+        }
+    }
+    out
+}
+
+fn extract_report(text: &str) -> Option<RunReport> {
+    if let Ok(report) = serde_json::from_str::<RunReport>(text) {
+        return Some(report);
+    }
+    // The model may wrap the JSON object in prose; scan balanced braces and
+    // accept the first object that deserializes as a RunReport.
+    for start in text.match_indices('{').map(|(index, _)| index) {
+        let mut depth = 0usize;
+        let mut in_string = false;
+        let mut escaped = false;
+        for (offset, ch) in text[start..].char_indices() {
+            if in_string {
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    in_string = false;
+                }
+                continue;
+            }
+            match ch {
+                '"' => in_string = true,
+                '{' => depth += 1,
+                '}' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        let candidate = &text[start..start + offset + ch.len_utf8()];
+                        if let Ok(report) = serde_json::from_str::<RunReport>(candidate) {
+                            return Some(report);
+                        }
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+fn parse_qwen_output(stdout: &str) -> Result<ParsedOutput, String> {
+    let value: serde_json::Value = serde_json::from_str(stdout.trim())
+        .map_err(|e| format!("invalid qwen JSON output: {e}"))?;
+    let messages = match &value {
+        serde_json::Value::Array(items) => items.clone(),
+        serde_json::Value::Object(_) => vec![value.clone()],
+        _ => return Err("invalid qwen JSON output: expected array or object".into()),
+    };
+    let result = messages
+        .iter()
+        .rev()
+        .find(|message| message.get("type").and_then(|v| v.as_str()) == Some("result"))
+        .ok_or_else(|| "qwen output has no result message".to_string())?;
+    let usage = result.get("usage").cloned();
+    let is_error = result
+        .get("is_error")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if is_error {
+        let message = result
+            .get("error")
+            .and_then(|error| error.get("message"))
+            .and_then(|v| v.as_str())
+            .or_else(|| result.get("result").and_then(|v| v.as_str()))
+            .unwrap_or("qwen reported an error")
+            .to_string();
+        return Ok(ParsedOutput::Error { message, usage });
+    }
+    let report = if let Some(structured) = result.get("structured_result") {
+        if structured.is_null() {
+            None
+        } else {
+            Some(
+                serde_json::from_value::<RunReport>(structured.clone())
+                    .map_err(|e| format!("invalid structured_result: {e}"))?,
+            )
+        }
+    } else {
+        None
+    };
+    let report = match report {
+        Some(report) => report,
+        None => {
+            let text = result
+                .get("result")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if text.is_empty() {
+                return Err("qwen result is empty".into());
+            }
+            extract_report(text).unwrap_or(RunReport {
+                outcome: RunOutcome::Done,
+                summary: text.to_string(),
+                checks: Vec::new(),
+                risks: Vec::new(),
+            })
+        }
+    };
+    if report.outcome == RunOutcome::Done {
+        Ok(ParsedOutput::Success { report, usage })
+    } else {
+        Ok(ParsedOutput::Rejected { report, usage })
+    }
+}
+
+fn run_attempt(
+    store: &Store,
+    data_dir: &Path,
+    opts: &RunOptions,
+    plan: &ResolvedPlan,
+    trace: &Trace,
+    session_id: &str,
+    task: &TaskView,
+    model: &ResolvedModel,
+    attempt_index: usize,
+) -> anyhow::Result<AttemptOutcome> {
+    let temp = TempDir::new("taskcraft-qwen")?;
+    let settings = build_settings_json(model);
+    std::fs::write(
+        temp.path().join("settings.json"),
+        serde_json::to_vec_pretty(&settings)?,
+    )?;
+    let exe = std::env::current_exe()?;
+    let mcp_config = build_mcp_config(&exe, data_dir);
+    let prompt = build_prompt(
+        &opts.project,
+        task.task.id,
+        &task.task.subject,
+        task.task.work_type,
+        &opts.role,
+        &opts.workdir,
+    );
+    let mut command = build_qwen_command(
+        opts,
+        model,
+        plan,
+        temp.path(),
+        &mcp_config,
+        &prompt,
+        attempt_index,
+    )?;
+    let heartbeat_interval = opts.heartbeat_interval.unwrap_or_else(|| {
+        Duration::from_secs((opts.registration_ttl.min(opts.lease_ttl) / 3).max(1))
+    });
+    let heartbeat = Heartbeat::start(
+        store.clone(),
+        opts.project.clone(),
+        opts.agent_id.clone(),
+        session_id.to_string(),
+        task.task.id,
+        heartbeat_interval,
+        trace.clone(),
+    );
+    let output = command.output();
+    heartbeat.stop();
+    let output = match output {
+        Ok(output) => output,
+        Err(error) => {
+            return Ok(AttemptOutcome::Failure {
+                class: ErrorClass::Transport,
+                message: format!("failed to start '{}': {error}", opts.qwen_bin.display()),
+                usage: None,
+            });
+        }
+    };
+    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    // A final result message is authoritative even if the CLI exits non-zero
+    // afterwards (for example after a denied tool call): parse it first.
+    if !stdout.trim().is_empty() {
+        match parse_qwen_output(&stdout) {
+            Ok(ParsedOutput::Success { report, usage }) => {
+                return Ok(AttemptOutcome::Success { report, usage });
+            }
+            Ok(ParsedOutput::Rejected { report, usage }) => {
+                return Ok(AttemptOutcome::Rejected { report, usage });
+            }
+            Ok(ParsedOutput::Error { message, usage }) => {
+                let class = models::classify(
+                    output.status.code(),
+                    None,
+                    &format!("{message}\n{stderr}"),
+                );
+                return Ok(AttemptOutcome::Failure {
+                    class,
+                    message,
+                    usage,
+                });
+            }
+            Err(_) => {}
+        }
+    }
+    if !output.status.success() {
+        let class = models::classify(output.status.code(), None, &stderr);
+        let message = format!(
+            "qwen exited with {:?}; stderr: {}; stdout: {}",
+            output.status.code(),
+            truncate(stderr.trim(), 1000),
+            truncate(stdout.trim(), 2000)
+        );
+        return Ok(AttemptOutcome::Failure {
+            class,
+            message,
+            usage: None,
+        });
+    }
+    let message = format!(
+        "invalid qwen output: {}",
+        truncate(stdout.trim(), 2000)
+    );
+    Ok(AttemptOutcome::Failure {
+        class: ErrorClass::Unknown,
+        message,
+        usage: None,
+    })
+}
+
+fn process_task(
+    store: &Store,
+    data_dir: &Path,
+    opts: &RunOptions,
+    plan: &ResolvedPlan,
+    trace: &Trace,
+    session_id: &str,
+    task: &TaskView,
+) -> anyhow::Result<()> {
+    let task_id = task.task.id;
+    let mut attempts: Vec<AttemptRecord> = Vec::new();
+    let max_attempts = plan.max_attempts.min(plan.chain.len());
+    for index in 0..max_attempts {
+        let model = &plan.chain[index];
+        trace.emit(
+            "attempt_started",
+            serde_json::json!({
+                "task_id": task_id,
+                "attempt": index + 1,
+                "alias": model.alias,
+                "provider": model.provider_id,
+                "model": model.model,
+            }),
+        );
+        let started = Instant::now();
+        let outcome = match run_attempt(
+            store,
+            data_dir,
+            opts,
+            plan,
+            trace,
+            session_id,
+            task,
+            model,
+            index,
+        ) {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                let message = format!("runner error: {error}");
+                let _ = store.comment_add(
+                    &opts.project,
+                    task_id,
+                    &opts.agent_id,
+                    &opts.role,
+                    &message,
+                );
+                let _ = store.task_release(&opts.project, task_id, &opts.agent_id, false);
+                trace.emit(
+                    "task_released",
+                    serde_json::json!({"task_id": task_id, "reason": "runner_error"}),
+                );
+                return Ok(());
+            }
+        };
+        let duration_ms = started.elapsed().as_millis() as u64;
+        match outcome {
+            AttemptOutcome::Success { report, usage } => {
+                attempts.push(AttemptRecord {
+                    alias: model.alias.clone(),
+                    model: model.model.clone(),
+                    provider_id: model.provider_id.clone(),
+                    outcome: "done".into(),
+                    error_class: None,
+                    duration_ms,
+                    usage: usage.clone(),
+                    message: None,
+                });
+                trace.emit(
+                    "attempt_finished",
+                    serde_json::json!({
+                        "task_id": task_id,
+                        "attempt": index + 1,
+                        "alias": model.alias,
+                        "outcome": "done",
+                        "duration_ms": duration_ms,
+                        "usage": usage,
+                    }),
+                );
+                let result = format_result(&report, model, &attempts);
+                store.task_update(
+                    &opts.project,
+                    task_id,
+                    None,
+                    None,
+                    Some(&result),
+                    Some("completed"),
+                    None,
+                    None,
+                    None,
+                )?;
+                store.comment_add(
+                    &opts.project,
+                    task_id,
+                    &opts.agent_id,
+                    &opts.role,
+                    &format!("model '{}' completed the task", model.alias),
+                )?;
+                trace.emit(
+                    "task_completed",
+                    serde_json::json!({
+                        "task_id": task_id,
+                        "final_model": model.alias,
+                        "attempts": attempts.len(),
+                    }),
+                );
+                return Ok(());
+            }
+            AttemptOutcome::Rejected { report, usage } => {
+                let outcome = report.outcome.as_str().to_string();
+                attempts.push(AttemptRecord {
+                    alias: model.alias.clone(),
+                    model: model.model.clone(),
+                    provider_id: model.provider_id.clone(),
+                    outcome: outcome.clone(),
+                    error_class: Some(ErrorClass::Policy),
+                    duration_ms,
+                    usage: usage.clone(),
+                    message: Some(report.summary.clone()),
+                });
+                trace.emit(
+                    "attempt_finished",
+                    serde_json::json!({
+                        "task_id": task_id,
+                        "attempt": index + 1,
+                        "alias": model.alias,
+                        "outcome": outcome,
+                        "duration_ms": duration_ms,
+                        "usage": usage,
+                    }),
+                );
+                store.comment_add(
+                    &opts.project,
+                    task_id,
+                    &opts.agent_id,
+                    &opts.role,
+                    &format!(
+                        "model '{}' returned {}: {}",
+                        model.alias, outcome, report.summary
+                    ),
+                )?;
+                store.task_release(&opts.project, task_id, &opts.agent_id, false)?;
+                trace.emit(
+                    "task_released",
+                    serde_json::json!({"task_id": task_id, "reason": outcome}),
+                );
+                return Ok(());
+            }
+            AttemptOutcome::Failure {
+                class,
+                message,
+                usage,
+            } => {
+                let can_fallback = plan.fallback_on.contains(&class) && index + 1 < max_attempts;
+                attempts.push(AttemptRecord {
+                    alias: model.alias.clone(),
+                    model: model.model.clone(),
+                    provider_id: model.provider_id.clone(),
+                    outcome: "error".into(),
+                    error_class: Some(class),
+                    duration_ms,
+                    usage: usage.clone(),
+                    message: Some(message.clone()),
+                });
+                trace.emit(
+                    "attempt_finished",
+                    serde_json::json!({
+                        "task_id": task_id,
+                        "attempt": index + 1,
+                        "alias": model.alias,
+                        "outcome": "error",
+                        "error_class": class,
+                        "duration_ms": duration_ms,
+                        "usage": usage,
+                    }),
+                );
+                if can_fallback {
+                    let next = &plan.chain[index + 1];
+                    store.comment_add(
+                        &opts.project,
+                        task_id,
+                        &opts.agent_id,
+                        &opts.role,
+                        &format!(
+                            "model '{}' failed ({class}); falling back to '{}'",
+                            model.alias, next.alias
+                        ),
+                    )?;
+                    trace.emit(
+                        "fallback",
+                        serde_json::json!({
+                            "task_id": task_id,
+                            "from": model.alias,
+                            "to": next.alias,
+                            "class": class,
+                        }),
+                    );
+                    continue;
+                }
+                store.comment_add(
+                    &opts.project,
+                    task_id,
+                    &opts.agent_id,
+                    &opts.role,
+                    &format!(
+                        "model '{}' failed ({class}): {}",
+                        model.alias,
+                        truncate(&message, 800)
+                    ),
+                )?;
+                store.task_release(&opts.project, task_id, &opts.agent_id, false)?;
+                trace.emit(
+                    "task_released",
+                    serde_json::json!({"task_id": task_id, "reason": class}),
+                );
+                return Ok(());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn next_task(
+    store: &Store,
+    opts: &RunOptions,
+    session_id: &str,
+    skipped: &HashSet<u64>,
+) -> anyhow::Result<Option<TaskView>> {
+    let deadline = Instant::now() + opts.idle_timeout;
+    loop {
+        if let Some(view) = store.task_next_with_session(
+            &opts.project,
+            &opts.agent_id,
+            Some(&opts.role),
+            opts.require_owner,
+            Some(session_id),
+        )? {
+            if !skipped.contains(&view.task.id) {
+                return Ok(Some(view));
+            }
+        }
+        if Instant::now() >= deadline {
+            return Ok(None);
+        }
+        std::thread::sleep(opts.poll_interval);
+    }
+}
+
+fn run_loop(
+    store: &Store,
+    data_dir: &Path,
+    opts: &RunOptions,
+    plan: &ResolvedPlan,
+    trace: &Trace,
+    session_id: &str,
+) -> anyhow::Result<()> {
+    let mut skipped: HashSet<u64> = HashSet::new();
+    loop {
+        let view = match opts.task_id {
+            Some(id) => {
+                let view = store.task_get(&opts.project, id)?;
+                if view.task.workflow.is_some() {
+                    anyhow::bail!(
+                        "task #{id} uses verified workflow; use task_workflow instead of agent run"
+                    );
+                }
+                Some(view)
+            }
+            None => next_task(store, opts, session_id, &skipped)?,
+        };
+        let Some(view) = view else {
+            break;
+        };
+        if view.task.workflow.is_some() {
+            skipped.insert(view.task.id);
+            continue;
+        }
+        let claimed = match store.task_claim_with_session(
+            &opts.project,
+            view.task.id,
+            &opts.agent_id,
+            opts.require_owner,
+            Some(opts.lease_ttl),
+            Some(session_id),
+        ) {
+            Ok(claimed) => claimed,
+            Err(error) => {
+                if opts.task_id.is_some() {
+                    return Err(error.into());
+                }
+                eprintln!("claim #{} failed: {error}", view.task.id);
+                skipped.insert(view.task.id);
+                continue;
+            }
+        };
+        process_task(store, data_dir, opts, plan, trace, session_id, &claimed)?;
+        if opts.once || opts.task_id.is_some() {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn print_dry_run(opts: &RunOptions, plan: &ResolvedPlan, data_dir: &Path) -> anyhow::Result<()> {
+    println!("role: {}", plan.role);
+    println!(
+        "chain: {} (attempts={}, fallback={})",
+        plan.chain
+            .iter()
+            .map(|model| model.alias.as_str())
+            .collect::<Vec<_>>()
+            .join(" -> "),
+        plan.max_attempts,
+        if plan.fallback_on.is_empty() {
+            "-".to_string()
+        } else {
+            plan.fallback_on
+                .iter()
+                .map(|class| class.as_str())
+                .collect::<Vec<_>>()
+                .join(",")
+        }
+    );
+    let model = &plan.chain[0];
+    let mcp = build_mcp_config(Path::new("taskcraft-cli"), data_dir);
+    let prompt = build_prompt(
+        &opts.project,
+        opts.task_id.unwrap_or(0),
+        "<task subject>",
+        WorkType::General,
+        &opts.role,
+        &opts.workdir,
+    );
+    let command = build_qwen_command(opts, model, plan, Path::new("<QWEN_HOME>"), &mcp, &prompt, 0)?;
+    println!("dry-run: {:?}", command.get_args().collect::<Vec<_>>());
+    Ok(())
+}
+
+pub fn run(store: Store, data_dir: &Path, opts: RunOptions) -> anyhow::Result<()> {
+    let config_path = models::resolve_config_path(opts.model_config.as_deref())?;
+    let config = models::ModelConfig::load(&config_path)?;
+    let plan = config.plan(&opts.role)?;
+    if opts.dry_run {
+        return print_dry_run(&opts, &plan, data_dir);
+    }
+    for model in plan.chain.iter().take(plan.max_attempts) {
+        if let Some(env_name) = &model.api_key_env {
+            if std::env::var_os(env_name).is_none() {
+                anyhow::bail!(
+                    "model '{}' requires env '{}' to be set",
+                    model.alias,
+                    env_name
+                );
+            }
+        }
+    }
+    let trace_dir = opts
+        .trace_dir
+        .clone()
+        .unwrap_or_else(|| data_dir.join(&opts.project).join("runs"));
+    let run_id = format!(
+        "{}-{}",
+        std::process::id(),
+        chrono::Utc::now().format("%Y%m%dT%H%M%S")
+    );
+    let trace = Trace::create(&trace_dir, &run_id)?;
+    trace.emit(
+        "run_started",
+        serde_json::json!({
+            "project": opts.project,
+            "role": opts.role,
+            "agent_id": opts.agent_id,
+            "task_id": opts.task_id,
+        }),
+    );
+    let registration = store.agent_register(
+        &opts.project,
+        &opts.agent_id,
+        None,
+        vec![opts.role.clone()],
+        Vec::new(),
+        Some(opts.registration_ttl),
+    )?;
+    let session_id = registration.session_id.clone();
+    let result = run_loop(&store, data_dir, &opts, &plan, &trace, &session_id);
+    let _ = store.agent_drain(&opts.project, &opts.agent_id, &session_id);
+    let _ = store.agent_deregister(&opts.project, &opts.agent_id, &session_id);
+    trace.emit(
+        "run_finished",
+        serde_json::json!({"ok": result.is_ok(), "trace": trace.path().display().to_string()}),
+    );
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{ModelConfig, ModelDef, Provider, ProviderKind, RolePolicy};
+    use crate::store::Status;
+    use std::collections::BTreeMap;
+
+    const FAKE_QWEN_PY: &str = r#"import json, os, sys
+
+root = os.getcwd()
+mode = "success"
+try:
+    with open(os.path.join(root, ".fake-qwen-mode"), encoding="utf-8") as f:
+        mode = f.read().strip() or "success"
+except FileNotFoundError:
+    pass
+attempt = os.environ.get("TASKCRAFT_ATTEMPT", "1")
+cap = os.path.join(root, "capture")
+os.makedirs(cap, exist_ok=True)
+with open(os.path.join(cap, "args-%s.json" % attempt), "w", encoding="utf-8") as f:
+    json.dump(sys.argv[1:], f)
+keys = ["QWEN_HOME", "PAID_API_KEY", "TASKCRAFT_TEST_SECRET", "TASKCRAFT_LOCAL_API_KEY"]
+with open(os.path.join(cap, "env-%s.json" % attempt), "w", encoding="utf-8") as f:
+    json.dump({k: os.environ.get(k) for k in keys}, f)
+home = os.environ.get("QWEN_HOME")
+if home and os.path.exists(os.path.join(home, "settings.json")):
+    with open(os.path.join(home, "settings.json"), encoding="utf-8") as f:
+        settings = f.read()
+    with open(os.path.join(cap, "settings-%s.json" % attempt), "w", encoding="utf-8") as f:
+        f.write(settings)
+if mode == "slow":
+    import time
+    time.sleep(2.0)
+if mode == "fail-first-capacity" and attempt == "1":
+    sys.stderr.write("HTTP 429 rate limit")
+    sys.exit(1)
+if mode == "fail-400":
+    sys.stderr.write("HTTP 400 bad request")
+    sys.exit(1)
+if mode == "bad-json":
+    print("not json")
+    sys.exit(0)
+outcome = "blocked" if mode == "blocked" else "done"
+report = {"outcome": outcome, "summary": "fake " + outcome, "checks": ["check"], "risks": []}
+print(json.dumps([{"type": "result", "subtype": "success", "is_error": False,
+                   "result": json.dumps(report), "structured_result": report,
+                   "usage": {"input_tokens": 10, "output_tokens": 5}}]))
+"#;
+
+    fn test_store() -> (tempfile::TempDir, Store) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path());
+        store.project_create("p").unwrap();
+        (dir, store)
+    }
+
+    fn create_task(store: &Store, work_type: Option<&str>) -> TaskView {
+        store
+            .task_create_with_work_type(
+                "p",
+                "Test task",
+                "Description",
+                Some("pending"),
+                None,
+                None,
+                None,
+                work_type,
+            )
+            .unwrap()
+    }
+
+    fn write_fake_qwen(dir: &Path) -> PathBuf {
+        let script = dir.join("fake_qwen.py");
+        std::fs::write(&script, FAKE_QWEN_PY).unwrap();
+        #[cfg(windows)]
+        {
+            let cmd = dir.join("fake-qwen.cmd");
+            std::fs::write(&cmd, format!("@echo off\r\npython \"{}\" %*\r\n", script.display()))
+                .unwrap();
+            return cmd;
+        }
+        #[cfg(not(windows))]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let sh = dir.join("fake-qwen.sh");
+            std::fs::write(
+                &sh,
+                format!("#!/bin/sh\nexec python3 \"{}\" \"$@\"\n", script.display()),
+            )
+            .unwrap();
+            let mut permissions = std::fs::metadata(&sh).unwrap().permissions();
+            permissions.set_mode(0o755);
+            std::fs::set_permissions(&sh, &permissions).unwrap();
+            sh
+        }
+    }
+
+    fn make_config(dir: &Path, aliases: &[&str], fallback_on: Vec<ErrorClass>) -> PathBuf {
+        let mut providers = BTreeMap::new();
+        providers.insert(
+            "local".to_string(),
+            Provider {
+                kind: ProviderKind::OpenAi,
+                base_url: "http://127.0.0.1:9/v1".into(),
+                api_key_env: None,
+                timeout_s: 5,
+            },
+        );
+        let mut models = BTreeMap::new();
+        for alias in aliases {
+            models.insert(
+                (*alias).to_string(),
+                ModelDef {
+                    provider: "local".into(),
+                    model: format!("model-{alias}"),
+                    tier: Tier::Local,
+                    context: Some(4096),
+                },
+            );
+        }
+        let chain: Vec<String> = aliases.iter().map(|alias| (*alias).to_string()).collect();
+        let mut roles = BTreeMap::new();
+        roles.insert(
+            "developer".to_string(),
+            RolePolicy {
+                chain: chain.clone(),
+                max_attempts: chain.len() as u32,
+                fallback_on,
+                max_wall_time: Some("1m".into()),
+                max_tool_calls: Some(10),
+            },
+        );
+        let config = ModelConfig {
+            version: 1,
+            providers,
+            models,
+            roles,
+            defaults: RolePolicy {
+                chain: vec![chain[0].clone()],
+                max_attempts: 1,
+                fallback_on: Vec::new(),
+                max_wall_time: None,
+                max_tool_calls: None,
+            },
+        };
+        let path = dir.join("models.json");
+        std::fs::write(&path, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
+        path
+    }
+
+    fn make_opts(dir: &Path, qwen_bin: PathBuf, task_id: u64) -> RunOptions {
+        RunOptions {
+            project: "p".into(),
+            role: "developer".into(),
+            agent_id: "dev".into(),
+            task_id: Some(task_id),
+            model_config: Some(dir.join("models.json")),
+            qwen_bin,
+            workdir: dir.to_path_buf(),
+            once: true,
+            dry_run: false,
+            require_owner: false,
+            lease_ttl: 60,
+            registration_ttl: 120,
+            idle_timeout: Duration::from_millis(200),
+            poll_interval: Duration::from_millis(20),
+            heartbeat_interval: Some(Duration::from_millis(100)),
+            trace_dir: Some(dir.join("trace")),
+        }
+    }
+
+    fn write_mode(dir: &Path, mode: &str) {
+        std::fs::write(dir.join(".fake-qwen-mode"), mode).unwrap();
+    }
+
+    fn trace_text(dir: &Path) -> String {
+        let trace_dir = dir.join("trace");
+        let entry = std::fs::read_dir(&trace_dir)
+            .unwrap()
+            .next()
+            .expect("trace file")
+            .unwrap();
+        std::fs::read_to_string(entry.path()).unwrap()
+    }
+
+    #[test]
+    fn settings_use_env_name_and_never_a_secret_value() {
+        let model = ResolvedModel {
+            alias: "m".into(),
+            provider_id: "p".into(),
+            kind: ProviderKind::OpenAi,
+            base_url: "https://example.com/v1".into(),
+            api_key_env: Some("MY_KEY".into()),
+            model: "big".into(),
+            tier: Tier::Strong,
+            context: Some(1000),
+            timeout_s: 60,
+        };
+        let settings = build_settings_json(&model).to_string();
+        assert!(settings.contains("MY_KEY"));
+        assert!(!settings.contains("secret-value"));
+    }
+
+    #[test]
+    fn mcp_config_points_to_current_binary_and_data_dir() {
+        let value = build_mcp_config(Path::new("/tmp/taskcraft-cli"), Path::new("/tmp/data"));
+        let text = value.to_string();
+        assert!(text.contains("taskcraft-cli"));
+        assert!(text.contains("TASKCRAFT_DATA_DIR"));
+    }
+
+    #[test]
+    fn prompt_contains_task_identity_and_no_lifecycle_rights() {
+        let prompt = build_prompt(
+            "p",
+            7,
+            "Fix it",
+            WorkType::Development,
+            "developer",
+            Path::new("/work"),
+        );
+        assert!(prompt.contains("task_get"));
+        assert!(prompt.contains("#7"));
+        assert!(prompt.contains("Do not change"));
+    }
+
+    #[test]
+    fn dry_run_does_not_touch_task_or_registry() {
+        let (dir, store) = test_store();
+        let task = create_task(&store, None);
+        make_config(dir.path(), &["m1"], Vec::new());
+        let qwen = write_fake_qwen(dir.path());
+        let mut opts = make_opts(dir.path(), qwen, task.task.id);
+        opts.dry_run = true;
+        run(store.clone(), dir.path(), opts).unwrap();
+        assert_eq!(
+            store.task_get("p", task.task.id).unwrap().task.status,
+            Status::Pending
+        );
+        assert!(!dir.path().join("p").join("agents.json").exists());
+    }
+
+    #[test]
+    fn run_completes_task_with_fake_qwen_and_records_model() {
+        let (dir, store) = test_store();
+        let task = create_task(&store, None);
+        make_config(dir.path(), &["m1"], Vec::new());
+        let qwen = write_fake_qwen(dir.path());
+        write_mode(dir.path(), "success");
+        run(store.clone(), dir.path(), make_opts(dir.path(), qwen, task.task.id)).unwrap();
+
+        let done = store.task_get("p", task.task.id).unwrap();
+        assert_eq!(done.task.status, Status::Completed);
+        assert!(done.task.result.contains("final_model: m1"), "{}", done.task.result);
+        assert!(done.task.result.contains("fake done"), "{}", done.task.result);
+        let comments = store.comments_read("p", task.task.id, None).unwrap();
+        assert!(comments
+            .comments
+            .iter()
+            .any(|comment| comment.text.contains("completed the task")));
+        let trace = trace_text(dir.path());
+        assert!(trace.contains("\"event\":\"run_started\""), "{trace}");
+        assert!(trace.contains("\"event\":\"task_completed\""), "{trace}");
+        assert!(trace.contains("\"input_tokens\":10"), "{trace}");
+    }
+
+    #[test]
+    fn fallback_uses_next_model_on_capacity() {
+        let (dir, store) = test_store();
+        let task = create_task(&store, None);
+        make_config(
+            dir.path(),
+            &["m1", "m2"],
+            vec![ErrorClass::Capacity, ErrorClass::Timeout],
+        );
+        let qwen = write_fake_qwen(dir.path());
+        write_mode(dir.path(), "fail-first-capacity");
+        run(store.clone(), dir.path(), make_opts(dir.path(), qwen, task.task.id)).unwrap();
+
+        let done = store.task_get("p", task.task.id).unwrap();
+        assert_eq!(done.task.status, Status::Completed);
+        assert!(done.task.result.contains("final_model: m2"), "{}", done.task.result);
+        assert!(done.task.result.contains("capacity"), "{}", done.task.result);
+        let trace = trace_text(dir.path());
+        assert!(trace.contains("\"event\":\"fallback\""), "{trace}");
+        assert!(trace.contains("\"error_class\":\"capacity\""), "{trace}");
+    }
+
+    #[test]
+    fn bad_request_releases_without_fallback() {
+        let (dir, store) = test_store();
+        let task = create_task(&store, None);
+        make_config(dir.path(), &["m1", "m2"], vec![ErrorClass::Capacity]);
+        let qwen = write_fake_qwen(dir.path());
+        write_mode(dir.path(), "fail-400");
+        run(store.clone(), dir.path(), make_opts(dir.path(), qwen, task.task.id)).unwrap();
+
+        let released = store.task_get("p", task.task.id).unwrap();
+        assert_eq!(released.task.status, Status::Pending);
+        assert_eq!(released.task.claimed_by, None);
+        let comments = store.comments_read("p", task.task.id, None).unwrap();
+        assert!(comments
+            .comments
+            .iter()
+            .any(|comment| comment.text.contains("bad_request")));
+        assert!(!trace_text(dir.path()).contains("\"event\":\"fallback\""));
+    }
+
+    #[test]
+    fn blocked_outcome_releases_without_fallback() {
+        let (dir, store) = test_store();
+        let task = create_task(&store, None);
+        make_config(dir.path(), &["m1", "m2"], vec![ErrorClass::Capacity]);
+        let qwen = write_fake_qwen(dir.path());
+        write_mode(dir.path(), "blocked");
+        run(store.clone(), dir.path(), make_opts(dir.path(), qwen, task.task.id)).unwrap();
+
+        let released = store.task_get("p", task.task.id).unwrap();
+        assert_eq!(released.task.status, Status::Pending);
+        let comments = store.comments_read("p", task.task.id, None).unwrap();
+        assert!(comments
+            .comments
+            .iter()
+            .any(|comment| comment.text.contains("blocked")));
+        assert!(!trace_text(dir.path()).contains("\"event\":\"fallback\""));
+    }
+
+    #[test]
+    fn missing_key_fails_before_claim_but_dry_run_still_works() {
+        let (dir, store) = test_store();
+        let task = create_task(&store, None);
+        let config_path = make_config(dir.path(), &["m1"], Vec::new());
+        let mut config: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
+        let missing_env = format!("TASKCRAFT_MISSING_KEY_{}", std::process::id());
+        config["providers"]["local"]["api_key_env"] = serde_json::json!(missing_env);
+        std::fs::write(&config_path, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
+        let qwen = write_fake_qwen(dir.path());
+
+        let mut dry = make_opts(dir.path(), qwen.clone(), task.task.id);
+        dry.dry_run = true;
+        run(store.clone(), dir.path(), dry).unwrap();
+
+        let result = run(
+            store.clone(),
+            dir.path(),
+            make_opts(dir.path(), qwen, task.task.id),
+        );
+        assert!(result.is_err());
+        assert_eq!(
+            store.task_get("p", task.task.id).unwrap().task.status,
+            Status::Pending
+        );
+        assert!(!dir.path().join("p").join("agents.json").exists());
+    }
+
+    #[test]
+    fn heartbeat_events_appear_for_slow_child() {
+        let (dir, store) = test_store();
+        let task = create_task(&store, None);
+        make_config(dir.path(), &["m1"], Vec::new());
+        let qwen = write_fake_qwen(dir.path());
+        write_mode(dir.path(), "slow");
+        run(store.clone(), dir.path(), make_opts(dir.path(), qwen, task.task.id)).unwrap();
+        assert!(trace_text(dir.path()).contains("\"event\":\"heartbeat\""));
+    }
+
+    #[test]
+    fn local_model_gets_scrubbed_env_without_parent_secret() {
+        let (dir, store) = test_store();
+        let task = create_task(&store, None);
+        make_config(dir.path(), &["m1"], Vec::new());
+        let qwen = write_fake_qwen(dir.path());
+        write_mode(dir.path(), "success");
+        // SAFETY: unique test-only variable; removed before the test ends.
+        unsafe {
+            std::env::set_var("TASKCRAFT_TEST_SECRET", "topsecret");
+        }
+        run(store.clone(), dir.path(), make_opts(dir.path(), qwen, task.task.id)).unwrap();
+        unsafe {
+            std::env::remove_var("TASKCRAFT_TEST_SECRET");
+        }
+        let env_text =
+            std::fs::read_to_string(dir.path().join("capture").join("env-1.json")).unwrap();
+        assert!(!env_text.contains("topsecret"), "{env_text}");
+        assert!(env_text.contains("TASKCRAFT_LOCAL_API_KEY"), "{env_text}");
+    }
+
+    #[test]
+    fn typed_task_uses_registered_role() {
+        let (dir, store) = test_store();
+        let task = create_task(&store, Some("development"));
+        make_config(dir.path(), &["m1"], Vec::new());
+        let qwen = write_fake_qwen(dir.path());
+        write_mode(dir.path(), "success");
+        run(store.clone(), dir.path(), make_opts(dir.path(), qwen, task.task.id)).unwrap();
+        assert_eq!(
+            store.task_get("p", task.task.id).unwrap().task.status,
+            Status::Completed
+        );
+    }
+
+    #[test]
+    fn parse_qwen_output_handles_result_shapes() {
+        let report = r#"{"outcome":"done","summary":"ok","checks":[],"risks":[]}"#;
+        let array = format!(
+            "[{{\"type\":\"result\",\"is_error\":false,\"result\":\"{}\",\"structured_result\":{report}}}]",
+            report.replace('"', "\\\"")
+        );
+        match parse_qwen_output(&array).unwrap() {
+            ParsedOutput::Success { report, .. } => assert_eq!(report.summary, "ok"),
+            _ => panic!("expected success"),
+        }
+        let error = r#"[{"type":"result","is_error":true,"error":{"message":"HTTP 429 rate limit"}}]"#;
+        match parse_qwen_output(error).unwrap() {
+            ParsedOutput::Error { message, .. } => assert!(message.contains("429")),
+            _ => panic!("expected error"),
+        }
+        assert!(parse_qwen_output("not json").is_err());
+
+        let prose = "Done.\n{\"outcome\":\"blocked\",\"summary\":\"need input\",\"checks\":[],\"risks\":[]}\nThanks";
+        let report = extract_report(prose).unwrap();
+        assert_eq!(report.outcome, RunOutcome::Blocked);
+        assert_eq!(report.summary, "need input");
+    }
+}
