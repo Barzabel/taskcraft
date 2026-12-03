@@ -374,6 +374,56 @@ POST /api/tasks/{id}/review?project=<name>      { action, reason?, to?, author?,
 - Writes go through the same store as CLI/MCP (per-project lock file + atomic replace), so board and agent writes cannot corrupt the files.
 - Read API: `GET /api/projects`, `GET /api/project?project=<name>`, `GET /api/tasks?project=<name>`. Task JSON includes `work_type` and the attachment read view (`[]` when none); legacy files report `general`. Attachments are served by `GET /attachments/<task_id>/<name>?project=<name>` — recorded files only, content type by extension, traversal → `404`, missing `project` → `400`. Any other method or path → `405` / `404`. Errors are `{ "error": "..." }`. UI create/edit payloads do not accept `work_type`; edits to existing typed tasks still validate the resulting owner through the same store path.
 
+## Model routing (P0)
+
+`taskcraft-cli model list|resolve|check` reads a local model/provider registry. It is the first slice of the role → model → fallback contract; the runner that executes tasks through these models is a later slice.
+
+Config path: `--model-config <path>` (global flag), then env `TASKCRAFT_MODELS`, then `~/.taskcraft/models.json` (`%USERPROFILE%\.taskcraft\models.json` on Windows). A missing file affects only `model *` commands.
+
+```json
+{
+  "version": 1,
+  "providers": {
+    "strata": { "kind": "openai", "base_url": "http://127.0.0.1:8080/v1", "api_key_env": null, "timeout_s": 300 },
+    "paid":   { "kind": "openai", "base_url": "https://example.com/v1", "api_key_env": "PAID_API_KEY" }
+  },
+  "models": {
+    "local-inkling": { "provider": "strata", "model": "Inkling-2-Mini-SQ-10", "tier": "local", "context": 32768 },
+    "strong":        { "provider": "paid", "model": "big-model", "tier": "strong", "context": 131072 }
+  },
+  "roles": {
+    "developer": { "chain": ["local-inkling", "strong"], "max_attempts": 2, "fallback_on": ["capacity", "timeout", "server", "transport"] }
+  },
+  "defaults": { "chain": ["strong"], "max_attempts": 1, "fallback_on": [] }
+}
+```
+
+- `model list [--json]` prints providers, models, tiers and role chains. `api_key_env` is an env **name**; the value is never stored or printed, only `set`/`missing`.
+- `model resolve <role> [--json]` prints the ordered chain; an unknown role uses `defaults`.
+- `model check` validates the file and fails if a referenced env var is unset. `model check --probe` additionally checks each provider's `/models` endpoint through the system `curl` (any HTTP status means reachable).
+- `tier: local` is accepted only with a loopback `base_url`; `free`/`cheap`/`strong` describe policy/reporting, not quality.
+
+### Agent run (P1–P3)
+
+`taskcraft-cli agent run [project] --role <role>` registers a worker, claims a task and runs it through the role-resolved model chain using headless Qwen Code. The harness owns register/claim/heartbeat/complete/release; the model only reads the task and works in `--workdir`.
+
+```sh
+# show the resolved chain and command without touching the task
+taskcraft-cli --model-config models.json agent run myproject --role developer --task 12 --dry-run
+
+# run one task (Qwen Code must be on PATH; --qwen-bin overrides it)
+taskcraft-cli --model-config models.json agent run myproject --role developer --task 12 --once --workdir /path/to/repo
+```
+
+- `--task <id>` runs a specific card; without it the runner polls `task_next` for eligible work (`--require-owner` restricts to `owner=null` or `--agent-id`).
+- `--once` stops after one task; without it the runner keeps taking work until the queue is idle.
+- Verified-workflow cards are skipped; use `task workflow` for them.
+- Fallback follows `fallback_on` from the role policy. Each attempt is recorded in the task result/comments; `blocked`/`failed` outcomes and non-fallback errors release the task back to `pending`.
+- Trace JSONL is written to `data/<project>/runs/<run_id>.jsonl`: attempts, fallback, heartbeat, usage, final model. No API keys.
+- `model check --probe` additionally checks each provider's `/models` endpoint through the system `curl` (any HTTP status means reachable).
+
+Design: [docs/superpowers/specs/2026-12-03-multi-model-role-runner-design.md](docs/superpowers/specs/2026-12-03-multi-model-role-runner-design.md).
+
 ## Development
 
 ```sh

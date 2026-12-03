@@ -4,6 +4,8 @@
 mod export;
 mod import;
 mod mcp;
+mod models;
+mod runner;
 mod sha256;
 mod store;
 mod ui;
@@ -44,6 +46,10 @@ struct Cli {
     #[arg(long, global = true, env = "TASKCRAFT_DATA_DIR")]
     data_dir: Option<PathBuf>,
 
+    /// Model/provider registry (default: ~/.taskcraft/models.json).
+    #[arg(long, global = true, env = "TASKCRAFT_MODELS")]
+    model_config: Option<PathBuf>,
+
     #[command(subcommand)]
     command: Command,
 }
@@ -72,6 +78,11 @@ enum Command {
     Agent {
         #[command(subcommand)]
         cmd: AgentCmd,
+    },
+    /// Inspect the model/provider registry and role routing (P0).
+    Model {
+        #[command(subcommand)]
+        cmd: ModelCmd,
     },
     /// Append to / read the project journal (JOURNAL.md).
     Journal {
@@ -141,6 +152,61 @@ enum AgentCmd {
     },
     /// List live and expired registrations by agent id.
     List { project: Option<String> },
+    /// Run tasks through the role-resolved model chain (P1).
+    Run {
+        project: Option<String>,
+        /// Worker role for registration and work_type routing
+        #[arg(long)]
+        role: String,
+        /// Stable logical worker id (default: run-<role>-<pid>)
+        #[arg(long)]
+        agent_id: Option<String>,
+        /// Specific task id; default = wait for the next eligible task
+        #[arg(long)]
+        task: Option<u64>,
+        /// Qwen Code executable (default: qwen from PATH)
+        #[arg(long)]
+        qwen_bin: Option<PathBuf>,
+        /// Directory where the agent edits code (default: current dir)
+        #[arg(long)]
+        workdir: Option<PathBuf>,
+        /// Process at most one task and exit
+        #[arg(long)]
+        once: bool,
+        /// Print resolved chain and command without registering or running
+        #[arg(long)]
+        dry_run: bool,
+        /// Only take tasks with owner=null or owner == agent_id
+        #[arg(long)]
+        require_owner: bool,
+        /// Task lease in seconds (default 600)
+        #[arg(long)]
+        lease_ttl: Option<u64>,
+        /// Registration lease in seconds (default 120)
+        #[arg(long)]
+        registration_ttl: Option<u64>,
+    },
+}
+
+#[derive(Subcommand)]
+enum ModelCmd {
+    /// List providers, models, tiers and role chains (no secret values).
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Resolve a role to its ordered model chain (unknown role = defaults).
+    Resolve {
+        role: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Validate the config and check that referenced API key env vars are set.
+    Check {
+        /// Probe each provider's /models endpoint (requires curl)
+        #[arg(long)]
+        probe: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -893,9 +959,11 @@ fn normalize_omitted_project_args(command: &mut Command) -> anyhow::Result<()> {
             }
             JournalCmd::Read { .. } => Ok(()),
         },
-        Command::Mcp | Command::Ui { .. } | Command::Project { .. } | Command::Agent { .. } => {
-            Ok(())
-        }
+        Command::Mcp
+        | Command::Ui { .. }
+        | Command::Project { .. }
+        | Command::Agent { .. }
+        | Command::Model { .. } => Ok(()),
     }
 }
 
@@ -937,14 +1005,156 @@ fn resolve_command_project(
             | AgentCmd::Heartbeat { project, .. }
             | AgentCmd::Drain { project, .. }
             | AgentCmd::Deregister { project, .. }
-            | AgentCmd::List { project } => project,
+            | AgentCmd::List { project }
+            | AgentCmd::Run { project, .. } => project,
         },
         Command::Journal { cmd } => match cmd {
             JournalCmd::Append { project, .. } | JournalCmd::Read { project, .. } => project,
         },
-        Command::Mcp | Command::Ui { .. } | Command::Project { .. } => return Ok(()),
+        Command::Mcp | Command::Ui { .. } | Command::Project { .. } | Command::Model { .. } => {
+            return Ok(());
+        }
     };
     resolve_project_arg(project, data_dir, data_dir_explicit, cwd)
+}
+
+fn load_model_config(
+    explicit: Option<&Path>,
+) -> anyhow::Result<(PathBuf, models::ModelConfig)> {
+    let path = models::resolve_config_path(explicit)?;
+    let config = models::ModelConfig::load(&path)?;
+    Ok((path, config))
+}
+
+fn format_role_policy(role: &str, policy: &models::RolePolicy) -> String {
+    let fallback = if policy.fallback_on.is_empty() {
+        "-".to_string()
+    } else {
+        policy
+            .fallback_on
+            .iter()
+            .map(|class| class.as_str())
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    format!(
+        "{role}  {}  attempts={}  fallback={fallback}",
+        policy.chain.join(" -> "),
+        policy.max_attempts
+    )
+}
+
+fn print_model_list(path: &Path, config: &models::ModelConfig, json: bool) {
+    if json {
+        let value = models::sanitized_json(config, path, |name| std::env::var(name).ok());
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&value).expect("serialize model summary")
+        );
+        return;
+    }
+    println!("config: {}", path.display());
+    println!("providers:");
+    for (provider_id, provider) in &config.providers {
+        let key = match &provider.api_key_env {
+            Some(env) => {
+                let present = std::env::var(env)
+                    .map(|value| !value.is_empty())
+                    .unwrap_or(false);
+                format!("env {env} ({})", if present { "set" } else { "missing" })
+            }
+            None => "no key".to_string(),
+        };
+        println!(
+            "  {provider_id}  {}  {}  timeout={}s  {key}",
+            provider.kind, provider.base_url, provider.timeout_s
+        );
+    }
+    println!("models:");
+    for (alias, model) in &config.models {
+        let context = model
+            .context
+            .map(|value| format!(" ctx={value}"))
+            .unwrap_or_default();
+        println!(
+            "  {alias}  [{}]  {}/{}{context}",
+            model.tier, model.provider, model.model
+        );
+    }
+    println!("roles:");
+    for (role, policy) in &config.roles {
+        println!("  {}", format_role_policy(role, policy));
+    }
+    println!("  {}", format_role_policy("defaults", &config.defaults));
+}
+
+fn print_model_resolve(
+    config: &models::ModelConfig,
+    role: &str,
+    json: bool,
+) -> anyhow::Result<()> {
+    let chain = config.resolve(role)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&chain)?);
+    } else {
+        for (index, model) in chain.iter().enumerate() {
+            println!(
+                "{}. {} [{}] {}/{} {} (timeout={}s)",
+                index + 1,
+                model.alias,
+                model.tier,
+                model.provider_id,
+                model.model,
+                model.base_url,
+                model.timeout_s
+            );
+        }
+    }
+    Ok(())
+}
+
+fn model_check(path: &Path, config: &models::ModelConfig, probe: bool) -> anyhow::Result<()> {
+    let findings = models::missing_api_key_envs(config, |name| std::env::var(name).ok());
+    if !findings.is_empty() {
+        let details = findings
+            .iter()
+            .map(|finding| {
+                format!(
+                    "provider '{}': env '{}' is not set",
+                    finding.provider, finding.env
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        anyhow::bail!("model config '{}': {details}", path.display());
+    }
+    if probe {
+        let mut failed = false;
+        for (provider_id, provider) in &config.providers {
+            let result = models::probe_url(&provider.base_url, provider.timeout_s.min(10));
+            println!(
+                "{provider_id}: {} ({})",
+                if result.reachable {
+                    "reachable"
+                } else {
+                    "unreachable"
+                },
+                result.detail
+            );
+            failed |= !result.reachable;
+        }
+        if failed {
+            anyhow::bail!("one or more providers are unreachable");
+        }
+        return Ok(());
+    }
+    println!(
+        "ok: {} ({} providers, {} models)",
+        path.display(),
+        config.providers.len(),
+        config.models.len()
+    );
+    Ok(())
 }
 
 async fn run(cli: Cli) -> anyhow::Result<()> {
@@ -962,10 +1172,25 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
         cwd.join(configured_data_dir)
     };
     resolve_command_project(&mut cli.command, &mut data_dir, data_dir_explicit, &cwd)?;
-    let store = Store::new(data_dir);
+    let model_config = cli.model_config.clone();
+    let store = Store::new(data_dir.clone());
     match cli.command {
         Command::Mcp => mcp::serve_stdio(store).await?,
         Command::Ui { port } => ui::serve(store, port.unwrap_or(ui::DEFAULT_PORT)).await?,
+        Command::Model { cmd } => match cmd {
+            ModelCmd::List { json } => {
+                let (path, config) = load_model_config(model_config.as_deref())?;
+                print_model_list(&path, &config, json);
+            }
+            ModelCmd::Resolve { role, json } => {
+                let (_, config) = load_model_config(model_config.as_deref())?;
+                print_model_resolve(&config, &role, json)?;
+            }
+            ModelCmd::Check { probe } => {
+                let (path, config) = load_model_config(model_config.as_deref())?;
+                model_check(&path, &config, probe)?;
+            }
+        },
         Command::Project { cmd } => match cmd {
             ProjectCmd::List => {
                 for p in store.project_list()? {
@@ -1525,6 +1750,46 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
                     print_agent(&agent);
                 }
             }
+            AgentCmd::Run {
+                project,
+                role,
+                agent_id,
+                task,
+                qwen_bin,
+                workdir,
+                once,
+                dry_run,
+                require_owner,
+                lease_ttl,
+                registration_ttl,
+            } => {
+                let project = project
+                    .as_deref()
+                    .expect("project resolved before dispatch")
+                    .to_string();
+                let agent_id =
+                    agent_id.unwrap_or_else(|| format!("run-{role}-{}", std::process::id()));
+                let opts = runner::RunOptions {
+                    project,
+                    role,
+                    agent_id,
+                    task_id: task,
+                    model_config: model_config.clone(),
+                    qwen_bin: qwen_bin.unwrap_or_else(|| PathBuf::from("qwen")),
+                    workdir: workdir.unwrap_or_else(|| cwd.to_path_buf()),
+                    once,
+                    dry_run,
+                    require_owner,
+                    lease_ttl: lease_ttl.unwrap_or(runner::DEFAULT_LEASE_TTL_SECS),
+                    registration_ttl: registration_ttl
+                        .unwrap_or(runner::DEFAULT_REGISTRATION_TTL_SECS),
+                    idle_timeout: runner::DEFAULT_IDLE_TIMEOUT,
+                    poll_interval: runner::DEFAULT_POLL_INTERVAL,
+                    heartbeat_interval: None,
+                    trace_dir: None,
+                };
+                runner::run(store, &data_dir, opts)?;
+            }
         },
         Command::Journal { cmd } => match cmd {
             JournalCmd::Append {
@@ -1653,7 +1918,7 @@ mod tests {
         use clap::CommandFactory;
         let mut cmd = Cli::command();
         let mut texts = vec![cmd.render_help().to_string()];
-        for sub in ["ui", "task", "project", "journal", "mcp", "agent"] {
+        for sub in ["ui", "task", "project", "journal", "mcp", "agent", "model"] {
             if let Some(sc) = cmd.find_subcommand_mut(sub) {
                 texts.push(sc.render_help().to_string());
             }
@@ -1665,6 +1930,41 @@ mod tests {
                 "misleading read-only in help: {t}"
             );
         }
+    }
+
+    #[test]
+    fn cli_parses_model_subcommands() {
+        let cli = Cli::try_parse_from([
+            "taskcraft-cli",
+            "--model-config",
+            "cfg.json",
+            "model",
+            "resolve",
+            "developer",
+            "--json",
+        ])
+        .unwrap();
+        assert_eq!(
+            cli.model_config.as_deref(),
+            Some(std::path::Path::new("cfg.json"))
+        );
+        match cli.command {
+            Command::Model {
+                cmd: ModelCmd::Resolve { role, json },
+            } => {
+                assert_eq!(role, "developer");
+                assert!(json);
+            }
+            _ => panic!("expected model resolve"),
+        }
+
+        let cli = Cli::try_parse_from(["taskcraft-cli", "model", "check"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Model {
+                cmd: ModelCmd::Check { .. }
+            }
+        ));
     }
 
     fn normalized_project_operand(args: &[&str]) -> (Option<String>, Option<String>) {
@@ -1710,9 +2010,11 @@ mod tests {
                 JournalCmd::Append { project, text, .. } => (project.clone(), text.clone()),
                 JournalCmd::Read { project, .. } => (project.clone(), None),
             },
-            Command::Mcp | Command::Ui { .. } | Command::Project { .. } | Command::Agent { .. } => {
-                unreachable!()
-            }
+            Command::Mcp
+            | Command::Ui { .. }
+            | Command::Project { .. }
+            | Command::Agent { .. }
+            | Command::Model { .. } => unreachable!(),
         }
     }
 
