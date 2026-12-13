@@ -121,6 +121,18 @@ enum ProjectCmd {
 
 #[derive(Subcommand)]
 enum AgentCmd {
+    /// Preview interrupted work or explicitly resume one locally registered attempt.
+    Resume {
+        project: Option<String>,
+        #[arg(long)]
+        agent: Option<String>,
+        #[arg(long)]
+        id: Option<u64>,
+        #[arg(long, requires = "apply")]
+        attempt: Option<u64>,
+        #[arg(long, requires_all=["agent","id","attempt"])]
+        apply: bool,
+    },
     /// Inspect project staffing, queues and blockers as JSON.
     Team {
         project: Option<String>,
@@ -142,8 +154,11 @@ enum AgentCmd {
         project: Option<String>,
         #[arg(long)]
         agent: String,
-        #[arg(long)]
-        session: String,
+        #[arg(long, required_unless_present = "local")]
+        session: Option<String>,
+        /// Select the session registered by the CLI under this local account.
+        #[arg(long, conflicts_with = "session")]
+        local: bool,
         #[command(subcommand)]
         action: store::team::WorkAction,
     },
@@ -231,6 +246,12 @@ enum AgentCmd {
         /// On success hand off to this work type instead of completing the task.
         #[arg(long)]
         handoff_to: Option<String>,
+        /// Submit successful development to an independent tester expecting this stdout.
+        #[arg(long, conflicts_with = "handoff_to")]
+        verify_output: Option<String>,
+        /// Recover just this attempt and load its checkpoints before running the model.
+        #[arg(long, requires_all=["agent_id","task"])]
+        resume_attempt: Option<u64>,
         /// Task lease in seconds (default 600)
         #[arg(long)]
         lease_ttl: Option<u64>,
@@ -1122,6 +1143,7 @@ fn resolve_command_project(
         },
         Command::Agent { cmd } => match cmd {
             AgentCmd::Team { project, .. }
+            | AgentCmd::Resume { project, .. }
             | AgentCmd::Work { project, .. }
             | AgentCmd::Register { project, .. }
             | AgentCmd::Heartbeat { project, .. }
@@ -1723,11 +1745,14 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
             TaskCmd::RunCheck {
                 project,
                 id,
-                worker,
+                mut worker,
                 revision,
                 command,
             } => {
                 let project = project.as_deref().expect("project resolved");
+                if worker.session == "@local" {
+                    worker.session = store.local_registration(project, &worker.agent)?.session_id;
+                }
                 store.check_candidate(project, id, &worker, &revision)?;
                 let mut check = std::process::Command::new(&command[0]);
                 if let Some(root) = store.checkout_root(project)? {
@@ -1753,8 +1778,24 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
             TaskCmd::Workflow {
                 project,
                 id,
-                action,
+                mut action,
             } => {
+                use store::WorkflowAction::*;
+                match &mut action {
+                    Checkpoint { worker, .. }
+                    | Renew { worker }
+                    | Release { worker }
+                    | Submit { worker, .. }
+                    | Verify { worker, .. }
+                    | Reject { worker, .. }
+                        if worker.session == "@local" =>
+                    {
+                        worker.session = store
+                            .local_registration(project.as_deref().unwrap(), &worker.agent)?
+                            .session_id;
+                    }
+                    _ => {}
+                }
                 let view = store.task_workflow(
                     project.as_deref().expect("project resolved"),
                     id,
@@ -1768,8 +1809,15 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
                 agent,
                 require_owner,
                 lease_ttl,
-                session_id,
+                mut session_id,
             } => {
+                if session_id.as_deref() == Some("@local") {
+                    session_id = Some(
+                        store
+                            .local_registration(project.as_deref().unwrap(), &agent)?
+                            .session_id,
+                    );
+                }
                 print_task_full(
                     &store.task_claim_with_session(
                         project
@@ -1913,13 +1961,48 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
                     println!("{}", serde_json::to_string_pretty(&view)?);
                 }
             }
+            AgentCmd::Resume {
+                project,
+                agent,
+                id,
+                attempt,
+                apply,
+            } => {
+                let project = project.unwrap();
+                if apply {
+                    let receipt = store.resume_attempt(
+                        &project,
+                        &agent.unwrap(),
+                        id.unwrap(),
+                        attempt.unwrap(),
+                        None,
+                    )?;
+                    println!("{}", serde_json::to_string(&receipt)?);
+                } else {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&store.resume_preview(
+                            &project,
+                            agent.as_deref(),
+                            id
+                        )?)?
+                    );
+                }
+            }
             AgentCmd::Work {
                 project,
                 agent,
                 session,
+                local,
                 action,
             } => {
-                let receipt = store.agent_work(&project.unwrap(), &agent, &session, action)?;
+                let project = project.unwrap();
+                let session = if local {
+                    store.local_registration(&project, &agent)?.session_id
+                } else {
+                    session.unwrap()
+                };
+                let receipt = store.agent_work(&project, &agent, &session, action)?;
                 println!("{}", serde_json::to_string(&receipt)?);
             }
             AgentCmd::Register {
@@ -1940,6 +2023,7 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
                     capabilities,
                     lease_ttl,
                 )?;
+                store.remember_local(project.as_deref().unwrap(), &agent)?;
                 print_agent(&agent);
             }
             AgentCmd::Heartbeat {
@@ -2012,6 +2096,8 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
                 require_owner,
                 any_owner,
                 handoff_to,
+                verify_output,
+                resume_attempt,
                 lease_ttl,
                 registration_ttl,
             } => {
@@ -2033,6 +2119,8 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
                     dry_run,
                     require_owner: require_owner || !any_owner,
                     handoff_to,
+                    verify_output,
+                    resume_attempt,
                     lease_ttl: lease_ttl.unwrap_or(runner::DEFAULT_LEASE_TTL_SECS),
                     registration_ttl: registration_ttl
                         .unwrap_or(runner::DEFAULT_REGISTRATION_TTL_SECS),

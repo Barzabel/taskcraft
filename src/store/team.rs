@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
 
 mod brief;
+mod resume;
 
 #[derive(Debug, Clone, Deserialize, JsonSchema, Subcommand)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
@@ -189,7 +190,10 @@ pub(super) fn interruption(history: &History, t: &Task) -> Option<String> {
         } else {
             last
         };
-        if !matches!(previous.outcome.as_deref(), Some("expired" | "requeued")) {
+        if !matches!(
+            previous.outcome.as_deref(),
+            Some("expired" | "requeued" | "resumed")
+        ) {
             return None;
         }
         previous

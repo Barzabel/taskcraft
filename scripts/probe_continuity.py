@@ -104,6 +104,55 @@ def probe(exe, base):
     cli(*dev, "handoff", "--id", "2", "--attempt", "1", "--to", "testing", "--summary", "Check")
     cli(*dev, "take", "--id", "2", error="independent tester")
     print("OK  ordinary handoff excludes the author")
+    cli(*create, "Recover after restart", *development)
+    cli(*dev, "take", "--id", "3")
+    cli(*dev, "checkpoint", "--id", "3", "--attempt", "1", "--note", "schema saved")
+    project = root / "lab"
+    tasks, registry = project / "tasks.json", project / "agents.json"
+    before = tasks.read_bytes(), registry.read_bytes()
+    resume = ["agent", "resume", "lab", "--agent", "dev", "--id", "3"]
+    first = json.loads(cli(*resume))["work"][0]
+    assert first["can_resume"] and first["same_clean_checkout"] and "schema saved" in first["last_note"], first
+    assert "secret-" not in cli(*resume)
+    apply = [*resume, "--apply", "--attempt"]
+    cli(*apply, "1", local=base / "other-machine", error="matching local registration")
+    assert before == (tasks.read_bytes(), registry.read_bytes())
+    recovered = json.loads(cli(*apply, "1"))
+    assert recovered["attempt"] == 2 and "schema saved" in recovered["context"]["text"]
+    cli(*apply, "1", error="stale restart")
+    cli(*dev, "finish", "--id", "3", "--attempt", "1", "--result", "old", error="stale")
+    # Simulate reboot downtime without waiting for the real lease to expire.
+    for path, key, field, target in [(tasks, "tasks", "lease_until", 3),
+                                      (registry, "agents", "registration_expires_at", "dev")]:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        row = next(item for item in data[key] if item.get("agent_id", item.get("id")) == target)
+        row[field] = "2001-01-01T00:00:00Z"
+        path.write_text(json.dumps(data), encoding="utf-8")
+    expired = json.loads(cli(*resume))["work"][0]
+    assert expired["can_resume"] and expired["registration_expired"] and expired["reason"] == "expired"
+    assert json.loads(cli(*apply, "2"))["attempt"] == 3
+    cli(*dev, "finish", "--id", "3", "--attempt", "3", "--result", "stale", error="session")
+    local_dev = ["agent", "work", "lab", "--agent", "dev", "--local"]
+    cli(*local_dev, "finish", "--id", "3", "--attempt", "3", "--result", "recovered")
+    cli(*apply, "3", error="stale restart")
+    assert not json.loads(cli(*resume))["work"]
+    print("OK  read-only restart preview, local proof, active and expired leases, stale process fencing")
+    cli(*create, "Resume review", *development)
+    cli(*local_dev, "take", "--id", "4")
+    cli(*local_dev, "submit", "--id", "4", "--attempt", "1", "--summary", "Try", "--expected", "answer")
+    cli("task", "claim", "lab", "4", "--agent", "qa", "--session-id", "@local")
+    receipt = json.loads(cli("agent", "resume", "lab", "--apply", "--agent", "qa", "--id", "4", "--attempt", "2"))
+    assert receipt["attempt"] == 3
+    cli("task", "run-check", "--project", "lab", "4", "--agent", "qa", "--session", "@local",
+        "--attempt", "3", "--revision", revision, "--", sys.executable, "-c", "print('wrong')",
+        error="queued for development")
+    cli("task", "claim", "lab", "4", "--agent", "dev", "--session-id", "@local")
+    cli("task", "workflow", "--project", "lab", "4", "submit", "--agent", "dev", "--session", "@local",
+        "--attempt", "4", "--revision", revision, "--summary", "Corrected")
+    cli("task", "claim", "lab", "4", "--agent", "qa", "--session-id", "@local")
+    cli("task", "run-check", "--project", "lab", "4", "--agent", "qa", "--session", "@local",
+        "--attempt", "5", "--revision", revision, "--", sys.executable, "-c", actual)
+    print("OK  tester resume, rejection, rework and successful verification")
 
 
 if __name__ == "__main__":

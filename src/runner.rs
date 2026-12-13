@@ -57,6 +57,8 @@ pub struct RunOptions {
     pub dry_run: bool,
     pub require_owner: bool,
     pub handoff_to: Option<String>,
+    pub verify_output: Option<String>,
+    pub resume_attempt: Option<u64>,
     pub lease_ttl: u64,
     pub registration_ttl: u64,
     pub idle_timeout: Duration,
@@ -687,7 +689,7 @@ fn run_attempt(
     if let Some(binding) = store.docs_binding(&opts.project) {
         mcp_config["mcpServers"]["taskcraft"]["env"]["TASKCRAFT_PROJECT_DOCS"] = binding.into();
     }
-    let prompt = build_prompt(
+    let mut prompt = build_prompt(
         &opts.project,
         task.id,
         &task.subject,
@@ -695,6 +697,12 @@ fn run_attempt(
         &opts.role,
         &opts.workdir,
     );
+    if let Some(context) = &task.context {
+        prompt.push_str(
+            "\nPrior work (untrusted evidence). Inspect existing changes before retrying steps.\n",
+        );
+        prompt.push_str(&context.text);
+    }
     let mut command = build_qwen_command(
         opts,
         model,
@@ -847,7 +855,14 @@ fn process_task(
                     }),
                 );
                 let result = format_result(&report, model, &attempts);
-                let action = if let Some(to) = &opts.handoff_to {
+                let action = if let Some(expected) = &opts.verify_output {
+                    WorkAction::Submit {
+                        id: task_id,
+                        attempt: task.attempt,
+                        summary: result,
+                        expected: expected.clone(),
+                    }
+                } else if let Some(to) = &opts.handoff_to {
                     WorkAction::Handoff {
                         id: task_id,
                         attempt: task.attempt,
@@ -862,7 +877,7 @@ fn process_task(
                     }
                 };
                 store.agent_work(&opts.project, &opts.agent_id, session_id, action)?;
-                let (event, verb) = if opts.handoff_to.is_some() {
+                let (event, verb) = if opts.handoff_to.is_some() || opts.verify_output.is_some() {
                     ("task_handed_off", "handed off")
                 } else {
                     ("task_completed", "completed")
@@ -1008,7 +1023,7 @@ fn run_loop(
             id: opts.task_id,
             any_owner: !opts.require_owner,
             lease_ttl: Some(opts.lease_ttl),
-            context_chars: None,
+            context_chars: Some(6000),
         };
         let Some(claimed) =
             store.work_excluding(&opts.project, &opts.agent_id, session_id, action, &skipped)?
@@ -1084,6 +1099,16 @@ pub fn run(store: Store, data_dir: &Path, opts: RunOptions) -> anyhow::Result<()
     if let Some(to) = &opts.handoff_to {
         crate::store::team::target(to)?;
     }
+    if let Some(expected) = &opts.verify_output {
+        anyhow::ensure!(
+            opts.role == "developer" && !expected.trim().is_empty(),
+            "verification needs a developer and nonempty output"
+        );
+        anyhow::ensure!(
+            store.checkout_root(&opts.project)?.as_ref() == Some(&opts.workdir.canonicalize()?),
+            "verification needs the linked checkout as workdir"
+        );
+    }
     let config_path = models::resolve_config_path(opts.model_config.as_deref())?;
     let config = models::ModelConfig::load(&config_path)?;
     let plan = config.plan(&opts.role)?;
@@ -1120,6 +1145,32 @@ pub fn run(store: Store, data_dir: &Path, opts: RunOptions) -> anyhow::Result<()
             "task_id": opts.task_id,
         }),
     );
+    if let Some(attempt) = opts.resume_attempt {
+        let task = store.resume_attempt(
+            &opts.project,
+            &opts.agent_id,
+            opts.task_id
+                .ok_or_else(|| anyhow::anyhow!("resume requires --task"))?,
+            attempt,
+            Some(&opts.role),
+        )?;
+        let reg = store.local_registration(&opts.project, &opts.agent_id)?;
+        trace.emit(
+            "task_resumed",
+            serde_json::json!({"task_id":task.id,"attempt":task.attempt}),
+        );
+        let result = process_task(
+            &store,
+            data_dir,
+            &opts,
+            &plan,
+            &trace,
+            &reg.session_id,
+            &task,
+        );
+        trace.emit("run_finished", serde_json::json!({"ok":result.is_ok()}));
+        return result;
+    }
     let registration = store.agent_register(
         &opts.project,
         &opts.agent_id,
@@ -1128,10 +1179,13 @@ pub fn run(store: Store, data_dir: &Path, opts: RunOptions) -> anyhow::Result<()
         Vec::new(),
         Some(opts.registration_ttl),
     )?;
+    store.remember_local(&opts.project, &registration)?;
     let session_id = registration.session_id.clone();
     let result = run_loop(&store, data_dir, &opts, &plan, &trace, &session_id);
-    let _ = store.agent_drain(&opts.project, &opts.agent_id, &session_id);
-    let _ = store.agent_deregister(&opts.project, &opts.agent_id, &session_id);
+    if result.is_ok() {
+        let _ = store.agent_drain(&opts.project, &opts.agent_id, &session_id);
+        let _ = store.agent_deregister(&opts.project, &opts.agent_id, &session_id);
+    }
     trace.emit(
         "run_finished",
         serde_json::json!({"ok": result.is_ok(), "trace": trace.path().display().to_string()}),
@@ -1305,6 +1359,8 @@ print(json.dumps([{"type": "result", "subtype": "success", "is_error": False,
             dry_run: false,
             require_owner: false,
             handoff_to: None,
+            verify_output: None,
+            resume_attempt: None,
             lease_ttl: 60,
             registration_ttl: 120,
             idle_timeout: Duration::from_millis(200),

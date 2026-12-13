@@ -39,6 +39,7 @@ pub struct Attempt {
 #[serde(rename_all = "snake_case")]
 pub enum Outcome {
     Expired,
+    Resumed,
     Released,
     Submitted,
     Passed,
