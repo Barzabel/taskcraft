@@ -29,6 +29,10 @@ pub struct Attempt {
     pub report: Option<Report>,
     #[serde(default)]
     pub captured_by_cli: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub from_team: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<workspace::Snapshot>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -117,6 +121,14 @@ pub enum WorkflowAction {
     },
     /// Start a fresh development cycle after successful verification.
     Reopen,
+    /// Return a stale or untestable candidate to development with a reason.
+    Reject {
+        #[command(flatten)]
+        #[serde(flatten)]
+        worker: Worker,
+        #[arg(long)]
+        reason: String,
+    },
 }
 
 fn reject(message: &str) -> StoreError {
@@ -131,6 +143,22 @@ fn required(text: &str, name: &str) -> Result<()> {
 }
 
 impl Workflow {
+    fn check_checkout(&self, current: Option<&workspace::Snapshot>) -> Result<()> {
+        if let Some(submitted) = self
+            .attempts
+            .iter()
+            .rev()
+            .find(|a| a.outcome == Some(Outcome::Submitted))
+            .and_then(|a| a.evidence.as_ref())
+            && !current.is_some_and(|s| submitted.matches(s))
+        {
+            return Err(reject(
+                "submitted Git revision or artifacts changed. Restore the linked clean checkout or use workflow reject",
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) fn permits(&self, agent: &str, role: WorkType) -> bool {
         role != WorkType::Testing
             || self
@@ -159,6 +187,8 @@ impl Workflow {
             revision: self.candidate.as_ref().map(|c| c.revision.clone()),
             report: None,
             captured_by_cli: false,
+            from_team: false,
+            evidence: None,
             checkpoints: Vec::new(),
         });
     }
@@ -241,6 +271,10 @@ impl Store {
                 "a testing attempt on the submitted revision is required",
             ));
         }
+        task.workflow
+            .as_ref()
+            .expect("checked above")
+            .check_checkout(self.snapshot(project)?.as_ref())?;
         Ok(())
     }
 
@@ -271,8 +305,27 @@ impl Store {
         captured_by_cli: bool,
     ) -> Result<TaskView> {
         let dir = self.project_dir(project)?;
+        let snapshot = if matches!(
+            &action,
+            WorkflowAction::Submit { .. } | WorkflowAction::Verify { .. }
+        ) {
+            self.snapshot(project)?
+        } else {
+            None
+        };
         let lock = acquire_lock(&dir)?;
         let mut data = self.load_tasks(&dir, project)?;
+        if matches!(
+            &action,
+            WorkflowAction::Submit { .. } | WorkflowAction::Verify { .. }
+        ) && data
+            .tasks
+            .iter()
+            .find(|t| t.id == id)
+            .is_some_and(|t| !blockers_done(&data.tasks, t))
+        {
+            return Err(reject("task dependencies have reopened"));
+        }
         let task = data
             .tasks
             .iter_mut()
@@ -316,12 +369,19 @@ impl Store {
                     WorkflowAction::Checkpoint { worker, .. }
                     | WorkflowAction::Renew { worker }
                     | WorkflowAction::Release { worker }
+                    | WorkflowAction::Reject { worker, .. }
                     | WorkflowAction::Submit { worker, .. }
                     | WorkflowAction::Verify { worker, .. } => worker,
                     _ => unreachable!(),
                 };
                 self.validate_workflow_worker(&dir, project, task, worker, &ts)?;
                 let flow = task.workflow.as_mut().expect("validated workflow");
+                if matches!(&action, WorkflowAction::Verify { .. }) {
+                    flow.check_checkout(snapshot.as_ref())?;
+                    if !captured_by_cli && flow.attempts.iter().any(|a| a.from_team) {
+                        return Err(reject("independent submission requires task run-check"));
+                    }
+                }
                 let attempt = flow.attempts.last_mut().expect("validated attempt");
                 match action {
                     WorkflowAction::Checkpoint { note, .. } => {
@@ -337,6 +397,16 @@ impl Store {
                         flow.close(Outcome::Released, &ts);
                         queue(task, task.work_type);
                     }
+                    WorkflowAction::Reject { reason, .. } => {
+                        required(&reason, "reason")?;
+                        if task.work_type != WorkType::Testing {
+                            return Err(reject("reject requires a testing attempt"));
+                        }
+                        attempt.checkpoints.push(reason);
+                        flow.close(Outcome::Failed, &ts);
+                        flow.candidate = None;
+                        queue(task, WorkType::Development);
+                    }
                     WorkflowAction::Submit {
                         revision,
                         summary,
@@ -347,6 +417,18 @@ impl Store {
                         }
                         required(&revision, "revision")?;
                         required(&summary, "summary")?;
+                        if snapshot
+                            .as_ref()
+                            .is_some_and(|s| s.dirty || s.revision != revision)
+                            || (snapshot.is_none()
+                                && flow.attempts.first().is_some_and(|a| a.from_team))
+                        {
+                            return Err(reject(
+                                "submit the clean linked checkout with its full Git revision",
+                            ));
+                        }
+                        let attempt = flow.attempts.last_mut().expect("validated attempt");
+                        attempt.evidence = snapshot;
                         attempt.revision = Some(revision.clone());
                         attempt.checkpoints.push(summary.clone());
                         flow.candidate = Some(Candidate {
@@ -370,6 +452,7 @@ impl Store {
                         let passed =
                             report.exit_code == 0 && report.observed.trim() == flow.expected.trim();
                         attempt.captured_by_cli = captured_by_cli;
+                        attempt.evidence = snapshot;
                         attempt.report = Some(report);
                         flow.close(
                             if passed {

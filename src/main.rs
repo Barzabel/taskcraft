@@ -101,6 +101,22 @@ enum ProjectCmd {
     List,
     /// Create a project.
     Create { name: String },
+    /// Associate this local project with a Git checkout and optional repository-relative outputs.
+    Bind {
+        project: String,
+        #[arg(long)]
+        repo: PathBuf,
+        #[arg(long = "artifact")]
+        artifacts: Vec<String>,
+    },
+    /// Remove the local checkout association without deleting historical results.
+    Unbind { project: String },
+    /// Run an explicit build in the linked checkout and record fresh artifacts on success.
+    Build {
+        project: String,
+        #[arg(last = true, required = true, num_args = 1..)]
+        command: Vec<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -806,11 +822,12 @@ fn format_task_full(v: &TaskView) -> String {
         "  created: {}  updated: {}",
         t.created_at, t.updated_at
     );
-    if let Some(flow) = &t.workflow {
+    if t.workflow.is_some() {
+        let public = serde_json::to_value(v).expect("serializable task");
         let _ = writeln!(
             out,
             "  workflow: {}",
-            serde_json::to_string_pretty(flow).expect("serializable workflow")
+            serde_json::to_string_pretty(&public["workflow"]).expect("serializable workflow")
         );
     }
     out
@@ -1294,6 +1311,19 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
             }
         },
         Command::Project { cmd } => match cmd {
+            ProjectCmd::Bind {
+                project,
+                repo,
+                artifacts,
+            } => {
+                let info = store.bind_workspace(&project, &cwd.join(repo), artifacts)?;
+                println!("{}", serde_json::to_string_pretty(&info)?);
+            }
+            ProjectCmd::Unbind { project } => store.unbind_workspace(&project)?,
+            ProjectCmd::Build { project, command } => {
+                let info = store.project_build(&project, &command)?;
+                println!("{}", serde_json::to_string_pretty(&info)?);
+            }
             ProjectCmd::List => {
                 for p in store.project_list()? {
                     println!("{}  (created {})", p.name, p.created_at);
@@ -1699,7 +1729,11 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
             } => {
                 let project = project.as_deref().expect("project resolved");
                 store.check_candidate(project, id, &worker, &revision)?;
-                let output = std::process::Command::new(&command[0])
+                let mut check = std::process::Command::new(&command[0]);
+                if let Some(root) = store.checkout_root(project)? {
+                    check.current_dir(root);
+                }
+                let output = check
                     .args(&command[1..])
                     .stderr(std::process::Stdio::inherit())
                     .output()?;

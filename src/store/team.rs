@@ -52,6 +52,18 @@ pub enum WorkAction {
         #[arg(long)]
         summary: String,
     },
+    /// Submit the clean linked checkout for a separate tester to run a check.
+    Submit {
+        #[arg(long)]
+        id: u64,
+        #[arg(long)]
+        attempt: u64,
+        #[arg(long)]
+        summary: String,
+        /// Required stdout (trimmed) when the check exits with 0.
+        #[arg(long)]
+        expected: String,
+    },
     /// Commit the final result and complete the card. Human acceptance is separate.
     Finish {
         #[arg(long)]
@@ -83,6 +95,10 @@ pub(super) struct Assignment {
     notes: Vec<String>,
     outcome: Option<String>,
     ended_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    start: Option<workspace::Snapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    evidence: Option<workspace::Snapshot>,
 }
 
 #[derive(Debug, Serialize)]
@@ -125,6 +141,8 @@ impl Assignment {
         });
         if with_notes {
             view["notes"] = json!(self.notes);
+            view["start"] = json!(self.start);
+            view["evidence"] = json!(self.evidence);
         }
         view
     }
@@ -261,8 +279,34 @@ pub(super) fn evidence(
                 };
                 add(source, format!("{name} · {kind}"), note.clone());
             }
+            if let Some(snapshot) = &a.evidence {
+                add("progress", format!("{name} · версия"), snapshot.short());
+            }
         }
     }
+}
+
+pub(super) fn independent(data: &TasksFile, t: &Task, agent: &str, session: Option<&str>) -> bool {
+    if t.work_type != WorkType::Testing {
+        return true;
+    }
+    if let Some(flow) = &t.workflow {
+        return flow.permits(agent, t.work_type)
+            && !flow
+                .attempts
+                .iter()
+                .rev()
+                .find(|a| a.outcome == Some(workflow::Outcome::Submitted))
+                .is_some_and(|a| Some(a.session.as_str()) == session);
+    }
+    data.work
+        .assignments
+        .get(&t.id)
+        .into_iter()
+        .flatten()
+        .rev()
+        .find(|a| a.outcome.as_deref() == Some("→ testing"))
+        .is_none_or(|a| a.agent != agent && Some(a.session.as_str()) != session)
 }
 
 fn compatible(t: &Task, a: &AgentRegistration) -> bool {
@@ -436,6 +480,14 @@ impl Store {
         validate_agent(agent)?;
         validate_session_id(session)?;
         let dir = self.project_dir(project)?;
+        let snapshot = match &action {
+            WorkAction::Take { .. }
+            | WorkAction::Checkpoint { .. }
+            | WorkAction::Handoff { .. }
+            | WorkAction::Finish { .. }
+            | WorkAction::Submit { .. } => self.snapshot(project)?,
+            _ => None,
+        };
         let lock = acquire_lock(&dir)?;
         let mut data = self.load_tasks(&dir, project)?;
         let agents = self.load_agents(&dir, project)?;
@@ -470,6 +522,7 @@ impl Store {
                                 .is_some_and(|parent| skip.contains(&parent))
                             && t.workflow.is_none()
                             && compatible(t, reg)
+                            && independent(&data, t, agent, Some(session))
                             && eligible_without_role(&data, t, agent, !any_owner, &ts)
                     })
                     .min_by_key(|(_, t)| (priority_rank(t.priority), t.id));
@@ -492,6 +545,9 @@ impl Store {
                             drop(lock);
                             return Ok(Some(self.pickup(&data, t, a.number, *context_chars)));
                         }
+                        if !independent(&data, t, agent, Some(session)) {
+                            return Err(conflict("the candidate requires an independent tester"));
+                        }
                         validate_typed_claimant(t, &agents, agent, Some(session), &ts)?;
                         return Err(conflict(
                             "task unavailable: check owner, status, blockers and lease in team_status",
@@ -513,6 +569,8 @@ impl Store {
                     notes: vec![],
                     outcome: None,
                     ended_at: None,
+                    start: snapshot,
+                    evidence: None,
                 });
                 let t = &mut data.tasks[idx];
                 t.status = Status::InProgress;
@@ -533,6 +591,7 @@ impl Store {
             WorkAction::Checkpoint { id, attempt, .. }
             | WorkAction::Renew { id, attempt }
             | WorkAction::Handoff { id, attempt, .. }
+            | WorkAction::Submit { id, attempt, .. }
             | WorkAction::Finish { id, attempt, .. }
             | WorkAction::Release { id, attempt, .. } => (*id, *attempt),
         };
@@ -554,12 +613,15 @@ impl Store {
         }
         if matches!(
             action,
-            WorkAction::Handoff { .. } | WorkAction::Finish { .. }
+            WorkAction::Handoff { .. } | WorkAction::Finish { .. } | WorkAction::Submit { .. }
         ) && !blockers_done(&data.tasks, t)
         {
             return Err(conflict("task dependencies have reopened"));
         }
         let t = &mut data.tasks[idx];
+        if snapshot.is_some() {
+            a.evidence = snapshot;
+        }
         match action {
             WorkAction::Take { .. } => unreachable!(),
             WorkAction::Checkpoint { note, .. } => {
@@ -567,6 +629,42 @@ impl Store {
                 a.notes.push(note);
             }
             WorkAction::Renew { .. } => {}
+            WorkAction::Submit {
+                summary, expected, ..
+            } => {
+                required(&summary)?;
+                required(&expected)?;
+                if t.work_type != WorkType::Development {
+                    return Err(conflict("submit requires a development attempt"));
+                }
+                let revision = a.evidence.as_ref().filter(|s| !s.dirty).ok_or_else(|| {
+                    conflict("submit requires a clean checkout linked with project bind")
+                })?;
+                a.notes.push(summary.clone());
+                a.outcome = Some("→ testing".into());
+                let mut flow = Workflow {
+                    expected,
+                    candidate: None,
+                    attempts: vec![],
+                };
+                flow.begin(agent, session, t.work_type, &a.started_at);
+                let first = &mut flow.attempts[0];
+                first.from_team = true;
+                first.checkpoints = a.notes.clone();
+                first.revision = Some(revision.revision.clone());
+                first.evidence = Some(revision.clone());
+                flow.candidate = Some(workflow::Candidate {
+                    revision: revision.revision.clone(),
+                    developer: agent.into(),
+                });
+                flow.close(workflow::Outcome::Submitted, &ts);
+                t.workflow = Some(flow);
+                t.result = summary;
+                t.owner = None;
+                t.human_accepted = false;
+                t.status = Status::Pending;
+                t.work_type = WorkType::Testing;
+            }
             WorkAction::Handoff { to, summary, .. } => {
                 required(&summary)?;
                 t.work_type = target(&to)?;
@@ -640,7 +738,20 @@ impl Store {
                 .rev()
                 .map(|item| item.public_view(task, &ts, true))
                 .collect();
-            return Ok(json!({"project":project, "id":id, "attempts":attempts}));
+            let checks: Vec<_> = task
+                .workflow
+                .iter()
+                .flat_map(|w| w.attempts.iter().rev())
+                .filter(|a| !a.from_team)
+                .map(|a| {
+                    let mut view = json!(a);
+                    view.as_object_mut()
+                        .expect("workflow attempt")
+                        .remove("session");
+                    view
+                })
+                .collect();
+            return Ok(json!({"project":project, "id":id, "attempts":attempts, "checks":checks}));
         }
         let agents = self.load_agents(&dir, project)?;
         let roster: Vec<_> = agents
@@ -705,7 +816,11 @@ fn placement<'a>(data: &TasksFile, agents: &'a AgentsFile, t: &Task, ts: &str) -
     let available: Vec<_> = agents
         .agents
         .iter()
-        .filter(|a| active_for(t, a, ts) && eligible_without_role(data, t, &a.agent_id, true, ts))
+        .filter(|a| {
+            active_for(t, a, ts)
+                && eligible_without_role(data, t, &a.agent_id, true, ts)
+                && independent(data, t, &a.agent_id, Some(&a.session_id))
+        })
         .map(|a| a.agent_id.as_str())
         .collect();
     let history = data.work.assignments.get(&t.id);
@@ -746,12 +861,16 @@ fn queue_entry(data: &TasksFile, agents: &AgentsFile, t: &Task, ts: &str) -> Val
     } = placement(data, agents, t, ts);
     let history = data.work.assignments.get(&t.id);
     let last = history.and_then(|items| items.last());
-    let note = history.and_then(|items| last_note(items));
+    let active_attempt = t.workflow.as_ref().and_then(|w| w.attempts.last());
+    let note = active_attempt
+        .and_then(|a| a.checkpoints.last())
+        .cloned()
+        .or_else(|| history.and_then(|items| last_note(items)));
     let mut entry = json!({
         "id":t.id, "subject":t.subject, "work_type":t.work_type, "status":t.status,
         "owner":t.owner, "claimed_by":t.claimed_by, "lease_until":t.lease_until,
         "verified":t.workflow.is_some(), "reason":reason, "blockers":blockers, "available":available,
-        "attempt":last.map(|a|a.number), "last_note":note
+        "attempt":active_attempt.map(|a|a.id).or_else(||last.map(|a|a.number)), "last_note":note
     });
     // The prospective owner is not constrained by the old assignment. Dependencies
     // still apply to actual pickup after a return.

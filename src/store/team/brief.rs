@@ -83,6 +83,16 @@ fn summarize(data: &TasksFile, agents: &AgentsFile, ts: &str, budget: usize) -> 
         header.push_str("\nВ проекте пока нет задач.");
     }
 
+    if let Some(build) = data.work.builds.last() {
+        header.push_str(&format!(
+            "\nСборка · {} · Git {}",
+            stamp(&build.at),
+            one_line(&build.revision)
+                .chars()
+                .take(12)
+                .collect::<String>()
+        ));
+    }
     let mut pending = BTreeMap::<u64, Vec<String>>::new();
     data.work
         .pending_actions(|id, action| pending.entry(id).or_default().push(action));
@@ -123,7 +133,33 @@ fn summarize(data: &TasksFile, agents: &AgentsFile, ts: &str, budget: usize) -> 
                         note: Some(String::new()),
                     });
                 }
-                (&mut done, stamp(&task.updated_at))
+                let mut label = stamp(&task.updated_at);
+                if let Some(s) = task
+                    .workflow
+                    .as_ref()
+                    .and_then(|w| w.attempts.last())
+                    .and_then(|a| a.evidence.as_ref())
+                    .or_else(|| {
+                        data.work
+                            .assignments
+                            .get(&task.id)
+                            .and_then(|h| h.last())
+                            .and_then(|a| a.evidence.as_ref())
+                    })
+                {
+                    label.push_str(&format!(
+                        " · Git {}{}",
+                        s.revision.chars().take(12).collect::<String>(),
+                        if s.dirty {
+                            " · есть изменения"
+                        } else if s.build_at.is_some() {
+                            " · сборка"
+                        } else {
+                            ""
+                        }
+                    ));
+                }
+                (&mut done, label)
             }
             Status::Backlog => (&mut planning, format!("Бэклог · {stage}{assigned}")),
             Status::Refinement => (&mut planning, format!("В проработке · {stage}{assigned}")),
@@ -201,6 +237,7 @@ fn summarize(data: &TasksFile, agents: &AgentsFile, ts: &str, budget: usize) -> 
     json!({
         "project":data.project, "text":text, "chars":text.chars().count(), "ids":ids,
         "truncated":truncated, "last_task_update":latest, "active_agents":active,
+        "build": data.work.builds.last(),
         "counts":{"attention":counts[0],"working":counts[1],"queue":counts[2],
                   "completed":counts[3],"planning":counts[4]},
     })

@@ -7,6 +7,8 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub(super) struct ProjectWork {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(super) builds: Vec<workspace::Build>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) assignments: team::History,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]

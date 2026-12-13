@@ -21,6 +21,7 @@ pub mod pr_watch;
 pub mod project_work;
 pub mod team;
 mod workflow;
+pub mod workspace;
 pub use workflow::{Report, Worker, Workflow, WorkflowAction};
 
 pub const ALLOWED_STATUSES: &str =
@@ -531,6 +532,16 @@ impl Serialize for TaskView {
     {
         use serde::ser::Error as _;
         let mut value = serde_json::to_value(&self.task).map_err(S::Error::custom)?;
+        if let Some(attempts) = value
+            .pointer_mut("/workflow/attempts")
+            .and_then(|v| v.as_array_mut())
+        {
+            for attempt in attempts {
+                if let Some(obj) = attempt.as_object_mut() {
+                    obj.remove("session");
+                }
+            }
+        }
         if let Some(obj) = value.as_object_mut() {
             // #85: the FILE omits `reviewer` while unset (spec #83), but the read shape always
             // carries the key so clients can rely on `reviewer: null` (like claimed_*).
@@ -1276,9 +1287,7 @@ fn eligible_without_role(
         None => true,
         Some(_) => lease_expired(task, now_ts),
     };
-    task.workflow
-        .as_ref()
-        .is_none_or(|w| w.permits(agent, task.work_type))
+    team::independent(data, task, agent, None)
         && claim_free
         && (task.status == Status::Pending
             || (task.status == Status::InProgress && task.claimed_by.is_some()))
@@ -2961,6 +2970,11 @@ impl Store {
         let holder = original.claimed_by.clone();
         let expired = lease_expired(&original, &ts);
         let own = matches!(holder.as_deref(), Some(h) if h == agent);
+        if !team::independent(&data, &original, agent, session_id) {
+            return Err(StoreError::Workflow(
+                "the candidate requires an independent tester".into(),
+            ));
+        }
         // §3.1 row 4: claiming your own live claim is a no-op — no write, updated_at untouched.
         if let Some(flow) = &original.workflow {
             let session = session_id
@@ -2972,11 +2986,6 @@ impl Store {
                 Some(session),
                 &ts,
             )?;
-            if !flow.permits(agent, original.work_type) {
-                return Err(StoreError::Workflow(
-                    "the candidate requires an independent tester".into(),
-                ));
-            }
             if own && !expired && flow.attempts.last().is_none_or(|a| a.session != session) {
                 return Err(StoreError::Workflow(
                     "previous session still holds this attempt".into(),
