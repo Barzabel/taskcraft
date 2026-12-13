@@ -32,6 +32,8 @@ To share a view on the same machine, open a project and copy the browser address
 
 Open **Команда → Сводка проекта** for pending decisions, blockers, current assignments and recent results. Click a title to open its card, or copy the summary as Markdown. In a terminal run `taskcraft-cli agent team taskcraft --brief`. MCP clients can pass `{"project":"taskcraft","brief_chars":6000}` to `team_status`. Dates on completed cards reflect their last update.
 
+Open **Команда → Статистика** to inspect busy time, handoffs, independent reviews and reported costs. `agent resume` previews interrupted work without launching anything. See the [Russian walkthrough](docs/agent-context.md#связать-задачу-с-коммитом-и-сборкой) for Git binding, build evidence, checks, metrics and recovery.
+
 On the board press **/** to open **Поиск**. Search task fields, comments, attachments, journal entries, decisions, checks and handoffs. **Исследования** also finds older research filed under general tasks. Select up to five cards across searches. Each card keeps its own query and source filter when you copy a combined Markdown brief.
 
 Use **Найти источники** on a destination card, select evidence, then **Закрепить в задаче**. Check the preview and add a note for the next worker. Each brief reads current passages from the source cards. Use **Изменить** to refine a saved query. **Команда** shows available workers and blockers. Open **История команды** in a card for handoffs and checkpoints. The board does not start model processes.
@@ -110,7 +112,12 @@ taskcraft-cli agent drain [<project>] --agent-id <id> --session-id <id>
 taskcraft-cli agent deregister [<project>] --agent-id <id> --session-id <id>
 taskcraft-cli agent list [<project>]
 taskcraft-cli agent team [<project>] [--id <task-id> | --brief [--max-chars <n>]] [--json]
-taskcraft-cli agent work [<project>] --agent <name> --session <id> <take|renew|checkpoint|handoff|release|finish> [options]
+taskcraft-cli project bind <project> --repo <git-root> [--artifact <relative-file> ...]
+taskcraft-cli project build <project> -- <program> [args...]
+taskcraft-cli project unbind <project>
+taskcraft-cli agent stats [<project>]
+taskcraft-cli agent resume [<project>] [--agent <name> --id <id> [--attempt <n> --apply]]
+taskcraft-cli agent work [<project>] --agent <name> (--session <id> | --local) <take|renew|checkpoint|usage|handoff|submit|release|finish> [options]
 taskcraft-cli journal append [<project>] <text> [--author <name>]
 taskcraft-cli journal read [<project>] [--limit <N>]
 ```
@@ -206,9 +213,11 @@ registration with `agent heartbeat`. Checkpoints record progress and what to do 
 Lease expiry permits a fresh claim. A stale attempt cannot submit a late result.
 
 An ordinary `agent work … handoff --to testing` keeps the standard queue workflow.
-In that case run tests separately and record the result with `agent work … checkpoint`
-or `agent work … finish`. To require independent verification, start a verified workflow
-before the developer claims the task. Without it, `run-check` exits before starting the command.
+A different tester runs tests separately and records the result with `agent work … checkpoint`
+or `agent work … finish`. To require an independent command result, the current developer
+can use `agent work … submit --id 1 --attempt 1 --expected OK --summary "Ready"` on a clean linked checkout.
+The tester must then use `run-check` on that exact commit and set of output files.
+The CLI checks them before and after the command. Use `workflow reject` to return an untestable candidate.
 
 MCP workers use `task_workflow {project, id, action}`. For example, the action
 `{"operation":"verify","agent":"qa","session":"qa-1","attempt":2,"revision":"abc123","check":"race test","observed":"both IDs completed","exit_code":0}`

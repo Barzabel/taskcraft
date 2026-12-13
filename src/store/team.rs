@@ -7,10 +7,22 @@ use std::collections::{BTreeMap, HashSet};
 
 mod brief;
 mod resume;
+mod stats;
+pub use stats::Usage;
 
 #[derive(Debug, Clone, Deserialize, JsonSchema, Subcommand)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 pub enum WorkAction {
+    /// Record one provider call. The event id is unique within this attempt.
+    Usage {
+        #[arg(long)]
+        id: u64,
+        #[arg(long)]
+        attempt: u64,
+        #[command(flatten)]
+        #[serde(flatten)]
+        event: Usage,
+    },
     /// Atomically take the highest-priority eligible card, or request a specific one.
     Take {
         #[arg(long)]
@@ -100,6 +112,8 @@ pub(super) struct Assignment {
     start: Option<workspace::Snapshot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     evidence: Option<workspace::Snapshot>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    usage: Vec<Usage>,
 }
 
 #[derive(Debug, Serialize)]
@@ -142,6 +156,7 @@ impl Assignment {
         });
         if with_notes {
             view["notes"] = json!(self.notes);
+            view["calls"] = json!(self.usage.len());
             view["start"] = json!(self.start);
             view["evidence"] = json!(self.evidence);
         }
@@ -439,7 +454,7 @@ impl Store {
                 ));
             }
             last.outcome = Some("requeued".into());
-            last.ended_at = Some(ts.clone());
+            last.ended_at = task.lease_until.clone().or_else(|| Some(ts.clone()));
             task.claimed_by = None;
             task.claimed_at = None;
             task.lease_until = None;
@@ -483,6 +498,18 @@ impl Store {
     ) -> Result<Option<Receipt>> {
         validate_agent(agent)?;
         validate_session_id(session)?;
+        if let WorkAction::Usage { id, attempt, event } = action {
+            return self.usage(
+                project,
+                Worker {
+                    agent: agent.into(),
+                    session: session.into(),
+                    attempt,
+                },
+                id,
+                event,
+            );
+        }
         let dir = self.project_dir(project)?;
         let snapshot = match &action {
             WorkAction::Take { .. }
@@ -560,7 +587,11 @@ impl Store {
                     return Ok(None);
                 };
                 let id = t.id;
-                expire(&mut data.work.assignments, id, &ts);
+                expire(
+                    &mut data.work.assignments,
+                    id,
+                    t.lease_until.as_deref().unwrap_or(&ts),
+                );
                 let items = data.work.assignments.entry(id).or_default();
                 let number = items.len() as u64 + 1;
                 items.push(Assignment {
@@ -575,6 +606,7 @@ impl Store {
                     ended_at: None,
                     start: snapshot,
                     evidence: None,
+                    usage: vec![],
                 });
                 let t = &mut data.tasks[idx];
                 t.status = Status::InProgress;
@@ -592,6 +624,7 @@ impl Store {
                     *context_chars,
                 )));
             }
+            WorkAction::Usage { .. } => unreachable!(),
             WorkAction::Checkpoint { id, attempt, .. }
             | WorkAction::Renew { id, attempt }
             | WorkAction::Handoff { id, attempt, .. }
@@ -627,7 +660,7 @@ impl Store {
             a.evidence = snapshot;
         }
         match action {
-            WorkAction::Take { .. } => unreachable!(),
+            WorkAction::Take { .. } | WorkAction::Usage { .. } => unreachable!(),
             WorkAction::Checkpoint { note, .. } => {
                 required(&note)?;
                 a.notes.push(note);
@@ -749,6 +782,10 @@ impl Store {
                 .filter(|a| !a.from_team)
                 .map(|a| {
                     let mut view = json!(a);
+                    view.as_object_mut()
+                        .expect("workflow attempt")
+                        .remove("usage");
+                    view["calls"] = json!(a.usage.len());
                     view.as_object_mut()
                         .expect("workflow attempt")
                         .remove("session");

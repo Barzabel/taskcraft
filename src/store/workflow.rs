@@ -33,6 +33,8 @@ pub struct Attempt {
     pub from_team: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence: Option<workspace::Snapshot>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) usage: Vec<team::Usage>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -190,6 +192,7 @@ impl Workflow {
             captured_by_cli: false,
             from_team: false,
             evidence: None,
+            usage: vec![],
             checkpoints: Vec::new(),
         });
     }
@@ -206,7 +209,7 @@ fn queue(task: &mut Task, stage: WorkType) {
 }
 
 impl Store {
-    fn validate_workflow_worker(
+    pub(super) fn validate_workflow_worker(
         &self,
         dir: &Path,
         project: &str,

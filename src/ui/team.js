@@ -29,12 +29,123 @@ window.TaskCraftTeam = function ({
   let generation = 0,
     previous = '';
   const empty = (text) => h('p', { class: 'team-empty', text });
+  const stats = $('stats'), body = $('stats-content'), update = $('stats-status');
+  let request = 0;
   function reset() {
     generation++;
+    request++;
+    if (stats.open) stats.close();
     previous = '';
     queue.replaceChildren();
     people.replaceChildren();
     note.textContent = '';
+  }
+  function evidence(snapshot, caption = 'Git') {
+    if (!snapshot) return null;
+    const build = snapshot.build_at || (!('dirty' in snapshot) && snapshot.at);
+    const state = snapshot.dirty ? 'есть изменения' : build ? 'сборка ' + fmtDateTime(build) : 'без записи о сборке';
+    return h(
+      'details', { class: 'team-evidence' },
+      h('summary', { text: caption + ' ' + snapshot.revision.slice(0, 12) + ' · ' + state }),
+      h('code', { text: snapshot.revision }),
+      build ? null : h('div', { class: 'hit-meta', text: 'Снимок от ' + fmtDateTime(snapshot.at) }),
+      snapshot.artifacts.map((file) => [
+        h('div', { text: file.file + ' · ' + file.bytes.toLocaleString('ru') + ' байт' }),
+        h('code', { text: 'SHA-256 ' + file.sha256 }),
+      ]),
+      (snapshot.missing || []).map((name) => h('div', { class: 'team-issue', text: 'Файл отсутствует · ' + name })),
+    );
+  }
+  const time = (s) => {
+    const hours = Math.floor(s / 3600), minutes = Math.floor(s % 3600 / 60);
+    return hours ? hours + ' ч ' + minutes + ' мин' : minutes ? minutes + ' мин ' + s % 60 + ' с' : s + ' с';
+  };
+  const percent = (v) => v == null ? '—' : v.toLocaleString('ru') + ' %';
+  const amount = (row) => row.cost_microusd == null ? 'Нет данных' :
+    (row.cost_microusd / 1e6).toLocaleString('ru', { maximumFractionDigits: 6 }) + ' $';
+  const hint = (text) => h('p', { class: 'metric-hint', text });
+  const tokens = (n) => n == null ? '—' : n.toLocaleString('ru');
+  function coverage(row) {
+    return 'Вызовы с ценой ' + row.priced_calls + ' из ' + row.calls + ' · с токенами ' + row.token_calls +
+      ' из ' + row.calls + ' · попытки без учёта вызовов ' + row.unmetered_attempts;
+  }
+  function statsRow(row) {
+    const value = (name, value) => h('span', {}, h('small', { text: name }), value);
+    return h(
+      'details', { class: 'metric-row' },
+      h('summary', {}, h('b', { text: row.agent }),
+        value('Занятость', time(row.busy_seconds)),
+        value('Завершено', row.completed + ' из ' + row.attempts),
+        value('Успех этапов', percent(row.success_percent)),
+        value('Учтено', amount(row))),
+      hint('В работе ' + row.active + ' · передано ' + row.handoffs + ' · возвращено в очередь ' + row.released +
+        ' · истёк срок ' + row.expired + ' · продолжено ' + row.resumed),
+      hint('Проверено своих версий ' + row.reviewed + ' · прошли ' + row.accepted +
+        ' (' + percent(row.acceptance_percent) + ') · чужих проверено ' + (row.passed + row.failed) +
+        ' · отправлено на доработку ' + row.failed),
+      hint('Входные токены ' + tokens(row.input_tokens) + ' · выходные ' + tokens(row.output_tokens) +
+        ' · неуспешные вызовы ' + row.failed_calls),
+      hint(coverage(row)),
+    );
+  }
+  async function loadStats() {
+    const stamp = ++request;
+    const project = state.project;
+    update.textContent = 'Считаем показатели…';
+    $('stats-reload').disabled = true;
+    try {
+      const data = await getJson('/api/team?project=' + encodeURIComponent(project) + '&stats=1');
+      if (stamp !== request || !stats.open || project !== state.project) return;
+      const row = data.totals;
+      const metric = (name, value, note) =>
+        h('div', {}, h('span', { text: name }), h('strong', { text: value }), h('small', { text: note }));
+      const expanded = [...body.querySelectorAll('.metric-row[open] b')].map((n) => n.textContent);
+      body.replaceChildren(
+        h('div', { class: 'metric-strip' },
+          metric('Занятость', time(row.busy_seconds), time(row.effort_seconds) + ' в сумме'),
+          metric('Завершено', row.completed, 'Попыток ' + row.attempts + ' · передач ' + row.handoffs),
+          metric('Прошли проверку', percent(row.acceptance_percent), row.accepted + ' из ' + row.reviewed + ' версий'),
+          metric('Учтено расходов', amount(row), 'С ценой ' + row.priced_calls + ' из ' + row.calls + ' вызовов')),
+        h('h3', { text: 'Исполнители' }),
+        ...(data.agents.length ? data.agents.map(statsRow) : [empty('Ещё нет попыток. Здесь появятся и отключившиеся исполнители.')]),
+        hint('Успех этапов учитывает завершения и передачи. Возвраты, истёкшие сроки и проваленные проверки снижают долю. Активные и продолженные попытки исключены.'),
+        hint('Занятость исключает пересечения по времени. Сумма включает параллельную работу.' +
+          (row.missing_time ? ' Без точного времени ' + row.missing_time + '.' : '')),
+        h('h3', { text: 'Расходы и токены' }),
+        hint('Входные токены ' + tokens(row.input_tokens) + ' · выходные ' + tokens(row.output_tokens) +
+          ' · неуспешные вызовы ' + row.failed_calls),
+        hint(coverage(row) + '. В сумме только известные цены.'),
+        h('h3', { text: 'Последние сборки' }),
+        ...(data.builds.length ? data.builds.slice().reverse().map((b) => evidence(b)) :
+          [hint('Сборок пока нет. Команда project build сохраняет версию Git и контрольные суммы файлов.')]),
+      );
+      body.querySelectorAll('.metric-row').forEach((item) => {
+        item.open = expanded.includes(item.querySelector('b').textContent);
+      });
+      update.textContent = project + ' · за всё время до ' + fmtDateTime(data.as_of);
+    } catch (e) {
+      if (stamp === request) update.textContent = 'Не удалось прочитать статистику. ' + e.message;
+    } finally {
+      if (stamp === request) $('stats-reload').disabled = false;
+    }
+  }
+  $('team-stats').onclick = () => {
+    body.replaceChildren();
+    stats.showModal();
+    loadStats();
+  };
+  $('stats-reload').onclick = loadStats;
+  $('stats-close').onclick = () => stats.close();
+  function restart(t) {
+    if (t.status !== 'in_progress' || !t.claimed_by || !t.attempt) return null;
+    const quote = (s) => "'" + s.replaceAll("'", "''") + "'";
+    const preview = 'taskcraft-cli agent resume ' + quote(state.project) + ' --agent ' + quote(t.claimed_by) + ' --id ' + t.id;
+    return h('details', { class: 'team-restart' },
+      h('summary', { text: 'Продолжить после перезапуска' }),
+      hint('На компьютере исполнителя проверьте последнюю заметку и версию проекта.'),
+      h('code', { text: preview }),
+      hint('Если прежний процесс остановлен и can_resume установлен в true, начните новую попытку с сохранённым контекстом.'),
+      h('code', { text: preview + ' --apply --attempt ' + t.attempt }));
   }
   function person(a) {
     return h(
@@ -109,6 +220,7 @@ window.TaskCraftTeam = function ({
       h('div', { class: 'hit-head' }, title, contextButton(t.id)),
       h('div', { class: 'team-reason ' + tone, text: reason }),
       t.last_note ? h('div', { class: 'hit-quote', text: t.last_note }) : null,
+      restart(t),
     );
   }
   async function refresh() {
@@ -377,6 +489,7 @@ window.TaskCraftTeam = function ({
         released: 'Возврат в очередь',
         requeued: 'Возвращено в очередь после истечения срока',
         expired: 'Истёк срок работы',
+        resumed: 'Продолжено в новой попытке',
       })[item.state];
     const content = h('div', { class: 'team-attempts' });
     const details = h(
@@ -388,7 +501,7 @@ window.TaskCraftTeam = function ({
     const header = h(
       'div',
       { class: 'team-headline' },
-      h('strong', { text: label(latest) }),
+      h('strong', { text: t.workflow ? 'До проверки · ' + label(latest) : label(latest) }),
       latest.state === 'working' || t.activity.recovery
         ? h('span', { class: 'hit-meta', text: latest.agent + ' · до ' + fmtDateTime(t.lease_until) })
         : null,
@@ -432,6 +545,8 @@ window.TaskCraftTeam = function ({
                 text: label(item) + ' · ' + fmtDateTime(item.ended_at || item.started_at),
               }),
               notes.reverse(),
+              evidence(item.evidence),
+              evidence(item.start, 'В начале'),
             );
           }),
         );
@@ -448,5 +563,5 @@ window.TaskCraftTeam = function ({
     openTeam();
     refresh();
   };
-  return { refresh, reset, publish, history };
+  return { refresh, reset, publish, history, evidence };
 };

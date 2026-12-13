@@ -594,6 +594,50 @@ fn extract_report(text: &str) -> Option<RunReport> {
     None
 }
 
+fn provider_usage(result: &serde_json::Value) -> Option<serde_json::Value> {
+    let mut usage = result
+        .get("usage")
+        .and_then(|v| v.as_object())
+        .cloned()
+        .unwrap_or_default();
+    for key in ["total_cost_usd", "cost_usd"] {
+        if let Some(cost) = result.get(key) {
+            usage.insert(key.into(), cost.clone());
+        }
+    }
+    (!usage.is_empty()).then_some(serde_json::Value::Object(usage))
+}
+
+fn usage_event(
+    index: usize,
+    usage: Option<&serde_json::Value>,
+    duration_ms: u64,
+    failed: bool,
+) -> crate::store::team::Usage {
+    let tokens = |key: &str| {
+        usage?
+            .get(key)?
+            .as_u64()
+            .filter(|n| *n <= 1_000_000_000_000)
+    };
+    let amount = |key: &str| {
+        usage?
+            .get(key)?
+            .as_f64()
+            .filter(|n| (0.0..=1_000_000.0).contains(n))
+    };
+    crate::store::team::Usage {
+        event_id: format!("runner-{}", index + 1),
+        input_tokens: tokens("input_tokens").or_else(|| tokens("prompt_tokens")),
+        output_tokens: tokens("output_tokens").or_else(|| tokens("completion_tokens")),
+        cost_microusd: amount("total_cost_usd")
+            .or_else(|| amount("cost_usd"))
+            .map(|usd| (usd * 1_000_000.0).round() as u64),
+        duration_ms: Some(duration_ms),
+        failed,
+    }
+}
+
 fn parse_qwen_output(stdout: &str, require_report: bool) -> Result<ParsedOutput, String> {
     let value: serde_json::Value = serde_json::from_str(stdout.trim())
         .map_err(|e| format!("invalid qwen JSON output: {e}"))?;
@@ -607,7 +651,7 @@ fn parse_qwen_output(stdout: &str, require_report: bool) -> Result<ParsedOutput,
         .rev()
         .find(|message| message.get("type").and_then(|v| v.as_str()) == Some("result"))
         .ok_or_else(|| "qwen output has no result message".to_string())?;
-    let usage = result.get("usage").cloned();
+    let usage = provider_usage(result);
     let is_error = result
         .get("is_error")
         .and_then(|v| v.as_bool())
@@ -703,6 +747,9 @@ fn run_attempt(
         );
         prompt.push_str(&context.text);
     }
+    if opts.verify_output.is_some() {
+        prompt.push_str("\nThe developer result will be submitted for independent review. Finish only on a clean committed checkout. Keep unrelated changes intact.\n");
+    }
     let mut command = build_qwen_command(
         opts,
         model,
@@ -730,7 +777,10 @@ fn run_attempt(
     // A final result message is authoritative even if the CLI exits non-zero
     // afterwards (for example after a denied tool call): parse it first.
     if !stdout.trim().is_empty() {
-        match parse_qwen_output(&stdout, opts.handoff_to.is_some()) {
+        match parse_qwen_output(
+            &stdout,
+            opts.handoff_to.is_some() || opts.verify_output.is_some(),
+        ) {
             Ok(ParsedOutput::Success { report, usage }) => {
                 return Ok(AttemptOutcome::Success { report, usage });
             }
@@ -831,6 +881,22 @@ fn process_task(
             }
         };
         let duration_ms = started.elapsed().as_millis() as u64;
+        let (usage, failed) = match &outcome {
+            AttemptOutcome::Success { usage, .. } => (usage, false),
+            AttemptOutcome::Rejected { usage, .. } | AttemptOutcome::Failure { usage, .. } => {
+                (usage, true)
+            }
+        };
+        store.agent_work(
+            &opts.project,
+            &opts.agent_id,
+            session_id,
+            WorkAction::Usage {
+                id: task_id,
+                attempt: task.attempt,
+                event: usage_event(index, usage.as_ref(), duration_ms, failed),
+            },
+        )?;
         match outcome {
             AttemptOutcome::Success { report, usage } => {
                 attempts.push(AttemptRecord {
@@ -1543,6 +1609,59 @@ print(json.dumps([{"type": "result", "subtype": "success", "is_error": False,
         assert!(trace.contains("\"event\":\"run_started\""), "{trace}");
         assert!(trace.contains("\"event\":\"task_completed\""), "{trace}");
         assert!(trace.contains("\"input_tokens\":10"), "{trace}");
+        let stats = store.team_stats("p").unwrap();
+        assert_eq!(stats["totals"]["input_tokens"], 10);
+        assert!(stats["totals"]["cost_microusd"].is_null());
+    }
+
+    #[test]
+    fn runner_resumes_only_named_attempt_and_preserves_earlier_notes() {
+        let (dir, store) = test_store();
+        let task = create_task(&store, Some("development"));
+        make_config(dir.path(), &["m1"], Vec::new());
+        let qwen = write_fake_qwen(dir.path());
+        write_mode(dir.path(), "success");
+        let reg = store
+            .agent_register("p", "dev", None, vec!["developer".into()], vec![], None)
+            .unwrap();
+        store.remember_local("p", &reg).unwrap();
+        let id = task.task.id;
+        store
+            .agent_work(
+                "p",
+                "dev",
+                &reg.session_id,
+                WorkAction::Take {
+                    id: Some(id),
+                    any_owner: false,
+                    lease_ttl: None,
+                    context_chars: None,
+                },
+            )
+            .unwrap();
+        store
+            .agent_work(
+                "p",
+                "dev",
+                &reg.session_id,
+                WorkAction::Checkpoint {
+                    id,
+                    attempt: 1,
+                    note: "Saved the SQL migration".into(),
+                },
+            )
+            .unwrap();
+        let mut opts = make_opts(dir.path(), qwen, id);
+        opts.resume_attempt = Some(1);
+        run(store.clone(), dir.path(), opts.clone()).unwrap();
+        assert!(run(store.clone(), dir.path(), opts).is_err());
+        let history = store.team_status("p", Some(id)).unwrap();
+        assert_eq!(
+            history["attempts"][1]["notes"][0],
+            "Saved the SQL migration"
+        );
+        assert_eq!(history["attempts"][0]["state"], "completed");
+        assert_eq!(store.team_stats("p").unwrap()["totals"]["calls"], 1);
     }
 
     #[test]
@@ -1578,6 +1697,9 @@ print(json.dumps([{"type": "result", "subtype": "success", "is_error": False,
         let trace = trace_text(dir.path());
         assert!(trace.contains("\"event\":\"fallback\""), "{trace}");
         assert!(trace.contains("\"error_class\":\"capacity\""), "{trace}");
+        let stats = store.team_stats("p").unwrap();
+        assert_eq!(stats["totals"]["calls"], 2);
+        assert_eq!(stats["totals"]["failed_calls"], 1);
     }
 
     #[test]
@@ -1721,6 +1843,27 @@ print(json.dumps([{"type": "result", "subtype": "success", "is_error": False,
             store.task_get("p", task.task.id).unwrap().task.status,
             Status::Completed
         );
+    }
+
+    #[test]
+    fn provider_prices_are_optional_and_keep_microdollars() {
+        let usage = provider_usage(
+            &serde_json::json!({"total_cost_usd":0.012345,"usage":{"prompt_tokens":12,"completion_tokens":9}}),
+        );
+        let event = usage_event(0, usage.as_ref(), 120, false);
+        assert_eq!(event.cost_microusd, Some(12345));
+        assert_eq!(
+            (event.input_tokens, event.output_tokens),
+            (Some(12), Some(9))
+        );
+        let missing = usage_event(
+            1,
+            Some(&serde_json::json!({"cost_usd":-3,"input_tokens":"unknown"})),
+            200,
+            true,
+        );
+        assert_eq!(missing.cost_microusd, None);
+        assert_eq!(missing.input_tokens, None);
     }
 
     #[test]

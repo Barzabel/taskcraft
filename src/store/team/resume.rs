@@ -252,6 +252,7 @@ impl Store {
                 ended_at: None,
                 start: snapshot,
                 evidence: None,
+                usage: vec![],
             });
             (number, ttl)
         };

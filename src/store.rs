@@ -539,6 +539,7 @@ impl Serialize for TaskView {
             for attempt in attempts {
                 if let Some(obj) = attempt.as_object_mut() {
                     obj.remove("session");
+                    obj.remove("usage");
                 }
             }
         }
@@ -3041,12 +3042,22 @@ impl Store {
             return Err(StoreError::Workflow("task has unresolved blockers".into()));
         }
         if expired {
-            team::expire(&mut data.work.assignments, id, &ts);
+            team::expire(
+                &mut data.work.assignments,
+                id,
+                original.lease_until.as_deref().unwrap_or(&ts),
+            );
         }
 
         let mut updated = original;
         updated.status = Status::InProgress;
         if let Some(flow) = &mut updated.workflow {
+            if expired {
+                flow.close(
+                    workflow::Outcome::Expired,
+                    updated.lease_until.as_deref().unwrap_or(&ts),
+                );
+            }
             flow.begin(
                 agent,
                 session_id.expect("validated workflow session"),
@@ -3103,7 +3114,11 @@ impl Store {
             return Err(StoreError::NotInProgress(id));
         }
         if force && lease_expired(&original, &now()) {
-            team::expire(&mut data.work.assignments, id, &now());
+            team::expire(
+                &mut data.work.assignments,
+                id,
+                original.lease_until.as_deref().unwrap_or(&now()),
+            );
         } else {
             team::guard(&data, id)?;
         }

@@ -78,7 +78,7 @@ def probe(exe, root):
                 "project": "lab", "agent_id": f"worker-{i}", "session_id": f"s-{i}",
                 "roles": ["analyst", "developer", "designer", "tester"],
             })
-        first = clients[0]
+        first, second = clients
         schemas = {tool["name"]: tool["inputSchema"] for tool in first.request("tools/list")["tools"]}
         assert {"query", "source", "work_type", "offset", "research"} <= schemas["task_search"]["properties"].keys()
         research = first.call_tool("task_search", {"project": "lab", "research": True})
@@ -109,6 +109,14 @@ def probe(exe, root):
         other = 1 - winner
         assert receipts[winner]["id"] == 1 and receipts[winner]["attempt"] == 1
         key = {"id": 1, "attempt": 1}
+        assert "stats" in schemas["team_status"]["properties"]
+        event = work(winner, "usage", **key, event_id="probe-1", input_tokens=24,
+                     output_tokens=7, cost_microusd=3100, duration_ms=270)
+        first.call_tool("agent_work", event)
+        first.call_tool("agent_work", event)
+        metrics = second.call_tool("team_status", {"project": "lab", "stats": True})["totals"]
+        assert metrics["calls"] == 1 and metrics["input_tokens"] == 24 and metrics["cost_microusd"] == 3100
+        assert second.call_tool_raw("team_status", {"project": "lab", "stats": True, "id": 1})["isError"]
         link = {"project": "lab", "id": 1, "add": [{"id": 3, "note": "Сверить порог", "focus": "пяти"}]}
         assert first.call_tool_raw("task_sources", link)["isError"]
         holder = {"agent": f"worker-{winner}", "session": f"s-{winner}", "attempt": 1}

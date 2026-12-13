@@ -55,6 +55,11 @@ def probe(exe, base):
     cli(*create, "Build and test", *development)
     dev = ["agent", "work", "lab", "--agent", "dev", "--session", "secret-dev"]
     cli(*dev, "take", "--id", "1")
+    usage = [*dev, "usage", "--id", "1", "--attempt", "1", "--event-id", "call-1",
+             "--cost-microusd", "2100", "--input-tokens", "160", "--output-tokens", "25"]
+    cli(*usage)
+    cli(*usage)
+    cli(*usage[:-1], "60", error="conflicting usage")
     source = repo / "input.txt"
     source.write_bytes(b"answer")
     submit = [*dev, "submit", "--id", "1", "--attempt", "1", "--summary", "Ready", "--expected", "answer"]
@@ -69,7 +74,7 @@ def probe(exe, base):
     artifact = repo / "output.bin"
     artifact.write_bytes(b"old")
     cli(*build, "pass", error="stale artifact")
-    result = json.loads(cli(*build, "from shutil import copyfile; copyfile('input.txt','output.bin')"))
+    result = json.loads(cli(*build, "from shutil import copyfile; print('building'); copyfile('input.txt','output.bin')"))
     assert result["revision"] == revision
     assert result["artifacts"][0]["sha256"] == hashlib.sha256(b"answer").hexdigest()
     cli(*submit)
@@ -82,6 +87,8 @@ def probe(exe, base):
     for who in ("dev", "alias"):
         cli(*claim, who, "--session-id", "secret-dev", error="independent tester")
     assert "secret-" not in cli(*claim, "qa", "--session-id", "secret-qa")
+    cli("agent", "work", "lab", "--agent", "qa", "--local", "usage", "--id", "1", "--attempt", "2",
+        "--event-id", "failed", "--failed", "--duration-ms", "120")
     worker = ["--agent", "qa", "--session", "secret-qa", "--attempt", "2"]
     check = ["task", "run-check", "--project", "lab", "1", *worker, "--revision", revision,
              "--", sys.executable, "-c"]
@@ -153,6 +160,20 @@ def probe(exe, base):
     cli("task", "run-check", "--project", "lab", "4", "--agent", "qa", "--session", "@local",
         "--attempt", "5", "--revision", revision, "--", sys.executable, "-c", actual)
     print("OK  tester resume, rejection, rework and successful verification")
+    stats = cli("agent", "stats", "lab")
+    assert "secret-" not in stats and "call-1" not in stats
+    stats = json.loads(stats)
+    by_agent = {a["agent"]: a for a in stats["agents"]}
+    total = stats["totals"]
+    assert total["attempts"] == 11 and total["completed"] == 3 and total["calls"] == 2, total
+    assert total["priced_calls"] == total["token_calls"] == total["failed_calls"] == 1
+    assert total["cost_microusd"] == 2100 and total["unmetered_attempts"] == 9
+    assert total["input_tokens"] == 160 and total["output_tokens"] == 25
+    assert by_agent["dev"]["acceptance_percent"] == 66.7 and by_agent["dev"]["reviewed"] == 3
+    assert by_agent["qa"]["passed"] == 2 and by_agent["qa"]["failed"] == 1
+    assert by_agent["qa"]["cost_microusd"] is None
+    assert total["busy_seconds"] <= total["effort_seconds"]
+    print("OK  no double-counted handoffs or usage, partial price coverage, developer review rate")
 
 
 if __name__ == "__main__":

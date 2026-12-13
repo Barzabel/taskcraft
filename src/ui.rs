@@ -970,7 +970,16 @@ fn route(req: &Request, store: &Store) -> Vec<u8> {
         else {
             return json_response(400, &error_body("invalid brief_chars"));
         };
+        let stats = query_param(&req.query, "stats");
         return match query_param(&req.query, "project") {
+            Some(project)
+                if stats.as_deref() == Some("1") && id.is_none() && brief_chars.is_none() =>
+            {
+                process_json(store.team_stats(&project))
+            }
+            Some(_) if stats.is_some() => {
+                json_response(400, &error_body("use stats=1 without id or brief_chars"))
+            }
             Some(project) => process_json(store.team_view(&project, id, brief_chars)),
             None => json_response(400, &error_body("missing query parameter: project")),
         };

@@ -121,6 +121,8 @@ enum ProjectCmd {
 
 #[derive(Subcommand)]
 enum AgentCmd {
+    /// Per-agent time, verification outcomes, token usage and covered cost as JSON.
+    Stats { project: Option<String> },
     /// Preview interrupted work or explicitly resume one locally registered attempt.
     Resume {
         project: Option<String>,
@@ -1143,6 +1145,7 @@ fn resolve_command_project(
         },
         Command::Agent { cmd } => match cmd {
             AgentCmd::Team { project, .. }
+            | AgentCmd::Stats { project }
             | AgentCmd::Resume { project, .. }
             | AgentCmd::Work { project, .. }
             | AgentCmd::Register { project, .. }
@@ -1943,6 +1946,12 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
             },
         },
         Command::Agent { cmd } => match cmd {
+            AgentCmd::Stats { project } => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&store.team_stats(&project.unwrap())?)?
+                );
+            }
             AgentCmd::Team {
                 project,
                 id,

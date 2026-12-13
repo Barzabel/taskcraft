@@ -165,7 +165,7 @@ impl Snapshot {
     pub fn short(&self) -> String {
         let mut text = format!(
             "Git {}{}",
-            &self.revision.chars().take(12).collect::<String>(),
+            self.revision.chars().take(12).collect::<String>(),
             if self.dirty {
                 " · есть изменения"
             } else {
@@ -315,10 +315,17 @@ impl Store {
             ));
         }
         let stamps = binding.stamps()?;
-        let status = Command::new(&command[0])
+        let mut child = Command::new(&command[0])
             .args(&command[1..])
             .current_dir(&binding.root)
-            .status()?;
+            .stdout(std::process::Stdio::piped())
+            .spawn()?;
+        // Keep stdout machine-readable even for verbose builds.
+        let mut log = child.stdout.take().expect("piped build output");
+        let copied = std::io::copy(&mut log, &mut std::io::stderr());
+        drop(log);
+        let status = child.wait()?;
+        copied?;
         if !status.success() {
             return Err(error("build command failed, no build recorded"));
         }
