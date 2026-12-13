@@ -36,6 +36,11 @@ from pathlib import Path
 
 DEFAULT_EXE = str(Path(__file__).resolve().parent.parent / "target" / "release" / "taskcraft-cli.exe")
 EXPECTED_TOOLS = {
+    "agent_work",
+    "team_status",
+    "task_search",
+    "task_context",
+    "task_sources",
     "task_workflow",
     "project_list",
     "project_create",

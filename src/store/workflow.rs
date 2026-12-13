@@ -377,6 +377,7 @@ impl Store {
                         if passed {
                             queue(task, WorkType::Acceptance);
                             task.status = Status::Completed;
+                            super::clear_claim_if_finished(task);
                             completed_now = true;
                         } else {
                             flow.candidate = None;
@@ -400,7 +401,7 @@ impl Store {
         } else {
             None
         };
-        write_json_atomic(&dir, "tasks.json", &data)?;
+        super::project_work::save(&dir, &mut data)?;
         let view = self.view(&data, &result);
         if let Some(next_id) = spawned {
             drop(lock);

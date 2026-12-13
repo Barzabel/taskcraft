@@ -327,7 +327,7 @@ def main():
         check("8 колонок-статусов в HTML", all(label in html for label in LABELS))
         check("drawer показывает ревьюера (#85)", "ревьюер: ' + t.reviewer" in html)
         check("HTML #76: graphite contrast, responsive shell и claim отдельно от owner",
-              "--text-3: #65707A;" in html and "width: 440px;" in html
+              "--text-3: #65707A;" in html and "width: min(520px, 100%);" in html
               and "grid-template-columns: auto minmax(0, 1fr) auto;" in html
               and "class: 'card-claim'" in html and "text: 'взято агентом'" in html
               and "text: 'claim: ' + t.claimed_by" in html
@@ -335,8 +335,8 @@ def main():
               and ".card:focus-within" in html)
         check("HTML: «Ответ исполнителя» ровно один раз (drawer, не карточка)",
               html.count("Ответ исполнителя") == 1)
-        check("HTML: кнопка «Новая таска» и метка «запись: человек» (§8.1)",
-              "Новая таска" in html and "запись: человек" in html)
+        check("HTML: кнопка «Новая задача» и метка «запись: человек» (§8.1)",
+              "Новая задача" in html and "запись: человек" in html)
         check("HTML: без вводящего в заблуждение «read-only» (AC17)",
               "read-only" not in html)
         check("HTML: форма создания — dialog + поля + .form-error (§8.2)",

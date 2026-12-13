@@ -1,0 +1,937 @@
+//! Session-bound work on ordinary tasks. The task, lease and handoff log change in one save.
+use super::*;
+use clap::Subcommand;
+use schemars::JsonSchema;
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, HashSet};
+
+#[derive(Debug, Clone, Deserialize, JsonSchema, Subcommand)]
+#[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
+pub enum WorkAction {
+    /// Atomically take the highest-priority eligible card, or request a specific one.
+    Take {
+        #[arg(long)]
+        id: Option<u64>,
+        /// Allow taking cards assigned to other agents.
+        #[arg(long)]
+        #[serde(default)]
+        any_owner: bool,
+        #[arg(long)]
+        lease_ttl: Option<u64>,
+        /// Include a Markdown context brief in this receipt (500..24000 characters).
+        #[arg(long)]
+        context_chars: Option<usize>,
+    },
+    /// Save a durable progress note and renew the task lease.
+    Checkpoint {
+        #[arg(long)]
+        id: u64,
+        #[arg(long)]
+        attempt: u64,
+        #[arg(long)]
+        note: String,
+    },
+    /// Renew the current attempt's task lease (registration heartbeat is separate).
+    Renew {
+        #[arg(long)]
+        id: u64,
+        #[arg(long)]
+        attempt: u64,
+    },
+    /// Send work to the next role with the findings and a specific next step.
+    Handoff {
+        #[arg(long)]
+        id: u64,
+        #[arg(long)]
+        attempt: u64,
+        /// analysis, design, development, testing or coordination.
+        #[arg(long)]
+        to: String,
+        #[arg(long)]
+        summary: String,
+    },
+    /// Commit the final result and complete the card. Human acceptance is separate.
+    Finish {
+        #[arg(long)]
+        id: u64,
+        #[arg(long)]
+        attempt: u64,
+        #[arg(long)]
+        result: String,
+    },
+    /// Return the task to the same queue with a reason for the next worker.
+    Release {
+        #[arg(long)]
+        id: u64,
+        #[arg(long)]
+        attempt: u64,
+        #[arg(long)]
+        reason: String,
+    },
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(super) struct Assignment {
+    number: u64,
+    agent: String,
+    session: String,
+    work_type: WorkType,
+    started_at: String,
+    ttl: u64,
+    notes: Vec<String>,
+    outcome: Option<String>,
+    ended_at: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Receipt {
+    pub id: u64,
+    pub attempt: u64,
+    pub subject: String,
+    pub status: Status,
+    pub work_type: WorkType,
+    pub lease_until: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context: Option<knowledge::Context>,
+}
+
+pub(super) type History = BTreeMap<u64, Vec<Assignment>>;
+
+impl Assignment {
+    // Never serialize the raw assignment outside the on-disk project file.
+    fn public_view(&self, task: &Task, ts: &str, with_notes: bool) -> Value {
+        let to = self.outcome.as_deref().and_then(|v| v.strip_prefix("→ "));
+        let state = match self.outcome.as_deref() {
+            Some(_) if to.is_some() => "handoff",
+            Some(value) => value,
+            None if lease_expired(task, ts) => "expired",
+            None => "working",
+        };
+        let mut view = json!({
+            "attempt": self.number, "agent": self.agent, "work_type": self.work_type,
+            "started_at": self.started_at, "ended_at": self.ended_at, "state": state,
+            "to": to, "note_count": self.notes.len(),
+        });
+        if with_notes {
+            view["notes"] = json!(self.notes);
+        }
+        view
+    }
+
+    fn is_current(&self, t: &Task, agent: &str, session: &str, attempt: u64, ts: &str) -> bool {
+        self.number == attempt
+            && self.agent == agent
+            && self.session == session
+            && self.outcome.is_none()
+            && self.work_type == t.work_type
+            && t.workflow.is_none()
+            && t.status == Status::InProgress
+            && t.claimed_by.as_deref() == Some(agent)
+            && !lease_expired(t, ts)
+    }
+}
+
+pub(super) fn board_activity(data: &TasksFile, t: &Task, ts: &str) -> Option<Value> {
+    let history = data.work.assignments.get(&t.id);
+    let last = history.and_then(|items| items.last());
+    let book = data.work.sources.get(&t.id);
+    if last.is_none() && book.is_none() {
+        return None;
+    }
+    Some(json!({
+        "latest": last.map(|a| a.public_view(t, ts, false)),
+        "managed": last.is_some_and(|a| a.outcome.is_none()),
+        "last_note": history.and_then(|items| last_note(items)),
+        "source_revision": book.map(|b| b.revision),
+        "source_ids": book.into_iter().flat_map(|b| b.items.iter().map(|item| item.id)).collect::<Vec<_>>(),
+    }))
+}
+
+fn last_note(items: &[Assignment]) -> Option<String> {
+    items.iter().rev().find_map(|a| {
+        a.notes
+            .last()
+            .map(|n| format!("{} · {}", a.agent, knowledge::shorten(n, 240)))
+    })
+}
+
+fn conflict(message: &str) -> StoreError {
+    StoreError::Workflow(message.into())
+}
+
+pub(super) fn guard(data: &TasksFile, id: u64) -> Result<()> {
+    if data
+        .work
+        .assignments
+        .get(&id)
+        .and_then(|a| a.last())
+        .is_some_and(|a| a.outcome.is_none())
+    {
+        return Err(conflict(
+            "session-bound task: use agent_work with the current attempt or take it again after expiry",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn expire(history: &mut History, id: u64, ts: &str) {
+    if let Some(last) = history
+        .get_mut(&id)
+        .and_then(|v| v.last_mut())
+        .filter(|a| a.outcome.is_none())
+    {
+        last.ended_at = Some(ts.into());
+        last.outcome = Some("expired".into());
+    }
+}
+
+pub(super) fn evidence(
+    history: &History,
+    id: u64,
+    mut add: impl FnMut(&'static str, String, String),
+) {
+    if let Some(items) = history.get(&id) {
+        for a in items.iter().rev() {
+            let name = format!(
+                "№{} · {} · {} · {}",
+                a.number,
+                a.agent,
+                a.work_type,
+                a.ended_at.as_ref().unwrap_or(&a.started_at)
+            );
+            for (i, note) in a.notes.iter().rev().enumerate() {
+                let (source, kind) = match (i, a.outcome.as_deref()) {
+                    (0, Some(to)) if to.starts_with('→') => ("handoff", to),
+                    (0, Some("released")) => ("progress", "возврат в очередь"),
+                    _ => ("progress", "заметка"),
+                };
+                add(source, format!("{name} · {kind}"), note.clone());
+            }
+        }
+    }
+}
+
+fn compatible(t: &Task, a: &AgentRegistration) -> bool {
+    a.roles
+        .iter()
+        .any(|r| allowed_claimant_roles(t.work_type).contains(&r.as_str()))
+}
+
+fn receipt(task: &Task, attempt: u64) -> Receipt {
+    Receipt {
+        id: task.id,
+        attempt,
+        subject: task.subject.clone(),
+        status: task.status,
+        work_type: task.work_type,
+        lease_until: task.lease_until.clone(),
+        context: None,
+    }
+}
+
+pub fn target(to: &str) -> Result<WorkType> {
+    let next = WorkType::parse(to)?;
+    if matches!(next, WorkType::Acceptance | WorkType::General) {
+        return Err(conflict(
+            "handoff requires analysis, design, development, testing or coordination",
+        ));
+    }
+    Ok(next)
+}
+
+fn required(s: &str) -> Result<()> {
+    if s.trim().is_empty() {
+        return Err(conflict(
+            "provide a non-empty result, checkpoint or handoff note",
+        ));
+    }
+    Ok(())
+}
+
+impl Store {
+    /// Edits to the inputs of a managed task use the same fence as its output.
+    pub(super) fn check_source_writer(
+        &self,
+        dir: &Path,
+        data: &TasksFile,
+        t: &Task,
+        worker: Option<&Worker>,
+    ) -> Result<()> {
+        let Some(w) = worker else {
+            return guard(data, t.id);
+        };
+        let agents = self.load_agents(dir, &data.project)?;
+        let reg = &agents.agents[Self::agent_session_index(&agents, &w.agent, &w.session)?];
+        let ts = now();
+        if registration_expired(reg, &ts)
+            || !compatible(t, reg)
+            || !data
+                .work
+                .assignments
+                .get(&t.id)
+                .and_then(|v| v.last())
+                .is_some_and(|a| a.is_current(t, &w.agent, &w.session, w.attempt, &ts))
+        {
+            return Err(conflict("stale or expired work attempt"));
+        }
+        Ok(())
+    }
+
+    /// Publish or reroute only unclaimed cards. Compare the routing fields the human saw
+    /// so a stale drawer cannot undo another person's assignment or a worker's handoff.
+    pub fn queue_for_team(
+        &self,
+        project: &str,
+        id: u64,
+        request: QueueRequest,
+    ) -> Result<TaskView> {
+        let next = WorkType::parse(&request.work_type)?;
+        if next == WorkType::Acceptance {
+            return Err(conflict("Приёмку выполняет человек"));
+        }
+        let dir = self.project_dir(project)?;
+        let _lock = acquire_lock(&dir)?;
+        let mut data = self.load_tasks(&dir, project)?;
+        let task = data
+            .tasks
+            .iter_mut()
+            .find(|t| t.id == id && t.status != Status::Deleted)
+            .ok_or_else(|| StoreError::TaskNotFound(id, project.into()))?;
+        if task.claimed_by.is_some()
+            || task.workflow.is_some()
+            || !matches!(
+                task.status,
+                Status::Backlog | Status::Refinement | Status::Pending
+            )
+            || task.status != request.previous_status
+            || task.work_type != request.previous_type
+            || task.owner != request.previous_owner
+        {
+            return Err(conflict(
+                "Задача изменилась. Откройте её заново и проверьте назначение.",
+            ));
+        }
+        task.work_type = next;
+        task.owner = request
+            .owner
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        self.validate_task_owner(&dir, project, task)?;
+        task.status = Status::Pending;
+        task.updated_at = now();
+        project_work::save(&dir, &mut data)?;
+        Ok(self.view(&data, data.tasks.iter().find(|t| t.id == id).unwrap()))
+    }
+
+    pub fn agent_work(
+        &self,
+        project: &str,
+        agent: &str,
+        session: &str,
+        action: WorkAction,
+    ) -> Result<Option<Receipt>> {
+        self.work_excluding(project, agent, session, action, &HashSet::new())
+    }
+
+    pub fn work_excluding(
+        &self,
+        project: &str,
+        agent: &str,
+        session: &str,
+        action: WorkAction,
+        skip: &HashSet<u64>,
+    ) -> Result<Option<Receipt>> {
+        validate_agent(agent)?;
+        validate_session_id(session)?;
+        let dir = self.project_dir(project)?;
+        let lock = acquire_lock(&dir)?;
+        let mut data = self.load_tasks(&dir, project)?;
+        let agents = self.load_agents(&dir, project)?;
+        let reg = &agents.agents[Self::agent_session_index(&agents, agent, session)?];
+        let ts = now();
+        if registration_expired(reg, &ts) {
+            return Err(StoreError::AgentSessionExpired(agent.into()));
+        }
+        let (id, attempt) = match &action {
+            WorkAction::Take {
+                id,
+                lease_ttl,
+                any_owner,
+                context_chars,
+            } => {
+                if reg.state != AgentState::Active {
+                    return Err(StoreError::AgentSessionDraining(agent.into()));
+                }
+                let ttl = validate_lease_ttl(lease_ttl.unwrap_or(DEFAULT_LEASE_TTL_SECS))?;
+                if let Some(size) = context_chars {
+                    knowledge::check_budget(*size)?;
+                }
+                let pick = data
+                    .tasks
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, t)| {
+                        id.is_none_or(|n| n == t.id)
+                            && !skip.contains(&t.id)
+                            && !t
+                                .recurring_from
+                                .is_some_and(|parent| skip.contains(&parent))
+                            && t.workflow.is_none()
+                            && compatible(t, reg)
+                            && eligible_without_role(&data, t, agent, !any_owner, &ts)
+                    })
+                    .min_by_key(|(_, t)| (priority_rank(t.priority), t.id));
+                let Some((idx, t)) = pick else {
+                    if let Some(id) = id {
+                        let t = data
+                            .tasks
+                            .iter()
+                            .find(|t| t.id == *id && t.status != Status::Deleted)
+                            .ok_or_else(|| StoreError::TaskNotFound(*id, project.into()))?;
+                        if t.workflow.is_some() {
+                            return Err(conflict(
+                                "verified task: use task_claim and task_workflow",
+                            ));
+                        }
+                        if let Some(a) = data.work.assignments.get(id).and_then(|v| v.last())
+                            && a.is_current(t, agent, session, a.number, &ts)
+                            && compatible(t, reg)
+                        {
+                            drop(lock);
+                            return Ok(Some(self.pickup(&data, t, a.number, *context_chars)));
+                        }
+                        validate_typed_claimant(t, &agents, agent, Some(session), &ts)?;
+                        return Err(conflict(
+                            "task unavailable: check owner, status, blockers and lease in team_status",
+                        ));
+                    }
+                    return Ok(None);
+                };
+                let id = t.id;
+                expire(&mut data.work.assignments, id, &ts);
+                let items = data.work.assignments.entry(id).or_default();
+                let number = items.len() as u64 + 1;
+                items.push(Assignment {
+                    number,
+                    agent: agent.into(),
+                    session: session.into(),
+                    work_type: t.work_type,
+                    started_at: ts.clone(),
+                    ttl,
+                    notes: vec![],
+                    outcome: None,
+                    ended_at: None,
+                });
+                let t = &mut data.tasks[idx];
+                t.status = Status::InProgress;
+                t.claimed_by = Some(agent.into());
+                t.claimed_at = Some(ts.clone());
+                t.lease_until = lease_until_from(&ts, ttl);
+                t.updated_at = ts;
+                project_work::save(&dir, &mut data)?;
+                // Read optional comments, attachments and documents outside the writer lock.
+                drop(lock);
+                return Ok(Some(self.pickup(
+                    &data,
+                    &data.tasks[idx],
+                    number,
+                    *context_chars,
+                )));
+            }
+            WorkAction::Checkpoint { id, attempt, .. }
+            | WorkAction::Renew { id, attempt }
+            | WorkAction::Handoff { id, attempt, .. }
+            | WorkAction::Finish { id, attempt, .. }
+            | WorkAction::Release { id, attempt, .. } => (*id, *attempt),
+        };
+        let idx = data
+            .tasks
+            .iter()
+            .position(|t| t.id == id)
+            .ok_or_else(|| StoreError::TaskNotFound(id, project.into()))?;
+        let t = &data.tasks[idx];
+        let a = data
+            .work
+            .assignments
+            .get_mut(&id)
+            .and_then(|items| items.last_mut())
+            .filter(|a| a.is_current(t, agent, session, attempt, &ts))
+            .ok_or_else(|| conflict("stale or expired work attempt"))?;
+        if !matches!(action, WorkAction::Release { .. }) && !compatible(t, reg) {
+            return Err(conflict("the registered role no longer matches this task"));
+        }
+        if matches!(
+            action,
+            WorkAction::Handoff { .. } | WorkAction::Finish { .. }
+        ) && !blockers_done(&data.tasks, t)
+        {
+            return Err(conflict("task dependencies have reopened"));
+        }
+        let t = &mut data.tasks[idx];
+        match action {
+            WorkAction::Take { .. } => unreachable!(),
+            WorkAction::Checkpoint { note, .. } => {
+                required(&note)?;
+                a.notes.push(note);
+            }
+            WorkAction::Renew { .. } => {}
+            WorkAction::Handoff { to, summary, .. } => {
+                required(&summary)?;
+                t.work_type = target(&to)?;
+                t.owner = None;
+                t.status = Status::Pending;
+                a.outcome = Some(format!("→ {to}"));
+                a.notes.push(summary);
+            }
+            WorkAction::Finish { result, .. } => {
+                required(&result)?;
+                t.status = Status::Completed;
+                t.result = result;
+                a.outcome = Some("completed".into());
+            }
+            WorkAction::Release { reason, .. } => {
+                required(&reason)?;
+                t.status = Status::Pending;
+                a.outcome = Some("released".into());
+                a.notes.push(reason);
+            }
+        }
+        t.updated_at = ts.clone();
+        if a.outcome.is_some() {
+            a.ended_at = Some(ts.clone());
+            t.claimed_by = None;
+            t.claimed_at = None;
+            t.lease_until = None;
+            clear_claim_if_finished(t);
+        } else {
+            t.lease_until = lease_until_from(&ts, a.ttl);
+        }
+        let response = receipt(t, attempt);
+        let repeat = t.repeat;
+        let next = if t.status == Status::Completed {
+            spawn_next_instance(&mut data, idx, &ts)
+        } else {
+            None
+        };
+        project_work::save(&dir, &mut data)?;
+        drop(lock);
+        if let Some(next) = next {
+            self.journal_append(project, &recurring_journal_entry(repeat, id, next), None)?;
+        }
+        Ok(Some(response))
+    }
+
+    fn pickup(&self, data: &TasksFile, task: &Task, attempt: u64, chars: Option<usize>) -> Receipt {
+        let mut result = receipt(task, attempt);
+        result.context =
+            chars.map(|budget| self.context_for_cards(data, &[(task, Default::default())], budget));
+        result
+    }
+
+    /// Fetch either a single task's assignment history or the compact project queue.
+    pub fn team_status(&self, project: &str, id: Option<u64>) -> Result<Value> {
+        let dir = self.project_dir(project)?;
+        let data = self.load_tasks(&dir, project)?;
+        let ts = now();
+        if let Some(id) = id {
+            let task = data
+                .tasks
+                .iter()
+                .find(|t| t.id == id && t.status != Status::Deleted)
+                .ok_or_else(|| StoreError::TaskNotFound(id, project.into()))?;
+            let attempts: Vec<_> = data
+                .work
+                .assignments
+                .get(&id)
+                .into_iter()
+                .flatten()
+                .rev()
+                .map(|item| item.public_view(task, &ts, true))
+                .collect();
+            return Ok(json!({"project":project, "id":id, "attempts":attempts}));
+        }
+        let agents = self.load_agents(&dir, project)?;
+        let roster: Vec<_> = agents
+            .agents
+            .iter()
+            .map(|a| {
+                json!({"agent":a.agent_id,"roles":a.roles,"capabilities":a.capabilities,
+                "state":if registration_expired(a,&ts){"expired"}else{a.state.as_str()},
+                "last_seen_at":a.last_seen_at,"expires_at":a.registration_expires_at})
+            })
+            .collect();
+        let mut tasks: Vec<_> = data
+            .tasks
+            .iter()
+            .filter(|t| {
+                matches!(
+                    t.status,
+                    Status::Pending
+                        | Status::InProgress
+                        | Status::Blocked
+                        | Status::Review
+                        | Status::Testing
+                )
+            })
+            .collect();
+        tasks.sort_by_key(|t| (priority_rank(t.priority), t.id));
+        let queue: Vec<_> = tasks
+            .into_iter()
+            .map(|t| queue_entry(&data, &agents, t, &ts))
+            .collect();
+        Ok(json!({"project":project,"agents":roster,"queue":queue}))
+    }
+}
+
+fn queue_entry(data: &TasksFile, agents: &AgentsFile, t: &Task, ts: &str) -> Value {
+    let blockers: Vec<_> = t
+        .blocked_by
+        .iter()
+        .filter(|id| !resolved(&data.tasks, **id))
+        .collect();
+    let available: Vec<_> = agents
+        .agents
+        .iter()
+        .filter(|a| {
+            !registration_expired(a, ts)
+                && a.state == AgentState::Active
+                && compatible(t, a)
+                && eligible_without_role(data, t, &a.agent_id, true, ts)
+        })
+        .map(|a| &a.agent_id)
+        .collect();
+    let history = data.work.assignments.get(&t.id);
+    let last = history.and_then(|items| items.last());
+    let offline = last.filter(|a| a.outcome.is_none()).is_some_and(|a| {
+        !agents.agents.iter().any(|reg| {
+            reg.agent_id == a.agent
+                && reg.session_id == a.session
+                && !registration_expired(reg, ts)
+                && compatible(t, reg)
+        })
+    });
+    let active = t.claimed_by.is_some() && !lease_expired(t, ts);
+    let reason = match t.status {
+        Status::Review | Status::Testing => "manual",
+        Status::Blocked => "blocked",
+        Status::InProgress if t.claimed_by.is_none() => "manual",
+        _ if active && offline => "disconnected",
+        _ if active => "working",
+        _ if !blockers.is_empty() => "dependencies",
+        _ if t.work_type == WorkType::Acceptance => "human",
+        _ if t.claimed_by.is_some() => "expired",
+        _ if available.is_empty() => "unstaffed",
+        _ => "ready",
+    };
+    let note = history.and_then(|items| last_note(items));
+    json!({
+        "id":t.id, "subject":t.subject, "work_type":t.work_type, "status":t.status,
+        "owner":t.owner, "claimed_by":t.claimed_by, "lease_until":t.lease_until,
+        "verified":t.workflow.is_some(), "reason":reason, "blockers":blockers, "available":available,
+        "attempt":last.map(|a|a.number), "last_note":note
+    })
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QueueRequest {
+    pub previous_status: Status,
+    pub previous_type: WorkType,
+    pub previous_owner: Option<String>,
+    pub work_type: String,
+    pub owner: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use WorkAction::*;
+    fn setup() -> (tempfile::TempDir, Store) {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::new(root.path());
+        store.project_create("p").unwrap();
+        store
+            .agent_register("p", "a", Some("s"), vec!["analyst".into()], vec![], None)
+            .unwrap();
+        store
+            .task_create_with_work_type(
+                "p",
+                "Research",
+                "",
+                None,
+                None,
+                Some("a".into()),
+                None,
+                Some("analysis"),
+            )
+            .unwrap();
+        (root, store)
+    }
+
+    fn take() -> WorkAction {
+        Take {
+            id: Some(1),
+            any_owner: false,
+            lease_ttl: Some(90),
+            context_chars: None,
+        }
+    }
+    fn finish(attempt: u64) -> WorkAction {
+        Finish {
+            id: 1,
+            attempt,
+            result: "evidence".into(),
+        }
+    }
+
+    #[test]
+    fn public_history_has_notes_without_sessions_and_never_resurfaces_deleted_tasks() {
+        let (_root, store) = setup();
+        let act = |action| store.agent_work("p", "a", "s", action).unwrap();
+        let history = || store.team_status("p", Some(1));
+        let activity = || store.board_snapshot("p").unwrap()["activity"]["1"].clone();
+        assert!(activity().is_null());
+        assert_eq!(history().unwrap()["attempts"], json!([]));
+        act(take());
+        act(Checkpoint {
+            id: 1,
+            attempt: 1,
+            note: "Согласован тариф".into(),
+        });
+        assert_eq!(activity()["managed"], true);
+        assert_eq!(activity()["latest"]["note_count"], 1);
+        act(Release {
+            id: 1,
+            attempt: 1,
+            reason: "Ожидаем данные".into(),
+        });
+        act(take());
+        act(Handoff {
+            id: 1,
+            attempt: 2,
+            to: "development".into(),
+            summary: "Реализовать тариф".into(),
+        });
+        let doc = history().unwrap();
+        let list = doc["attempts"].as_array().unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0]["state"], "handoff");
+        assert_eq!(list[0]["to"], "development");
+        assert_eq!(list[1]["state"], "released");
+        assert_eq!(
+            list[1]["notes"],
+            json!(["Согласован тариф", "Ожидаем данные"])
+        );
+        let snapshot = activity();
+        assert_eq!(snapshot["managed"], false);
+        assert_eq!(snapshot["latest"]["attempt"], 2);
+        assert!(snapshot["latest"].get("notes").is_none());
+        for value in [snapshot, doc] {
+            assert!(!value.to_string().contains("session"));
+        }
+        store
+            .task_update("p", 1, None, None, None, Some("deleted"), None, None, None)
+            .unwrap();
+        assert!(activity().is_null());
+        assert!(history().is_err());
+    }
+
+    #[test]
+    fn pickup_includes_fresh_bounded_context_only_on_request() {
+        let (root, s) = setup();
+        let act = |action| s.agent_work("p", "a", "s", action);
+        let request = |chars| {
+            serde_json::from_value::<WorkAction>(json!({
+                "operation":"take", "id":1, "context_chars":chars,
+            }))
+            .unwrap()
+        };
+        let path = root.path().join("p/tasks.json");
+        let pending = fs::read(&path).unwrap();
+        for size in [0, 499, 24001] {
+            assert!(act(request(size)).is_err());
+            assert_eq!(fs::read(&path).unwrap(), pending);
+        }
+        let pickup = act(request(800)).unwrap().unwrap();
+        let value = json!(pickup);
+        assert_eq!(
+            value["context"],
+            json!(s.task_context("p", 1, Some(800)).unwrap())
+        );
+        assert_eq!(value["attempt"], 1);
+        assert!(
+            value["context"]["text"]
+                .as_str()
+                .unwrap()
+                .contains("in_progress")
+        );
+        act(Checkpoint {
+            id: 1,
+            attempt: 1,
+            note: "Сверен договор".into(),
+        })
+        .unwrap();
+        let running = fs::read(&path).unwrap();
+        let same = json!(act(request(500)).unwrap().unwrap());
+        assert_eq!(same["attempt"], 1);
+        assert!(same["context"]["chars"].as_u64().unwrap() <= 500);
+        assert!(
+            same["context"]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Сверен договор")
+        );
+        assert!(
+            json!(act(take()).unwrap().unwrap())
+                .get("context")
+                .is_none()
+        );
+        assert_eq!(fs::read(&path).unwrap(), running);
+    }
+
+    #[test]
+    fn expiration_and_same_session_reclaim_fence_old_writers() {
+        let (root, s) = setup();
+        let act = |cmd| s.agent_work("p", "a", "s", cmd);
+        assert_eq!(act(take()).unwrap().unwrap().attempt, 1);
+        assert_eq!(act(take()).unwrap().unwrap().attempt, 1);
+        act(Checkpoint {
+            id: 1,
+            attempt: 1,
+            note: "first step".into(),
+        })
+        .unwrap();
+        let dir = root.path().join("p");
+        let mut data = s.load_tasks(&dir, "p").unwrap();
+        data.tasks[0].lease_until = Some("2001-01-01T00:00:00Z".into());
+        project_work::save(&dir, &mut data).unwrap();
+        assert_eq!(
+            s.team_status("p", None).unwrap()["queue"][0]["reason"],
+            "expired"
+        );
+        assert_eq!(
+            s.team_status("p", Some(1)).unwrap()["attempts"][0]["state"],
+            "expired"
+        );
+        assert!(act(finish(1)).is_err());
+        assert_eq!(act(take()).unwrap().unwrap().attempt, 2);
+        let before = fs::read(dir.join("tasks.json")).unwrap();
+        for stale in [
+            finish(1),
+            Renew { id: 1, attempt: 1 },
+            Release {
+                id: 1,
+                attempt: 1,
+                reason: "late".into(),
+            },
+        ] {
+            assert!(act(stale).is_err());
+        }
+        assert!(
+            act(Handoff {
+                id: 1,
+                attempt: 2,
+                to: "acceptance".into(),
+                summary: "done".into()
+            })
+            .is_err()
+        );
+        assert!(s.task_heartbeat("p", 1, "a").is_err());
+        assert!(s.task_release("p", 1, "a", false).is_err());
+        assert!(s.task_review_request("p", 1, "a").is_err());
+        assert!(s.task_set_status("p", 1, "completed", None).is_err());
+        assert_eq!(fs::read(dir.join("tasks.json")).unwrap(), before);
+        act(finish(2)).unwrap();
+        assert!(
+            s.task_context("p", 1, None)
+                .unwrap()
+                .text
+                .contains("first step")
+        );
+        assert!(!s.task_get("p", 1).unwrap().task.human_accepted);
+    }
+
+    #[test]
+    fn role_owner_and_session_checked_even_on_retry() {
+        let (_root, s) = setup();
+        s.agent_register("p", "b", Some("b1"), vec!["analyst".into()], vec![], None)
+            .unwrap();
+        assert!(s.agent_work("p", "b", "b1", take()).is_err());
+        assert!(s.agent_work("p", "a", "stale", take()).is_err());
+        s.agent_work("p", "a", "s", take()).unwrap();
+        s.agent_deregister("p", "a", "s").unwrap();
+        s.agent_register("p", "a", Some("s2"), vec!["analyst".into()], vec![], None)
+            .unwrap();
+        assert!(s.agent_work("p", "a", "s", finish(1)).is_err());
+        assert!(s.agent_work("p", "a", "s2", finish(1)).is_err());
+        assert!(s.agent_work("p", "a", "s2", take()).is_err());
+        assert_eq!(
+            s.team_status("p", None).unwrap()["queue"][0]["reason"],
+            "disconnected"
+        );
+    }
+
+    #[test]
+    fn queue_rejects_stale_drawer_and_unregistered_owner() {
+        let (_root, s) = setup();
+        let change = |owner| QueueRequest {
+            previous_status: Status::Pending,
+            previous_type: WorkType::Analysis,
+            previous_owner: Some("a".into()),
+            work_type: "design".into(),
+            owner,
+        };
+        assert!(s.queue_for_team("p", 1, change(Some("a".into()))).is_err());
+        assert!(
+            s.queue_for_team("p", 1, change(Some("other".into())))
+                .is_err()
+        );
+        s.queue_for_team("p", 1, change(None)).unwrap();
+        assert!(s.queue_for_team("p", 1, change(None)).is_err());
+        assert_eq!(
+            s.team_status("p", None).unwrap()["queue"][0]["reason"],
+            "unstaffed"
+        );
+        assert!(s.agent_work("p", "a", "s", take()).is_err());
+    }
+
+    #[test]
+    fn recurring_follow_up_is_fresh_and_not_picked_in_same_run() {
+        let (_root, s) = setup();
+        s.task_set_repeat("p", 1, Some(Repeat::parse_interval("7d").unwrap()))
+            .unwrap();
+        s.agent_work("p", "a", "s", take()).unwrap();
+        s.agent_work("p", "a", "s", finish(1)).unwrap();
+        let next = Take {
+            id: None,
+            any_owner: false,
+            lease_ttl: None,
+            context_chars: None,
+        };
+        assert!(
+            s.work_excluding("p", "a", "s", next.clone(), &HashSet::from([1]))
+                .unwrap()
+                .is_none()
+        );
+        let fresh = s.agent_work("p", "a", "s", next).unwrap().unwrap();
+        assert_eq!((fresh.id, fresh.attempt), (2, 1));
+        assert_eq!(s.task_get("p", 2).unwrap().task.recurring_from, Some(1));
+        assert_eq!(s.journal_read("p", None).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn manually_started_task_does_not_hide_runnable_work() {
+        let (_root, s) = setup();
+        s.task_set_status("p", 1, "in_progress", None).unwrap();
+        s.task_create("p", "ready", "", None, None, None, None)
+            .unwrap();
+        assert_eq!(
+            s.task_next("p", "a", None, true).unwrap().unwrap().task.id,
+            2
+        );
+        assert_eq!(
+            s.team_status("p", None).unwrap()["queue"][0]["reason"],
+            "manual"
+        );
+    }
+}

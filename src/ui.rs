@@ -60,11 +60,15 @@ struct ProjectWithCount {
 /// Run the board server until Ctrl+C. Prints the URL on start.
 pub async fn serve(store: Store, port: u16) -> anyhow::Result<()> {
     let listener = TcpListener::bind(("127.0.0.1", port)).await?;
+    let monitor = tokio::spawn(crate::store::pr_watch::monitor(store.clone()));
+    let processes = tokio::spawn(crate::store::project_work::scheduler(store.clone()));
     println!("taskcraft ui: http://127.0.0.1:{port}/");
     println!("{START_HINT}");
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {
+                monitor.abort();
+                processes.abort();
                 eprintln!("taskcraft ui: stopped");
                 return Ok(());
             }
@@ -372,6 +376,11 @@ struct ProjectEditPayload {
 }
 
 enum WriteRoute<'a> {
+    // Read-only POST for five separately focused, potentially long Unicode queries.
+    Context,
+    Processes,
+    Queue(&'a str),
+    Sources(&'a str),
     Create,
     ProjectCreate,
     ProjectEdit,
@@ -384,10 +393,17 @@ enum WriteRoute<'a> {
     Comment(&'a str),
     /// #85: review stage transitions (request/approve/return).
     Review(&'a str),
+    PrWatch(&'a str),
 }
 
 /// Human write routes (§11, §5.3, #2); anything else is not a write route.
 fn write_route_for(path: &str) -> Option<WriteRoute<'_>> {
+    if path == "/api/context" {
+        return Some(WriteRoute::Context);
+    }
+    if path == "/api/processes" {
+        return Some(WriteRoute::Processes);
+    }
     if path == "/api/projects" {
         return Some(WriteRoute::ProjectCreate);
     }
@@ -401,6 +417,8 @@ fn write_route_for(path: &str) -> Option<WriteRoute<'_>> {
     if parts.next() == Some("") && parts.next() == Some("api") && parts.next() == Some("tasks") {
         if let (Some(id), Some(action), None) = (parts.next(), parts.next(), parts.next()) {
             return match action {
+                "queue" => Some(WriteRoute::Queue(id)),
+                "sources" => Some(WriteRoute::Sources(id)),
                 "workflow" => Some(WriteRoute::Workflow(id)),
                 "transfer" => Some(WriteRoute::Transfer(id)),
                 "accept" => Some(WriteRoute::Accept(id)),
@@ -408,6 +426,7 @@ fn write_route_for(path: &str) -> Option<WriteRoute<'_>> {
                 "edit" => Some(WriteRoute::Edit(id)),
                 "comments" => Some(WriteRoute::Comment(id)),
                 "review" => Some(WriteRoute::Review(id)),
+                "pr-watch" => Some(WriteRoute::PrWatch(id)),
                 _ => None,
             };
         }
@@ -657,6 +676,23 @@ fn handle_review(req: &Request, store: &Store, id: u64) -> Vec<u8> {
     }
 }
 
+fn handle_pr_watch(req: &Request, store: &Store, id: &str) -> Vec<u8> {
+    let Ok(id) = id.parse::<u64>() else {
+        return json_response(400, &error_body("invalid task id"));
+    };
+    let Some(project) = query_param(&req.query, "project") else {
+        return json_response(400, &error_body("missing query parameter: project"));
+    };
+    let command = match serde_json::from_slice(&req.body) {
+        Ok(value) => value,
+        Err(e) => return json_response(400, &error_body(&e.to_string())),
+    };
+    match store.edit_pr_watch(&project, id, command) {
+        Ok(view) => task_json_response(&view),
+        Err(e) => json_response(error_status(&e), &error_body(&e.to_string())),
+    }
+}
+
 fn handle_edit(req: &Request, store: &Store, id: u64) -> Vec<u8> {
     let Some(project) = query_param(&req.query, "project") else {
         return json_response(400, &error_body("missing query parameter: project"));
@@ -862,10 +898,20 @@ fn route(req: &Request, store: &Store) -> Vec<u8> {
                 return denied;
             }
             return match wr {
+                WriteRoute::Context => match serde_json::from_slice(&req.body) {
+                    Ok(query) => {
+                        process_json(store.collect_context(query).map(|v| serde_json::json!(v)))
+                    }
+                    Err(e) => json_response(400, &error_body(&e.to_string())),
+                },
+                WriteRoute::Processes => process_response(req, store, true),
+                WriteRoute::Queue(id) => handle_queue(req, store, id),
+                WriteRoute::Sources(id) => handle_sources(req, store, id),
                 WriteRoute::Create => handle_create(req, store),
                 WriteRoute::ProjectCreate => handle_project_create(req, store),
                 WriteRoute::ProjectEdit => handle_project_edit(req, store),
                 WriteRoute::Workflow(id) => handle_start_workflow(req, store, id),
+                WriteRoute::PrWatch(id) => handle_pr_watch(req, store, id),
                 WriteRoute::Transfer(id) => match id.parse::<u64>() {
                     Ok(n) => handle_transfer(req, store, n),
                     Err(_) => json_response(400, &error_body(&format!("invalid task id: '{id}'"))),
@@ -905,6 +951,42 @@ fn route(req: &Request, store: &Store) -> Vec<u8> {
             &error_body("method not allowed: only GET is supported"),
         );
     }
+    if req.path == "/api/processes" {
+        return process_response(req, store, false);
+    }
+    if req.path == "/api/decisions" {
+        return process_json(store.decisions_inbox());
+    }
+    if req.path == "/api/team" {
+        let Ok(id) = query_param(&req.query, "id")
+            .map(|s| s.parse::<u64>())
+            .transpose()
+        else {
+            return json_response(400, &error_body("invalid id"));
+        };
+        return match query_param(&req.query, "project") {
+            Some(project) => process_json(store.team_status(&project, id)),
+            None => json_response(400, &error_body("missing query parameter: project")),
+        };
+    }
+    if matches!(
+        req.path.as_str(),
+        "/api/search" | "/api/context" | "/api/sources" | "/api/source-preview"
+    ) {
+        return knowledge_response(req, store);
+    }
+    if req.path == "/project-work.js" {
+        return js_response(include_bytes!("ui/project-work.js"));
+    }
+    if req.path == "/knowledge.js" {
+        return js_response(include_bytes!("ui/knowledge.js"));
+    }
+    if req.path == "/sources.js" {
+        return js_response(include_bytes!("ui/sources.js"));
+    }
+    if req.path == "/team.js" {
+        return js_response(include_bytes!("ui/team.js"));
+    }
     // GET /api/tasks/{id}/comments (§5.3) — path-parameter route, checked before the
     // exact-path table below.
     if let Some(id) = comments_id_from_path(&req.path) {
@@ -927,6 +1009,9 @@ fn route(req: &Request, store: &Store) -> Vec<u8> {
         "/api/project" => handle_project_get(req, store),
         "/api/tasks" => match query_param(&req.query, "project") {
             None => json_response(400, &error_body("missing query parameter: project")),
+            Some(project) if query_param(&req.query, "attention").as_deref() == Some("1") => {
+                process_json(store.board_snapshot(&project))
+            }
             Some(project) => match tasks_payload(store, &project) {
                 Ok(body) => json_response(200, &body),
                 Err((status, msg)) => json_response(status, &error_body(&msg)),
@@ -934,6 +1019,135 @@ fn route(req: &Request, store: &Store) -> Vec<u8> {
         },
         _ => json_response(404, &error_body("not found")),
     }
+}
+
+fn process_json(result: Result<serde_json::Value, StoreError>) -> Vec<u8> {
+    match result {
+        Ok(v) => json_response(200, &serde_json::to_vec(&v).expect("json value")),
+        Err(e) => json_response(error_status(&e), &error_body(&e.to_string())),
+    }
+}
+fn process_response(req: &Request, store: &Store, write: bool) -> Vec<u8> {
+    let Some(project) = query_param(&req.query, "project") else {
+        return json_response(400, &error_body("missing project"));
+    };
+    if !write {
+        return process_json(store.process_overview(&project));
+    }
+    match serde_json::from_slice(&req.body) {
+        Ok(action) => process_json(store.process_action(&project, action)),
+        Err(e) => json_response(400, &error_body(&e.to_string())),
+    }
+}
+fn handle_queue(req: &Request, store: &Store, id: &str) -> Vec<u8> {
+    let (Some(project), Ok(id)) = (query_param(&req.query, "project"), id.parse::<u64>()) else {
+        return json_response(400, &error_body("missing project or invalid task id"));
+    };
+    let payload = match serde_json::from_slice(&req.body) {
+        Ok(p) => p,
+        Err(e) => return json_response(400, &error_body(&e.to_string())),
+    };
+    match store.queue_for_team(&project, id, payload) {
+        Ok(task) => task_json_response(&task),
+        Err(e) => json_response(error_status(&e), &error_body(&e.to_string())),
+    }
+}
+
+fn handle_sources(req: &Request, store: &Store, id: &str) -> Vec<u8> {
+    let (Some(project), Ok(id)) = (query_param(&req.query, "project"), id.parse::<u64>()) else {
+        return json_response(400, &error_body("missing project or invalid task id"));
+    };
+    match serde_json::from_slice(&req.body) {
+        Ok(edit) => process_json(
+            store
+                .task_sources(&project, id, edit, None)
+                .map(|v| serde_json::json!(v)),
+        ),
+        Err(e) => json_response(400, &error_body(&e.to_string())),
+    }
+}
+
+fn knowledge_response(req: &Request, store: &Store) -> Vec<u8> {
+    let param = |name| query_param(&req.query, name);
+    let Some(project) = param("project") else {
+        return json_response(400, &error_body("missing query parameter: project"));
+    };
+    let number = |name| {
+        param(name)
+            .map(|s| s.parse::<usize>())
+            .transpose()
+            .map_err(|_| StoreError::InvalidQuery(format!("invalid {name}")))
+    };
+    process_json((|| {
+        if matches!(
+            req.path.as_str(),
+            "/api/context" | "/api/sources" | "/api/source-preview"
+        ) {
+            let id = param("id")
+                .and_then(|n| n.parse().ok())
+                .ok_or_else(|| StoreError::InvalidQuery("invalid id".into()))?;
+            if req.path == "/api/sources" {
+                return Ok(serde_json::json!(store.task_sources(
+                    &project,
+                    id,
+                    Default::default(),
+                    None
+                )?));
+            }
+            if req.path == "/api/source-preview" {
+                let link = crate::store::knowledge::SourceInput {
+                    id,
+                    source: param("source"),
+                    focus: param("focus").unwrap_or_default(),
+                    note: String::new(),
+                };
+                return Ok(serde_json::json!(store.source_preview(&project, link)?));
+            }
+            let include = param("include")
+                .filter(|s| !s.is_empty())
+                .map(|s| {
+                    s.split(',')
+                        .map(str::parse::<u64>)
+                        .collect::<Result<Vec<_>, _>>()
+                })
+                .transpose()
+                .map_err(|_| StoreError::InvalidQuery("invalid include".into()))?
+                .unwrap_or_default();
+            let brief = store.focused_context(
+                &project,
+                id,
+                number("max_chars")?,
+                param("focus").as_deref(),
+                &include,
+            )?;
+            return Ok(serde_json::json!(brief));
+        }
+        let filters = crate::store::knowledge::SearchOptions {
+            status: param("status"),
+            research: param("research")
+                .map(|s| s.parse::<bool>())
+                .transpose()
+                .map_err(|_| StoreError::InvalidQuery("research: true / false".into()))?
+                .unwrap_or(false),
+            work_type: param("work_type"),
+            owner: param("owner"),
+            priority: param("priority"),
+            source: param("source"),
+            limit: number("limit")?,
+            offset: number("offset")?,
+        };
+        Ok(serde_json::json!(store.task_search(
+            &project,
+            &param("q").unwrap_or_default(),
+            &filters
+        )?))
+    })())
+}
+
+fn js_response(body: &[u8]) -> Vec<u8> {
+    let mut response=format!("HTTP/1.1 200 OK\r\nContent-Type: text/javascript; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",body.len()).into_bytes();
+    response.extend_from_slice(body);
+    response
 }
 
 async fn handle_conn(stream: TcpStream, store: Store, port: u16) -> anyhow::Result<()> {
@@ -1012,10 +1226,226 @@ mod tests {
     }
 
     #[test]
+    fn knowledge_routes_validate_parameters_and_queue_writes() {
+        let (_dir, s) = write_store();
+        s.task_create("p", "Metrics", "Budget", Some("backlog"), None, None, None)
+            .unwrap();
+        let get = |url, q| resp_parts(&route(&req("GET", url, q), &s));
+        assert_eq!(
+            get("/api/search", "project=p&q=budget").2["hits"][0]["id"],
+            1
+        );
+        assert_eq!(get("/api/search", "project=p&q=test&limit=oops").0, 400);
+        assert_eq!(get("/api/search", "project=p&research=oops").0, 400);
+        assert_eq!(get("/api/search", "project=p&research=true").2["total"], 0);
+        assert_eq!(get("/api/search", "project=p&q=test&offset=-1").0, 400);
+        assert_eq!(get("/api/context", "project=p&id=1&max_chars=10").0, 400);
+        assert_eq!(get("/api/context", "project=p&id=1&include=2").0, 404);
+        assert_eq!(get("/api/context", "project=p&id=1&include=bad").0, 400);
+        assert_eq!(get("/api/context", "project=p&id=1").2["id"], 1);
+        let payload = serde_json::json!({"work_type":"analysis","previous_type":"general","previous_status":"backlog"});
+        let mut bad = post_json("/api/tasks/1/queue", "project=p", payload.clone());
+        bad.headers
+            .push(("origin".into(), "https://example.org".into()));
+        assert_eq!(resp_parts(&route(&bad, &s)).0, 403);
+        assert_eq!(
+            s.task_get("p", 1).unwrap().task.status,
+            crate::store::Status::Backlog
+        );
+        let post = post_json("/api/tasks/1/queue", "project=p", payload);
+        assert_eq!(resp_parts(&route(&post, &s)).2["work_type"], "analysis");
+        assert_eq!(get("/api/search", "project=p&research=true").2["total"], 1);
+        assert_eq!(resp_parts(&route(&post, &s)).0, 409);
+        assert_eq!(
+            get("/api/team", "project=p").2["queue"][0]["reason"],
+            "unstaffed"
+        );
+    }
+
+    #[test]
+    fn combined_brief_keeps_each_query_inside_one_budget_without_writing() {
+        let (root, s) = write_store();
+        for (i, word) in ["цена", "ставка"].iter().enumerate() {
+            s.task_create(
+                "p",
+                word,
+                &"основной текст ".repeat(600),
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            s.comment_add(
+                "p",
+                i as u64 + 1,
+                "Нина",
+                "analyst",
+                &format!("{} {word} проверена", "архив ".repeat(600)),
+            )
+            .unwrap();
+            s.comment_add("p", i as u64 + 1, "Нина", "analyst", &"другое ".repeat(700))
+                .unwrap();
+        }
+        let path = root.path().join("p/tasks.json");
+        let before = std::fs::read(&path).unwrap();
+        let request = |picks| {
+            post_json(
+                "/api/context",
+                "",
+                serde_json::json!({
+                    "project":"p","id":1,"picks":picks,"max_chars":1000
+                }),
+            )
+        };
+        let body = request(serde_json::json!([
+            {"id":1,"source":"comment","focus":"цена"},{"id":2,"focus":"ставка"}
+        ]));
+        let (status, _, doc) = resp_parts(&route(&body, &s));
+        assert_eq!(status, 200);
+        assert_eq!(doc["ids"], serde_json::json!([1, 2]));
+        let text = doc["text"].as_str().unwrap();
+        assert!(
+            text.contains("цена проверена") && text.contains("ставка проверена"),
+            "{text}"
+        );
+        assert!(text.chars().count() <= 1000);
+        let mut bad = body;
+        bad.headers
+            .push(("origin".into(), "https://example.org".into()));
+        assert_eq!(resp_parts(&route(&bad, &s)).0, 403);
+        for picks in [
+            serde_json::json!([{"id":1,"source":"other"}]),
+            serde_json::json!([{"id":1},{"id":1}]),
+            serde_json::json!([{"id":2,"focus":"\""}]),
+        ] {
+            assert_eq!(resp_parts(&route(&request(picks), &s)).0, 400);
+        }
+        assert_eq!(std::fs::read(path).unwrap(), before);
+    }
+
+    #[test]
+    fn preview_and_saved_source_follow_the_same_filter_and_latest_text() {
+        let (_dir, s) = write_store();
+        s.task_create("p", "Main", "", None, None, None, None)
+            .unwrap();
+        s.task_create("p", "Evidence", "Тариф старый", None, None, None, None)
+            .unwrap();
+        s.comment_add("p", 2, "Анна", "analyst", "Тариф новый")
+            .unwrap();
+        let preview = |extra: &str| {
+            resp_parts(&route(
+                &req(
+                    "GET",
+                    "/api/source-preview",
+                    &format!("project=p&id=2&{extra}"),
+                ),
+                &s,
+            ))
+        };
+        assert_eq!(preview("source=unknown").0, 400);
+        assert_eq!(preview("focus=%22").0, 400);
+        let (status, _, body) = preview("source=comment&focus=Тариф");
+        assert_eq!(status, 200);
+        assert_eq!(body["passage"]["text"], "Тариф новый");
+        assert!(body["warnings"].as_array().unwrap().is_empty());
+        assert_eq!(
+            s.task_sources("p", 1, Default::default(), None)
+                .unwrap()
+                .revision,
+            0
+        );
+        let edit = |source| {
+            resp_parts(&route(
+                &post_json(
+                    "/api/tasks/1/sources",
+                    "project=p",
+                    serde_json::json!({"add":[{"id":2,"focus":"Тариф","source":source}]}),
+                ),
+                &s,
+            ))
+        };
+        assert_eq!(edit("unknown").0, 400);
+        assert_eq!(edit("comment").0, 200);
+        s.comment_add("p", 2, "Анна", "analyst", "Тариф подтверждён")
+            .unwrap();
+        let context = s.task_context("p", 1, None).unwrap();
+        assert!(context.text.contains("Тариф подтверждён"));
+        assert!(!context.text.contains("Тариф старый"));
+        let empty = preview("source=comment&focus=missing").2;
+        assert!(empty["passage"].is_null() && !empty["warnings"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn saved_sources_require_local_json_and_guard_stale_removal() {
+        let (_dir, s) = write_store();
+        for subject in ["Main", "Evidence"] {
+            s.task_create("p", subject, "", None, None, None, None)
+                .unwrap();
+        }
+        let payload = serde_json::json!({"add":[{"id":2,"note":"Read first"}]});
+        let request = |body| post_json("/api/tasks/1/sources", "project=p", body);
+        let mut bad = request(payload.clone());
+        bad.headers
+            .push(("origin".into(), "https://example.org".into()));
+        assert_eq!(resp_parts(&route(&bad, &s)).0, 403);
+        let list = || resp_parts(&route(&req("GET", "/api/sources", "project=p&id=1"), &s)).2;
+        assert_eq!(list()["revision"], 0);
+        assert_eq!(resp_parts(&route(&request(payload), &s)).0, 200);
+        assert_eq!(list()["items"][0]["note"], "Read first");
+        let remove = |revision| {
+            resp_parts(&route(
+                &request(serde_json::json!({"remove":[2],"revision":revision})),
+                &s,
+            ))
+            .0
+        };
+        assert_eq!(remove(0), 409);
+        assert_eq!(list()["revision"], 1);
+        assert_eq!(remove(1), 200);
+        assert_eq!(list()["items"], serde_json::json!([]));
+    }
+
+    #[test]
     fn index_html_has_no_external_urls() {
         assert!(!INDEX_HTML.contains("http://"));
         assert!(!INDEX_HTML.contains("https://"));
         assert!(!INDEX_HTML.contains("//cdn."));
+    }
+
+    #[test]
+    fn pr_watch_route_validates_and_preserves_task_stage() {
+        let (_dir, store) = write_store();
+        store
+            .task_create("p", "PR", "", Some("review"), None, None, None)
+            .unwrap();
+        let post = |body| {
+            resp_parts(&route(
+                &post_json("/api/tasks/1/pr-watch", "project=p", body),
+                &store,
+            ))
+        };
+        let valid = serde_json::json!({"action":"schedule","url":"https://github.com/acme/demo/pull/42","minutes":2});
+        for (key, value) in [
+            ("minutes", serde_json::json!(0)),
+            (
+                "url",
+                serde_json::json!("https://example.com/acme/demo/pull/42"),
+            ),
+            ("extra", serde_json::json!(true)),
+        ] {
+            let mut bad = valid.clone();
+            bad[key] = value;
+            assert_eq!(post(bad).0, 400);
+        }
+        let (code, _, v) = post(valid.clone());
+        assert_eq!(code, 200);
+        assert_eq!(v["status"], "review");
+        assert_eq!(post(valid).0, 409);
+        let (code, _, stopped) =
+            post(serde_json::json!({"action":"stop","version":v["pr_watch"]["version"]}));
+        assert_eq!(code, 200);
+        assert!(stopped["pr_watch"]["next_at"].is_null());
     }
 
     #[test]
@@ -2139,7 +2569,7 @@ mod tests {
     #[test]
     fn index_html_has_create_form_and_mode_label() {
         // §8.1: entry point + mode label; misleading «read-only» is gone
-        assert!(INDEX_HTML.contains("Новая таска"), "create button missing");
+        assert!(INDEX_HTML.contains("Новая задача"), "create button missing");
         assert!(INDEX_HTML.contains("запись: человек"), "mode label missing");
         assert!(
             INDEX_HTML.contains(
@@ -2154,7 +2584,7 @@ mod tests {
             "misleading read-only left"
         );
         assert!(
-            INDEX_HTML.contains("Сначала создайте проект через CLI/MCP"),
+            INDEX_HTML.contains("Сначала создайте проект"),
             "disabled title missing"
         );
         // §8.2: form dialog contract
@@ -2174,7 +2604,7 @@ mod tests {
         }
         assert!(INDEX_HTML.contains("Заполните название"));
         assert!(
-            INDEX_HTML.contains("<option value=\"medium\" selected>medium</option>"),
+            INDEX_HTML.contains("<option value=\"medium\" selected>Средний</option>"),
             "priority default medium missing"
         );
         // §8.2 CSS verbatim
@@ -2624,7 +3054,13 @@ mod tests {
     #[test]
     fn index_html_has_design_polish_contract() {
         assert!(INDEX_HTML.contains("--text-3: #65707A;"));
-        assert!(INDEX_HTML.contains("width: 440px;"));
+        assert!(INDEX_HTML.contains("width: min(520px, 100%);"));
+        for id in ["stage-nav", "stage-select", "show-empty", "done-progress"] {
+            assert!(
+                INDEX_HTML.contains(&format!("id=\"{id}\"")),
+                "missing #{id}"
+            );
+        }
         assert!(INDEX_HTML.contains("grid-template-columns: auto minmax(0, 1fr) auto;"));
         assert!(INDEX_HTML.contains("class: 'card-claim'"));
         assert!(INDEX_HTML.contains("text: 'взято агентом'"));

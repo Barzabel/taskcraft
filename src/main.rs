@@ -46,6 +46,10 @@ struct Cli {
     #[arg(long, global = true, env = "TASKCRAFT_DATA_DIR")]
     data_dir: Option<PathBuf>,
 
+    /// Read Markdown references like docs/plan.md for one project (PROJECT=DIRECTORY).
+    #[arg(long, global = true, env = "TASKCRAFT_PROJECT_DOCS")]
+    project_docs: Option<String>,
+
     /// Model/provider registry (default: ~/.taskcraft/models.json).
     #[arg(long, global = true, env = "TASKCRAFT_MODELS")]
     model_config: Option<PathBuf>,
@@ -101,6 +105,23 @@ enum ProjectCmd {
 
 #[derive(Subcommand)]
 enum AgentCmd {
+    /// Inspect project staffing, queues and blockers as JSON.
+    Team {
+        project: Option<String>,
+        /// Show this task's attempts, checkpoints and handoffs instead of the queue.
+        #[arg(long)]
+        id: Option<u64>,
+    },
+    /// Session-bound atomic task pickup, progress, handoff and completion.
+    Work {
+        project: Option<String>,
+        #[arg(long)]
+        agent: String,
+        #[arg(long)]
+        session: String,
+        #[command(subcommand)]
+        action: store::team::WorkAction,
+    },
     /// Create or idempotently refresh a registration session.
     Register {
         project: Option<String>,
@@ -176,9 +197,15 @@ enum AgentCmd {
         /// Print resolved chain and command without registering or running
         #[arg(long)]
         dry_run: bool,
-        /// Only take tasks with owner=null or owner == agent_id
+        /// Only take tasks with owner=null or owner == agent_id (now the default).
         #[arg(long)]
         require_owner: bool,
+        /// Allow taking work assigned to another owner (previous runner default).
+        #[arg(long, conflicts_with = "require_owner")]
+        any_owner: bool,
+        /// On success hand off to this work type instead of completing the task.
+        #[arg(long)]
+        handoff_to: Option<String>,
         /// Task lease in seconds (default 600)
         #[arg(long)]
         lease_ttl: Option<u64>,
@@ -211,6 +238,64 @@ enum ModelCmd {
 
 #[derive(Subcommand)]
 enum TaskCmd {
+    /// Find evidence across cards, discussions, attachments and decisions. Use "*" for filters only.
+    Search {
+        project: Option<String>,
+        #[arg(required_unless_present = "project")]
+        query: Option<String>,
+        #[command(flatten)]
+        filters: store::knowledge::SearchOptions,
+        #[arg(long)]
+        json: bool,
+    },
+    /// List or edit persistent references. A task may have up to five source cards.
+    Sources {
+        project: Option<String>,
+        #[arg(required_unless_present = "project")]
+        id: Option<u64>,
+        /// Attach these task ids (comma-separated).
+        #[arg(long, value_delimiter = ',')]
+        add: Vec<u64>,
+        /// Detach these references without editing the source tasks.
+        #[arg(long, value_delimiter = ',')]
+        remove: Vec<u64>,
+        /// Preserve a search filter, e.g. comment, decision, attachment or document.
+        #[arg(long, requires = "add")]
+        source: Option<String>,
+        #[arg(long, requires = "add")]
+        focus: Option<String>,
+        #[arg(long, requires = "add")]
+        note: Option<String>,
+        /// Only save if the source list still has this revision.
+        #[arg(long)]
+        revision: Option<u64>,
+        /// Supply all three worker fields to edit a task held by agent_work.
+        #[arg(long, requires_all = ["session","attempt"])]
+        agent: Option<String>,
+        #[arg(long, requires = "agent")]
+        session: Option<String>,
+        #[arg(long, requires = "agent")]
+        attempt: Option<u64>,
+    },
+    /// Collect a bounded Markdown brief with dependency results and source references.
+    Context {
+        project: Option<String>,
+        #[arg(required_unless_present = "project")]
+        id: Option<u64>,
+        #[arg(long)]
+        max_chars: Option<usize>,
+        /// Move excerpts around these search words to the front of the brief.
+        #[arg(long)]
+        focus: Option<String>,
+        /// Also gather these task ids in one brief, comma-separated (up to five total).
+        #[arg(long, value_delimiter = ',')]
+        include: Vec<u64>,
+        /// Select and focus a card, e.g. --pick 77/document=handoff_total_ms. Repeat per card.
+        #[arg(long = "pick", value_name = "ID[/SOURCE]=QUERY")]
+        picks: Vec<store::knowledge::ContextPick>,
+        #[arg(long)]
+        json: bool,
+    },
     /// Execute a local check and record stdout and exit status on the testing attempt.
     RunCheck {
         #[arg(long)]
@@ -918,10 +1003,15 @@ fn parse_omitted_id(value: String) -> anyhow::Result<u64> {
 fn normalize_omitted_project_args(command: &mut Command) -> anyhow::Result<()> {
     match command {
         Command::Task { cmd } => match cmd {
+            TaskCmd::Search { project, query, .. } => {
+                shift_project_value(project, query, "QUERY", Ok)
+            }
             TaskCmd::Create {
                 project, subject, ..
             } => shift_project_value(project, subject, "SUBJECT", Ok),
-            TaskCmd::Update { project, id, .. }
+            TaskCmd::Context { project, id, .. }
+            | TaskCmd::Sources { project, id, .. }
+            | TaskCmd::Update { project, id, .. }
             | TaskCmd::Get { project, id }
             | TaskCmd::Attach { project, id, .. }
             | TaskCmd::Review { project, id, .. }
@@ -976,7 +1066,10 @@ fn resolve_command_project(
     normalize_omitted_project_args(command)?;
     let project = match command {
         Command::Task { cmd } => match cmd {
-            TaskCmd::RunCheck { project, .. }
+            TaskCmd::Search { project, .. }
+            | TaskCmd::Context { project, .. }
+            | TaskCmd::Sources { project, .. }
+            | TaskCmd::RunCheck { project, .. }
             | TaskCmd::Workflow { project, .. }
             | TaskCmd::Create { project, .. }
             | TaskCmd::Update { project, .. }
@@ -1001,7 +1094,9 @@ fn resolve_command_project(
             },
         },
         Command::Agent { cmd } => match cmd {
-            AgentCmd::Register { project, .. }
+            AgentCmd::Team { project, .. }
+            | AgentCmd::Work { project, .. }
+            | AgentCmd::Register { project, .. }
             | AgentCmd::Heartbeat { project, .. }
             | AgentCmd::Drain { project, .. }
             | AgentCmd::Deregister { project, .. }
@@ -1018,9 +1113,7 @@ fn resolve_command_project(
     resolve_project_arg(project, data_dir, data_dir_explicit, cwd)
 }
 
-fn load_model_config(
-    explicit: Option<&Path>,
-) -> anyhow::Result<(PathBuf, models::ModelConfig)> {
+fn load_model_config(explicit: Option<&Path>) -> anyhow::Result<(PathBuf, models::ModelConfig)> {
     let path = models::resolve_config_path(explicit)?;
     let config = models::ModelConfig::load(&path)?;
     Ok((path, config))
@@ -1088,11 +1181,7 @@ fn print_model_list(path: &Path, config: &models::ModelConfig, json: bool) {
     println!("  {}", format_role_policy("defaults", &config.defaults));
 }
 
-fn print_model_resolve(
-    config: &models::ModelConfig,
-    role: &str,
-    json: bool,
-) -> anyhow::Result<()> {
+fn print_model_resolve(config: &models::ModelConfig, role: &str, json: bool) -> anyhow::Result<()> {
     let chain = config.resolve(role)?;
     if json {
         println!("{}", serde_json::to_string_pretty(&chain)?);
@@ -1173,7 +1262,10 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
     };
     resolve_command_project(&mut cli.command, &mut data_dir, data_dir_explicit, &cwd)?;
     let model_config = cli.model_config.clone();
-    let store = Store::new(data_dir.clone());
+    let mut store = Store::new(data_dir.clone());
+    if let Some(binding) = cli.project_docs {
+        store.bind_docs(&binding, &cwd)?;
+    }
     match cli.command {
         Command::Mcp => mcp::serve_stdio(store).await?,
         Command::Ui { port } => ui::serve(store, port.unwrap_or(ui::DEFAULT_PORT)).await?,
@@ -1351,6 +1443,93 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
                         &views
                     )
                 );
+            }
+            TaskCmd::Search {
+                project,
+                query,
+                filters,
+                json,
+            } => {
+                let page = store.task_search(&project.unwrap(), &query.unwrap(), &filters)?;
+                println!(
+                    "{}",
+                    if json {
+                        serde_json::to_string(&page)?
+                    } else {
+                        page.render()
+                    }
+                );
+            }
+            TaskCmd::Sources {
+                project,
+                id,
+                add,
+                remove,
+                source,
+                focus,
+                note,
+                revision,
+                agent,
+                session,
+                attempt,
+            } => {
+                use store::knowledge::{SourceEdit, SourceInput};
+                let worker = agent.map(|agent| store::Worker {
+                    agent,
+                    session: session.unwrap(),
+                    attempt: attempt.unwrap(),
+                });
+                let add = add
+                    .into_iter()
+                    .map(|id| SourceInput {
+                        id,
+                        source: source.clone(),
+                        focus: focus.clone().unwrap_or_default(),
+                        note: note.clone().unwrap_or_default(),
+                    })
+                    .collect();
+                let sources = store.task_sources(
+                    &project.unwrap(),
+                    id.unwrap(),
+                    SourceEdit {
+                        add,
+                        remove,
+                        revision,
+                    },
+                    worker.as_ref(),
+                )?;
+                println!("{}", serde_json::to_string(&sources)?);
+            }
+            TaskCmd::Context {
+                project,
+                id,
+                max_chars,
+                focus,
+                include,
+                picks,
+                json,
+            } => {
+                let context = store.collect_context(store::knowledge::ContextRequest {
+                    project: project.unwrap(),
+                    id: id.unwrap(),
+                    max_chars,
+                    focus,
+                    include,
+                    picks,
+                })?;
+                if json {
+                    println!("{}", serde_json::to_string(&context)?);
+                } else {
+                    println!("{}", context.text);
+                    if context.truncated {
+                        eprintln!(
+                            "Контекст сокращён. Увеличьте --max-chars или откройте исходную задачу."
+                        );
+                    }
+                    for warning in context.warnings {
+                        eprintln!("! {warning}");
+                    }
+                }
             }
             TaskCmd::Get { project, id } => {
                 print_task_full(
@@ -1672,6 +1851,19 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
             },
         },
         Command::Agent { cmd } => match cmd {
+            AgentCmd::Team { project, id } => println!(
+                "{}",
+                serde_json::to_string_pretty(&store.team_status(&project.unwrap(), id)?)?
+            ),
+            AgentCmd::Work {
+                project,
+                agent,
+                session,
+                action,
+            } => {
+                let receipt = store.agent_work(&project.unwrap(), &agent, &session, action)?;
+                println!("{}", serde_json::to_string(&receipt)?);
+            }
             AgentCmd::Register {
                 project,
                 agent_id,
@@ -1760,6 +1952,8 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
                 once,
                 dry_run,
                 require_owner,
+                any_owner,
+                handoff_to,
                 lease_ttl,
                 registration_ttl,
             } => {
@@ -1779,7 +1973,8 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
                     workdir: workdir.unwrap_or_else(|| cwd.to_path_buf()),
                     once,
                     dry_run,
-                    require_owner,
+                    require_owner: require_owner || !any_owner,
+                    handoff_to,
                     lease_ttl: lease_ttl.unwrap_or(runner::DEFAULT_LEASE_TTL_SECS),
                     registration_ttl: registration_ttl
                         .unwrap_or(runner::DEFAULT_REGISTRATION_TTL_SECS),
@@ -1871,6 +2066,7 @@ mod tests {
                 lease_until: None,
                 repeat: None,
                 recurring_from: None,
+                pr_watch: None,
                 blocked_by: vec![],
                 created_at: "2026-11-29T12:00:00Z".into(),
                 updated_at: "2026-11-29T12:00:00Z".into(),
@@ -1975,7 +2171,10 @@ mod tests {
                 TaskCmd::Create {
                     project, subject, ..
                 } => (project.clone(), subject.clone()),
-                TaskCmd::Update { project, id, .. }
+                TaskCmd::Search { project, query, .. } => (project.clone(), query.clone()),
+                TaskCmd::Context { project, id, .. }
+                | TaskCmd::Sources { project, id, .. }
+                | TaskCmd::Update { project, id, .. }
                 | TaskCmd::Get { project, id }
                 | TaskCmd::Attach { project, id, .. }
                 | TaskCmd::Review { project, id, .. }

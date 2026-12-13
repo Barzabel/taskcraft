@@ -16,6 +16,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::import::ImportItem;
 
+pub mod knowledge;
+pub mod pr_watch;
+pub mod project_work;
+pub mod team;
 mod workflow;
 pub use workflow::{Report, Worker, Workflow, WorkflowAction};
 
@@ -407,6 +411,8 @@ pub struct Task {
     /// #80: id of the completed instance this one was generated from (null = created by hand).
     #[serde(default)]
     pub recurring_from: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr_watch: Option<pr_watch::PrWatch>,
     pub blocked_by: Vec<u64>,
     pub created_at: String,
     pub updated_at: String,
@@ -584,10 +590,15 @@ struct TasksFile {
     project: String,
     next_id: u64,
     tasks: Vec<Task>,
+    #[serde(default)]
+    work: project_work::ProjectWork,
 }
 
 #[derive(Debug)]
 pub enum StoreError {
+    InvalidQuery(String),
+    InvalidProcess(String),
+    InvalidPrWatch,
     Workflow(String),
     /// Name + the data dir that was actually searched (DEF-4/#60): a bare
     /// «project not found» reads as «no such project» даже когда проект лежит в другом data-dir.
@@ -719,7 +730,10 @@ impl fmt::Display for StoreError {
             StoreError::TaskNotFound(id, p) => {
                 write!(f, "task not found: #{id} in project '{p}'")
             }
+            StoreError::InvalidQuery(message) => write!(f, "{message}"),
             StoreError::Workflow(message) => write!(f, "{message}"),
+            StoreError::InvalidProcess(message) => write!(f, "{message}"),
+            StoreError::InvalidPrWatch => f.write_str("Укажите ссылку https://github.com/owner/repo/pull/123 и интервал от 1 до 10080 минут"),
             StoreError::EmptySubject => write!(f, "task subject must not be empty"),
             StoreError::InvalidStatus(v) => {
                 write!(f, "invalid status: '{v}' (allowed: {ALLOWED_STATUSES})")
@@ -1241,6 +1255,16 @@ fn validate_typed_claimant(
     }
 }
 
+fn resolved(tasks: &[Task], id: u64) -> bool {
+    tasks
+        .iter()
+        .any(|other| other.id == id && matches!(other.status, Status::Completed | Status::Deleted))
+}
+
+fn blockers_done(tasks: &[Task], task: &Task) -> bool {
+    task.blocked_by.iter().all(|&id| resolved(tasks, id))
+}
+
 fn eligible_without_role(
     data: &TasksFile,
     task: &Task,
@@ -1252,18 +1276,13 @@ fn eligible_without_role(
         None => true,
         Some(_) => lease_expired(task, now_ts),
     };
-    let blockers_done = task.blocked_by.iter().all(|blocked| {
-        data.tasks.iter().any(|other| {
-            other.id == *blocked
-                && (other.status == Status::Completed || other.status == Status::Deleted)
-        })
-    });
     task.workflow
         .as_ref()
         .is_none_or(|w| w.permits(agent, task.work_type))
         && claim_free
-        && matches!(task.status, Status::Pending | Status::InProgress)
-        && blockers_done
+        && (task.status == Status::Pending
+            || (task.status == Status::InProgress && task.claimed_by.is_some()))
+        && blockers_done(&data.tasks, task)
         && (!require_owner || task.owner.is_none() || task.owner.as_deref() == Some(agent))
 }
 
@@ -1318,6 +1337,9 @@ fn select_next<'a>(
 /// write, so a finished task never keeps a stale claim (and never shows a live lease).
 fn clear_claim_if_finished(task: &mut Task) {
     if task.status == Status::Completed || task.status == Status::Deleted {
+        if let Some(watch) = &mut task.pr_watch {
+            watch.stop();
+        }
         task.claimed_by = None;
         task.claimed_at = None;
         task.lease_until = None;
@@ -1378,6 +1400,7 @@ fn spawn_next_instance(data: &mut TasksFile, idx: usize, ts: &str) -> Option<u64
     // A workflow belongs to one development→testing cycle: the new instance starts unrouted.
     next.workflow = None;
     next.recurring_from = Some(template.id);
+    next.pr_watch = None;
     next.created_at = ts.to_string();
     next.updated_at = ts.to_string();
     data.next_id += 1;
@@ -1484,6 +1507,46 @@ fn validate_project_link(link: &str) -> Result<()> {
         Ok(())
     } else {
         Err(StoreError::InvalidProjectLink(link.to_string()))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn new_task(
+    id: u64,
+    project: &str,
+    subject: &str,
+    description: &str,
+    status: Status,
+    work_type: WorkType,
+    priority: Priority,
+    owner: Option<String>,
+    blocked_by: Vec<u64>,
+    ts: String,
+) -> Task {
+    Task {
+        id,
+        project: project.to_string(),
+        subject: subject.to_string(),
+        description: description.to_string(),
+        result: String::new(),
+        attachments: Vec::new(),
+        status,
+        work_type,
+        priority,
+        human_accepted: false,
+        owner,
+        reviewer: None,
+        // §12.1: a fresh task is never claimed; the keys are written as null.
+        claimed_by: None,
+        claimed_at: None,
+        workflow: None,
+        lease_until: None,
+        repeat: None,
+        recurring_from: None,
+        pr_watch: None,
+        blocked_by,
+        created_at: ts.clone(),
+        updated_at: ts,
     }
 }
 
@@ -1617,11 +1680,15 @@ impl ImportReport {
 #[derive(Debug, Clone)]
 pub struct Store {
     root: PathBuf,
+    docs: Option<(String, PathBuf)>,
 }
 
 impl Store {
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+        Self {
+            root: root.into(),
+            docs: None,
+        }
     }
 
     fn project_dir(&self, project: &str) -> Result<PathBuf> {
@@ -1679,6 +1746,7 @@ impl Store {
             project: name.to_string(),
             next_id: 1,
             tasks: Vec::new(),
+            work: Default::default(),
         };
         write_json_atomic(&dir, "tasks.json", &initial)?;
         let meta = ProjectMeta {
@@ -2093,34 +2161,22 @@ impl Store {
         let blocked_by = normalize_blocked_by(blocked_by.unwrap_or_default());
         self.validate_blocked_by(&data, &blocked_by, None, project)?;
         let ts = now();
-        let task = Task {
-            id: data.next_id,
-            project: project.to_string(),
-            subject: subject.to_string(),
-            description: description.to_string(),
-            result: String::new(),
-            attachments: Vec::new(),
+        let task = new_task(
+            data.next_id,
+            project,
+            subject,
+            description,
             status,
             work_type,
             priority,
-            human_accepted: false,
             owner,
-            reviewer: None,
-            // §12.1: a fresh task is never claimed; the keys are written as null.
-            claimed_by: None,
-            claimed_at: None,
-            workflow: None,
-            lease_until: None,
-            repeat: None,
-            recurring_from: None,
             blocked_by,
-            created_at: ts.clone(),
-            updated_at: ts,
-        };
+            ts,
+        );
         self.validate_task_owner(&dir, project, &task)?;
         data.next_id += 1;
         data.tasks.push(task.clone());
-        write_json_atomic(&dir, "tasks.json", &data)?;
+        project_work::save(&dir, &mut data)?;
         Ok(self.view(&data, &task))
     }
 
@@ -2256,6 +2312,7 @@ impl Store {
                     lease_until: None,
                     repeat: None,
                     recurring_from: None,
+                    pr_watch: None,
                     blocked_by: Vec::new(),
                     created_at: ts.clone(),
                     updated_at: ts.clone(),
@@ -2275,7 +2332,7 @@ impl Store {
                 report.created.push(self.view(&data, &task));
             }
             if !dry_run && !report.created.is_empty() {
-                write_json_atomic(&dir, "tasks.json", &data)?;
+                project_work::save(&dir, &mut data)?;
             }
             report
         }; // lock dropped here: journal_append re-acquires it (the lock is not re-entrant)
@@ -2458,6 +2515,14 @@ impl Store {
         if let Some(ids) = new_blocked_by {
             updated.blocked_by = ids;
         }
+        if original.status != updated.status
+            || original.result != updated.result
+            || original.owner != updated.owner
+            || original.work_type != updated.work_type
+            || original.blocked_by != updated.blocked_by
+        {
+            team::guard(&data, id)?;
+        }
         if original.workflow.is_some()
             && ((original.status != updated.status && updated.status != Status::Deleted)
                 || original.work_type != updated.work_type
@@ -2510,7 +2575,7 @@ impl Store {
         } else {
             None
         };
-        write_json_atomic(&dir, "tasks.json", &data)?;
+        project_work::save(&dir, &mut data)?;
         let view = self.view(&data, &updated);
         if let Some(next_id) = spawned {
             // Journal takes its own lock — release ours first.
@@ -2552,6 +2617,7 @@ impl Store {
         let original = data.tasks[idx].clone();
 
         // Same status → 400, no mutation
+        team::guard(&data, id)?;
         if original.status == parsed_status {
             return Err(StoreError::StatusSame(
                 id,
@@ -2620,7 +2686,7 @@ impl Store {
         } else {
             None
         };
-        write_json_atomic(&dir, "tasks.json", &data)?;
+        project_work::save(&dir, &mut data)?;
         let view = self.view(&data, &updated);
         if let Some(next_id) = spawned {
             drop(lock);
@@ -2664,7 +2730,7 @@ impl Store {
         updated.human_accepted = accepted;
         updated.updated_at = now();
         data.tasks[idx] = updated.clone();
-        write_json_atomic(&dir, "tasks.json", &data)?;
+        project_work::save(&dir, &mut data)?;
         Ok(self.view(&data, &updated))
     }
 
@@ -2700,7 +2766,7 @@ impl Store {
         updated.repeat = repeat;
         updated.updated_at = now();
         data.tasks[idx] = updated.clone();
-        write_json_atomic(&dir, "tasks.json", &data)?;
+        project_work::save(&dir, &mut data)?;
         Ok(self.view(&data, &updated))
     }
 
@@ -2719,6 +2785,7 @@ impl Store {
             .position(|t| t.id == id)
             .ok_or_else(|| StoreError::TaskNotFound(id, project.to_string()))?;
         let original = data.tasks[idx].clone();
+        team::guard(&data, id)?;
         reject_routed_review(&original)?;
         if original.status == Status::Review {
             return Ok(self.view(&data, &original));
@@ -2734,7 +2801,7 @@ impl Store {
         updated.reviewer = Some(actor.to_string());
         updated.updated_at = now();
         data.tasks[idx] = updated.clone();
-        write_json_atomic(&dir, "tasks.json", &data)?;
+        project_work::save(&dir, &mut data)?;
         Ok(self.view(&data, &updated))
     }
 
@@ -2779,7 +2846,7 @@ impl Store {
         // comment, never a task without its review reason.
         self.comment_add_locked(&dir, id, actor, role, reason)?;
         data.tasks[idx] = updated.clone();
-        write_json_atomic(&dir, "tasks.json", &data)?;
+        project_work::save(&dir, &mut data)?;
         Ok(self.view(&data, &updated))
     }
 
@@ -2827,7 +2894,7 @@ impl Store {
         } else {
             None
         };
-        write_json_atomic(&dir, "tasks.json", &data)?;
+        project_work::save(&dir, &mut data)?;
         let view = self.view(&data, &updated);
         if let Some(next_id) = spawned {
             drop(lock);
@@ -2924,6 +2991,7 @@ impl Store {
             }
         }
         if own && !expired {
+            team::guard(&data, id)?;
             return Ok(self.view(&data, &original));
         }
         // §3.1 row 5: somebody else's live claim is still off-limits.
@@ -2960,6 +3028,12 @@ impl Store {
             let agents = self.load_agents(&dir, project)?;
             validate_typed_claimant(&original, &agents, agent, session_id, &ts)?;
         }
+        if !blockers_done(&data.tasks, &original) {
+            return Err(StoreError::Workflow("task has unresolved blockers".into()));
+        }
+        if expired {
+            team::expire(&mut data.work.assignments, id, &ts);
+        }
 
         let mut updated = original;
         updated.status = Status::InProgress;
@@ -2976,7 +3050,7 @@ impl Store {
         updated.lease_until = lease_until_from(&ts, ttl);
         updated.updated_at = ts;
         data.tasks[idx] = updated.clone();
-        write_json_atomic(&dir, "tasks.json", &data)?;
+        project_work::save(&dir, &mut data)?;
         // §3.1 row 6: the abandoned claim is never lost silently — the previous holder goes into
         // a system comment; task fields, result and existing comments stay untouched.
         if let Some(old) = holder.as_deref().filter(|_| reclaim) {
@@ -3019,8 +3093,12 @@ impl Store {
         if original.status != Status::InProgress {
             return Err(StoreError::NotInProgress(id));
         }
-        // Forced release of somebody else's claim is an audited action (#50): the previous
-        // holder goes into a system comment, exactly like an expired re-claim in task_claim.
+        if force && lease_expired(&original, &now()) {
+            team::expire(&mut data.work.assignments, id, &now());
+        } else {
+            team::guard(&data, id)?;
+        }
+        // A forced release records the previous holder, just like reclaiming an expired lease.
         let mut forced_from: Option<String> = None;
         if original.claimed_by.as_deref() != Some(agent) {
             let expired = lease_expired(&original, &now());
@@ -3036,7 +3114,7 @@ impl Store {
         updated.lease_until = None;
         updated.updated_at = now();
         data.tasks[idx] = updated.clone();
-        write_json_atomic(&dir, "tasks.json", &data)?;
+        project_work::save(&dir, &mut data)?;
         if let Some(old) = forced_from {
             self.comment_add_locked(
                 &dir,
@@ -3075,13 +3153,14 @@ impl Store {
         if original.claimed_by.as_deref() != Some(agent) {
             return Err(StoreError::NotClaimedBy(id, agent.to_string()));
         }
+        team::guard(&data, id)?;
         let ts = now();
         let mut updated = original;
         updated.claimed_at.get_or_insert_with(|| ts.clone());
         updated.lease_until = lease_until_from(&ts, DEFAULT_LEASE_TTL_SECS);
         updated.updated_at = ts;
         data.tasks[idx] = updated.clone();
-        write_json_atomic(&dir, "tasks.json", &data)?;
+        project_work::save(&dir, &mut data)?;
         Ok(self.view(&data, &updated))
     }
 
@@ -3508,7 +3587,7 @@ impl Store {
             let task = &mut data.tasks[idx];
             task.attachments.push(record.clone());
             task.updated_at = updated_at;
-            write_json_atomic(&dir, "tasks.json", &data)?;
+            project_work::save(&dir, &mut data)?;
             let view = self.attachment_view(&data.tasks[idx], &record, false);
             (record, view)
         };
@@ -5108,6 +5187,7 @@ mod tests {
             lease_until: lease.map(str::to_string),
             repeat: None,
             recurring_from: None,
+            pr_watch: None,
             blocked_by: Vec::new(),
             created_at: "2026-01-01T00:00:00Z".to_string(),
             updated_at: "2026-01-01T00:00:00Z".to_string(),

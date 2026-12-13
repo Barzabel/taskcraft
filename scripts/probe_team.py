@@ -1,0 +1,137 @@
+"""Two independent stdio clients, one project, no provider accounts or live data."""
+import argparse
+import json
+import subprocess
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from threading import Barrier
+
+from probe_mcp import DEFAULT_EXE, McpStdioClient
+
+
+def probe(exe, root):
+    def cli(*args):
+        return subprocess.check_output([exe, "--data-dir", root, *args]).decode("utf-8")
+
+    def connect():
+        client = McpStdioClient(exe, root)
+        client.request("initialize", {
+            "protocolVersion": "2025-06-18", "capabilities": {},
+            "clientInfo": {"name": "taskcraft-team-probe", "version": "1"},
+        })
+        client.notify("notifications/initialized")
+        return client
+
+    cli("project", "create", "lab")
+    cli("task", "create", "lab", "Изучить тариф", "--work-type", "analysis")
+    cli("task", "create", "lab", "Внедрить расчёт", "--work-type", "development", "--blocked-by", "1")
+    cli("task", "comment", "add", "lab", "1", "--author", "Лид", "--role", "leader", "--text", "Проверить бюджет")
+    file = Path(root) / "notes.md"
+    file.write_text("x" * 5500 + " Гостевой доступ бесплатный", encoding="utf-8")
+    cli("task", "attach", "lab", "1", "--file", str(file), "--text", str(file))
+    cli("task", "create", "lab", "Условия для гостей", "--status", "completed",
+        "--description", "Не учитываем до пяти посетителей в месяц.")
+    clients = [connect(), connect()]
+    try:
+        def work(index, operation, **kwargs):
+            return {"project": "lab", "agent": f"worker-{index}", "session": f"s-{index}",
+                    "action": {"operation": operation, **kwargs}}
+
+        for i, client in enumerate(clients):
+            client.call_tool("agent_register", {
+                "project": "lab", "agent_id": f"worker-{i}", "session_id": f"s-{i}",
+                "roles": ["analyst", "developer", "designer"],
+            })
+        first = clients[0]
+        schemas = {tool["name"]: tool["inputSchema"] for tool in first.request("tools/list")["tools"]}
+        assert {"query", "source", "work_type", "offset", "research"} <= schemas["task_search"]["properties"].keys()
+        research = first.call_tool("task_search", {"project": "lab", "research": True})
+        assert research["total"] == 1 and research["hits"][0]["research_reason"]
+        page = first.call_tool("task_search", {"project": "lab", "query": '"гостевой доступ"', "source": "attachment"})
+        assert page["hits"][0]["id"] == 1 and page["total"] == 1
+        assert "Гостевой доступ" in page["hits"][0]["matches"][0]["text"]
+        by_role = first.call_tool("task_search", {"project": "lab", "work_type": "analysis"})
+        assert by_role["total"] == 1
+        assert first.call_tool("task_search", {"project": "lab", "query": "тариф бюджет"})["total"] == 1
+        picks = [{"id": 1, "source": "attachment", "focus": "бесплатный"}, {"id": 3, "focus": "пяти"}]
+        selected = first.call_tool("task_context", {"project": "lab", "id": 1, "picks": picks, "max_chars": 1200})
+        assert selected["ids"] == [1, 3] and selected["chars"] <= 1200
+        assert "Гостевой доступ бесплатный" in selected["text"] and "пяти посетителей" in selected["text"]
+        assert selected == json.loads(cli("task", "context", "lab", "1", "--pick", "1/attachment=бесплатный",
+                                          "--pick", "3=пяти", "--max-chars", "1200", "--json"))
+        assert first.call_tool_raw("agent_work", work(0, "take", id=2))["isError"]
+        gate = Barrier(2)
+
+        def compete(i):
+            gate.wait()
+            return clients[i].call_tool("agent_work", work(i, "take"))
+
+        with ThreadPoolExecutor(2) as pool:
+            receipts = list(pool.map(compete, range(2)))
+        assert receipts.count(None) == 1, receipts
+        winner = 1 - receipts.index(None)
+        other = 1 - winner
+        assert receipts[winner]["id"] == 1 and receipts[winner]["attempt"] == 1
+        key = {"id": 1, "attempt": 1}
+        link = {"project": "lab", "id": 1, "add": [{"id": 3, "note": "Сверить порог", "focus": "пяти"}]}
+        assert first.call_tool_raw("task_sources", link)["isError"]
+        holder = {"agent": f"worker-{winner}", "session": f"s-{winner}", "attempt": 1}
+        saved = clients[winner].call_tool("task_sources", {**link, "worker": holder})
+        assert saved["revision"] == 1 and saved["items"][0]["id"] == 3, saved
+        assert saved == json.loads(cli("task", "sources", "lab", "1"))
+        clients[winner].call_tool("agent_work", work(winner, "checkpoint", note="Опросили 16 команд", **key))
+        clients[winner].call_tool("agent_work", work(winner, "handoff", to="design",
+                                                          summary="Тариф по числу мест. Сделать макет.", **key))
+        received = clients[other].call_tool("agent_work", work(other, "take", context_chars=1800))
+        assert received["attempt"] == 2 and received["work_type"] == "design"
+        assert "context" not in receipts[winner]
+        before = (Path(root) / "lab/tasks.json").read_bytes()
+        late = clients[winner].call_tool_raw("agent_work", work(winner, "finish", result="late", **key))
+        assert late["isError"] and (Path(root) / "lab/tasks.json").read_bytes() == before
+        assert first.call_tool_raw("task_sources", {
+            "project": "lab", "id": 1, "remove": [3], "worker": holder
+        })["isError"]
+        assert (Path(root) / "lab/tasks.json").read_bytes() == before
+        assert first.call_tool_raw("task_update", {"project": "lab", "id": 1, "result": "bypass"})["isError"]
+        brief = clients[other].call_tool("task_context", {"project": "lab", "id": 1, "max_chars": 1800})
+        assert brief == received["context"], received
+        again = json.loads(cli("agent", "work", "lab", "--agent", f"worker-{other}",
+                               "--session", f"s-{other}", "take", "--id", "1", "--context-chars", "1800"))
+        assert again == received
+        history = clients[other].call_tool("team_status", {"project": "lab", "id": 1})
+        assert history == json.loads(cli("agent", "team", "lab", "--id", "1"))
+        active, passed = history["attempts"]
+        assert active["state"] == "working" and active["attempt"] == 2
+        assert passed["state"] == "handoff" and passed["to"] == "design"
+        assert "Опросили" in passed["notes"][0] and "Сделать макет" in passed["notes"][1]
+        assert "session" not in json.dumps(history)
+        assert brief["chars"] <= 1800 and brief["truncated"]
+        assert "Сделать макет" in brief["text"] and "Опросили" in brief["text"], brief
+        assert "Сверить порог" in brief["text"] and "пяти посетителей" in brief["text"]
+        assert brief["sources"] == saved
+        assert "s-0" not in brief["text"] and "s-1" not in brief["text"]
+        assert json.loads(cli("task", "context", "lab", "1", "--max-chars", "1800", "--json")) == brief
+        first.call_tool("agent_work", work(other, "finish", id=1, attempt=2, result="Макет принят к разработке"))
+        page = first.call_tool("task_search", {"project": "lab", "query": "мест", "source": "handoff"})
+        assert page["total"] == 1 and page["hits"][0]["status"] == "completed"
+        status = first.call_tool("team_status", {"project": "lab"})
+        assert len(status["queue"]) == 1 and status["queue"][0]["reason"] == "ready"
+        assert "session" not in json.dumps(status)
+        assert "Макет принят" in cli("task", "context", "lab", "2")
+        added = json.loads(cli("task", "sources", "lab", "2", "--add", "1", "--focus", "бесплатный"))
+        assert added["items"][0]["focus"] == "бесплатный"
+        assert "Гостевой доступ бесплатный" in first.call_tool("task_context", {"project": "lab", "id": 2})["text"]
+        assert not json.loads(cli("task", "sources", "lab", "2", "--remove", "1"))["items"]
+        print("TEAM PROBE OK: retrieval, claim race, handoff, stale writes, context, dependency")
+    finally:
+        for client in clients:
+            client.close_and_check_exit()
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--exe", default=DEFAULT_EXE)
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory(prefix="taskcraft-team-") as directory:
+        probe(str(Path(args.exe).resolve()), directory)

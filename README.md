@@ -2,11 +2,13 @@
 
 Local-first task tracker for AI agent teams and humans. One Rust binary, three faces:
 
-- **CLI** for people — create, update, list tasks and journals.
-- **MCP stdio server** for agents — 23 tools over JSON-RPC, works with any MCP client (Qwen Code, Claude, etc.).
+- **CLI** for people and agents — search evidence, collect task context, coordinate work and maintain projects.
+- **MCP stdio server** for agents — 29 tools over JSON-RPC, works with any MCP client (Qwen Code, Claude, etc.).
 - **Kanban board** (`ui`) — local web board on `127.0.0.1`, embedded in the binary, zero external requests. The human side of the tracker: create a backlog task, transfer it to development, confirm acceptance.
 
-No databases, no services, no network. Everything lives in plain human-readable files you can open in Notepad, diff, and commit.
+The tracker and search run locally on plain files. Optional PR checks and model providers use their configured services.
+
+**[Как найти аналитику, собрать контекст и передать задачу агенту](docs/agent-context.md)** · CLI, доска и MCP с примерами на русском языке.
 
 ## Quick start
 
@@ -23,6 +25,27 @@ cargo build --release
 ```
 
 Windows: use `target\release\taskcraft-cli.exe`.
+
+## Find earlier work and brief an agent
+
+On the board press **/** to open **Поиск**. Search task fields, comments, attachments, journal entries, decisions, checks and handoffs. **Исследования** also finds older research filed under general tasks. Select up to five cards across searches. Each card keeps its own query and source filter when you copy a combined Markdown brief.
+
+Use **Найти источники** on a destination card, select evidence, then **Закрепить в задаче**. Check the preview and add a note for the next worker. Each brief reads current passages from the source cards. Use **Изменить** to refine a saved query. **Команда** shows available workers and blockers. Open **История команды** in a card for handoffs and checkpoints. The board does not start model processes.
+
+```sh
+# Read this repository's task history. Use your own project and IDs for another workspace.
+taskcraft-cli task search taskcraft "handoff"
+taskcraft-cli task search taskcraft "*" --research
+taskcraft-cli task context taskcraft 77 --include 78,71 --focus handoff --max-chars 6000
+# Opt in to referenced docs/*.md under one specific project's documentation directory.
+taskcraft-cli --project-docs taskcraft=docs task search taskcraft handoff_total_ms --source document
+taskcraft-cli --project-docs taskcraft=docs task context taskcraft 77 --pick 77/document=handoff_total_ms --pick 78/document=holdouts
+taskcraft-cli --project-docs taskcraft=docs ui
+```
+
+For MCP, start with `task_search`, then pass the chosen IDs or per-card `picks` to `task_context`. Use `task_sources` to save a selection. Use `team_status` for availability or pass `id` for a single task's history. A registered worker can get a task and its brief in one `agent_work` call with `action: {"operation":"take","context_chars":6000}`. [Examples and limits](docs/agent-context.md) include a two-worker PowerShell walkthrough. For linked Markdown, set `TASKCRAFT_PROJECT_DOCS=project=/absolute/path/to/docs` on each server that needs access. Documents are disabled by default.
+
+Use the same binary version for every writer sharing a data directory. Older binaries may discard the new assignment records when rewriting `tasks.json`.
 
 ## Storage
 
@@ -57,6 +80,9 @@ taskcraft-cli task create [<project>] <subject> [--status <st>] [--work-type <ty
 taskcraft-cli task update [<project>] <id> [--subject ...] [--description ...] [--status ...] [--work-type <type>] [--priority ...] [--owner ...] [--blocked-by ...] [--repeat <days>d|off] [--repeat-anchor completion|scheduled]
 taskcraft-cli task list [<project>] [--status <st>] [--priority <p>] [--owner <name>] [--recurring] [--markdown]
 taskcraft-cli task get [<project>] <id>
+taskcraft-cli task search [<project>] <query> [--research] [--source <source>] [--status <st>] [--work-type <type>] [--priority <p>] [--owner <name>] [--limit <n>] [--offset <n>] [--json]
+taskcraft-cli task context [<project>] <id> [--include <id,id>] [--focus <words>] [--pick ID[/SOURCE]=QUERY ...] [--max-chars <n>] [--json]
+taskcraft-cli task sources [<project>] <id> [--add <id,id>] [--source <source>] [--focus <words>] [--note <text>] [--remove <id,id>] [--revision <n>] [--agent <name> --session <id> --attempt <n>]
 taskcraft-cli task export [<project>] --markdown [--status <st> ...]
 taskcraft-cli task import [<project>] <file|-> [--status <st>] [--work-type <type>] [--owner <name>] [--author <name>] [--dry-run] [--no-skip-duplicates]
 taskcraft-cli task claim [<project>] <id> --agent <a> [--require-owner] [--lease-ttl <sec>] [--session-id <id>]
@@ -77,6 +103,8 @@ taskcraft-cli agent heartbeat [<project>] --agent-id <id> --session-id <id> [--c
 taskcraft-cli agent drain [<project>] --agent-id <id> --session-id <id>
 taskcraft-cli agent deregister [<project>] --agent-id <id> --session-id <id>
 taskcraft-cli agent list [<project>]
+taskcraft-cli agent team [<project>] [--id <task-id>]
+taskcraft-cli agent work [<project>] --agent <name> --session <id> <take|renew|checkpoint|handoff|release|finish> [options]
 taskcraft-cli journal append [<project>] <text> [--author <name>]
 taskcraft-cli journal read [<project>] [--limit <N>]
 ```
@@ -228,8 +256,7 @@ the absolute `path` of the original, the inline `text_extract` (capped at 4000 c
 `text_extract_truncated`) and `text_extract_path` for the full text. A multimodal client can open
 `path` directly. The board shows an image preview in the task drawer with the extract as a
 collapsible block, served by `GET /attachments/<task_id>/<name>?project=<p>`; only recorded files
-are reachable, everything else (including `..` traversal) answers 404. No new MCP tool is added —
-the tool count stays 23.
+are reachable, everything else (including `..` traversal) answers 404.
 
 ### Recurring tasks: `repeat` and the spawned instance (#80)
 
@@ -257,10 +284,26 @@ keeps its own result, comments, attachments and journal lines, and one journal e
 generation. Closing again after a reopen never duplicates the instance: an existing
 `recurring_from == <closed id>` (in any status) suppresses a second spawn.
 
-MCP adds no tool (still 23) — `task_get`/`task_list` return `repeat` and `recurring_from` as part
+MCP `task_get`/`task_list` return `repeat` and `recurring_from` as part
 of the task shape; MCP `task_get` is the read path an agent uses to see that a task is a routine.
 
 
+
+### Automatic GitHub PR checks
+
+Open an active task on the board, expand **Проверять GitHub PR**, enter a GitHub pull
+request URL and an interval in minutes (default 2), then start watching. The board
+process uses the locally authenticated GitHub CLI (`gh pr view`) to read the PR.
+The first successful read establishes a baseline. Later changes to the open/closed/merged
+state, draft flag, review decision or overall CI result appear above the project's
+board and in the card's history. Opening the notification marks it read in that browser.
+Identical reads stay silent. A read error is visible on the card and the worker retries
+after the configured interval.
+
+The worker runs while `taskcraft-cli ui` is running, including when the browser is
+closed. Overdue checks resume after a server restart. Stopping observation, closing
+the task, or observing a closed or merged PR ends polling. The task keeps its ID and
+workflow stage when the PR changes. New recurring instances start without a PR watch.
 
 ### Review stage: `review` and the reviewer (#85)
 
@@ -287,7 +330,7 @@ under one project lock (two atomic writes, not a transaction), and a refused cal
 spawns the next instance exactly like any other completion.
 
 Surfaces: CLI `task review|approve|return`, MCP `task_review {action: request|approve|return,
-reason?, to?, agent?}` (tools go 23 → 24) and the board route
+reason?, to?, agent?}` and the board route
 `POST /api/tasks/{id}/review {action, reason?, to?, author?, role?}` — `400` for bad input,
 `409` for a wrong task status, with the usual §11 security refusals.
 
@@ -306,7 +349,14 @@ taskcraft-cli mcp
 
 Newline-delimited JSON-RPC over stdio; stdout carries protocol only, logs go to stderr; clean exit on stdin EOF. Built on [rmcp](https://crates.io/crates/rmcp).
 
-**Tools (24):** `project_list`, `project_create`, `project_get`, `project_update`, `task_create`, `task_update`, `task_list`, `task_get`, `journal_append`, `journal_read`, `task_claim`, `task_release`, `task_next`, `task_wait`, `task_heartbeat`, `task_comment_add`, `task_comments_read`, `task_workflow`, `task_review`, plus additive identity tools `agent_register`, `agent_heartbeat`, `agent_drain`, `agent_deregister`, `agent_list`. Create/update/import expose optional `work_type`; claim/next/wait expose optional `session_id`.
+**29 tools**
+
+- Projects and journals — `project_list`, `project_create`, `project_get`, `project_update`, `journal_append`, `journal_read`
+- Tasks and evidence — `task_create`, `task_update`, `task_list`, `task_get`, `task_search`, `task_context`, `task_sources`, `task_comment_add`, `task_comments_read`
+- Coordination — `team_status`, `agent_work`, `task_workflow`, `task_review`, `task_claim`, `task_release`, `task_next`, `task_wait`, `task_heartbeat`
+- Identity — `agent_register`, `agent_heartbeat`, `agent_drain`, `agent_deregister`, `agent_list`
+
+Create/update/import expose optional `work_type`. Claim/next/wait expose optional `session_id`.
 
 `project_get {project}` returns `{name, created_at, description, links, about, updated_at, author}`. `project_update` requires `{project, author, role}` plus optional `description`, `links`, `about`; payloads are strict, absent content is unchanged, empty values clear it. Only `role="manager"` can write through MCP; this self-declared role is a local workflow boundary, not authentication against a hostile local process.
 
@@ -349,6 +399,7 @@ The board is the human side of the tracker — agents keep using CLI/MCP. Browse
 | **New project** | header button or no-projects empty state → form panel | creates and selects a project through the same store as CLI/MCP; the empty project offers **Создать первую задачу** |
 | **New task** | header button or empty project → form panel | creates a `general` task in `backlog` with `owner: null` and `human_accepted: false`; project comes from the selector, priority defaults to `medium` |
 | **Transfer to development** | backlog card → drawer | `backlog → in_progress` plus a mandatory `owner` |
+| **В очередь команды** | backlog, refinement or pending card → drawer | publish as `pending` with a work type and optional owner, checking for conflicting edits |
 | **Confirmed by human** | drawer of a `completed` task | sets or clears `human_accepted`; while true, the card carries a «подтверждено человеком» badge |
 | **Project information** | header → **О проекте** | reads/edits description, HTTP(S) links and `ABOUT.md`, recording author and update time |
 
@@ -415,8 +466,9 @@ taskcraft-cli --model-config models.json agent run myproject --role developer --
 taskcraft-cli --model-config models.json agent run myproject --role developer --task 12 --once --workdir /path/to/repo
 ```
 
-- `--task <id>` runs a specific card; without it the runner polls `task_next` for eligible work (`--require-owner` restricts to `owner=null` or `--agent-id`).
-- `--once` stops after one task; without it the runner keeps taking work until the queue is idle.
+- `--task <id>` targets a specific card. Otherwise the worker atomically takes eligible work via the session-bound assignment protocol. By default it respects owner assignments (`--require-owner` remains accepted). Use `--any-owner` to explicitly opt out.
+- `--once` stops after one task. Otherwise the runner works until idle, skipping cards already attempted in this run and new repeats it just spawned.
+- `--handoff-to testing` places a successful task in the next role's queue with a structured report. Without a handoff, success completes the task. Use the verified workflow for mandatory independent checks.
 - Verified-workflow cards are skipped; use `task workflow` for them.
 - Fallback follows `fallback_on` from the role policy. Each attempt is recorded in the task result/comments; `blocked`/`failed` outcomes and non-fallback errors release the task back to `pending`.
 - Trace JSONL is written to `data/<project>/runs/<run_id>.jsonl`: attempts, fallback, heartbeat, usage, final model. No API keys.
@@ -427,7 +479,8 @@ Design: [docs/superpowers/specs/2026-12-03-multi-model-role-runner-design.md](do
 ## Development
 
 ```sh
-cargo test                       # unit tests: storage + all 23 MCP handlers + ui
+cargo test                       # storage, MCP, runner and UI tests
+python scripts/probe_team.py     # two MCP processes, exclusive claim, role handoff and cited context
 python scripts/probe_mcp.py      # MCP stdio end-to-end probe → PROBE OK
 python scripts/probe_parallel.py # concurrent writers: 2 processes × 5 creates × 10 rounds → PARALLEL OK
 python scripts/probe_ui.py       # board HTTP contract + human write actions → UI PROBE OK
@@ -455,3 +508,6 @@ python tasks/bus_agent.py --data-dir /tmp/probe --project myproject --agent agen
 Each agent connects via stdio MCP to the same data directory, picks up its owned task via `task_wait`, claims it, adds a comment with `role=agent`, sets `result`, and completes the task. All runs use temporary data directories; the live `data/` is never touched. Logs go to stderr; clean shutdown on stdin EOF.
 
 Design docs: [storage & tools spec](docs/storage-and-tools-spec.md) · [UI spec](docs/ui-spec.md) · [bus spec](docs/bus-spec.md) · [multi-agent architecture](docs/multi-agent-architecture.md).
+## Процессы на доске
+
+Кнопка **Процессы** открывает общую очередь решений, шаблоны, приёмку версий, дерево подзадач, правила запуска и недельный отчёт. Для ответов из рабочего чата есть отдельный адаптер Slack. [Сценарии, метрики и подключение Slack](docs/project-workflows.md)

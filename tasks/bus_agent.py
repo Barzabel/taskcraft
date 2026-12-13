@@ -204,6 +204,7 @@ def run_agent(
         tools = client.request("tools/list").get("tools", [])
         tool_names = {t["name"] for t in tools}
         expected = {
+            "task_search", "task_context", "task_sources", "task_review", "agent_work", "team_status",
             "task_workflow", "project_list", "project_create", "project_get", "project_update",
             "task_create", "task_update", "task_list", "task_get",
             "journal_append", "journal_read", "task_claim", "task_release", "task_next",
