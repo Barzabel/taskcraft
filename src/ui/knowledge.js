@@ -12,6 +12,7 @@ window.TaskCraftKnowledge = function ({
   statusLabel,
   statusDot,
   copyText,
+  updateAddress,
   STATUSES,
   PRIORITIES,
   openSearch,
@@ -113,12 +114,14 @@ window.TaskCraftKnowledge = function ({
       loadContext();
     });
   }
-  $('team-brief').onclick = () => {
+  function openProjectBrief() {
     briefIds = [];
     briefPicks = [];
     dialog.showModal();
+    updateAddress();
     loadContext();
-  };
+  }
+  $('team-brief').onclick = openProjectBrief;
   function projectLink(id, title, current) {
     const link = button('#' + id + ' · ' + title, 'brief-task hit-title', async () => {
       if (!state.byId.has(id)) await refreshTasks();
@@ -217,9 +220,11 @@ window.TaskCraftKnowledge = function ({
   }
   $('brief-close').onclick = () => dialog.close();
   dialog.onclose = () => {
+    if (dialog.open) return;
     briefSequence++;
     markdown = '';
     text.replaceChildren();
+    updateAddress();
   };
   $('brief-size').onchange = loadContext;
   copy.onclick = async () => {
@@ -482,9 +487,7 @@ window.TaskCraftKnowledge = function ({
     clearTimeout(timer);
     timer = setTimeout(search, 260);
   };
-  function show() {
-    if (!state.project) return;
-    openSearch();
+  function refreshOwners() {
     const owner = filters.owner;
     const current = owner.value;
     const people = new Set(state.tasks.map((t) => t.owner).filter(Boolean));
@@ -496,6 +499,11 @@ window.TaskCraftKnowledge = function ({
         .map((value) => h('option', { value, text: value })),
     );
     owner.value = current;
+  }
+  function show() {
+    if (!state.project) return;
+    openSearch();
+    refreshOwners();
     input.focus();
     input.select();
   }
@@ -522,5 +530,8 @@ window.TaskCraftKnowledge = function ({
     }
   });
   empty();
-  return { reset, contextButton, types, tools };
+  return {
+    reset, contextButton, types, tools, refreshOwners, openProjectBrief,
+    projectBriefOpen: () => dialog.open && briefIds.length === 0,
+  };
 };

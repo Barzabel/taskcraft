@@ -26,6 +26,8 @@ cargo build --release
 
 Windows: use `target\release\taskcraft-cli.exe`.
 
+To share a view on the same machine, open a project and copy the browser address. For example, [myproject board](http://127.0.0.1:7878/?project=myproject) and [myproject summary](http://127.0.0.1:7878/?project=myproject&view=brief) lead to the same project. An explicit link takes precedence over the stored selection for this visit. Only a manual change in the project picker updates that preference. Search text and drafts stay out of the address.
+
 ## Find earlier work and brief an agent
 
 Open **Команда → Сводка проекта** for pending decisions, blockers, current assignments and recent results. Click a title to open its card, or copy the summary as Markdown. In a terminal run `taskcraft-cli agent team taskcraft --brief`. MCP clients can pass `{"project":"taskcraft","brief_chars":6000}` to `team_status`. Dates on completed cards reflect their last update.

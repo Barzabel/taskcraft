@@ -856,6 +856,7 @@ textarea.input.comment-input { min-height: 72px; }
   const state = {
     projects: [],     // [{name, created_at, task_count}] from /api/projects
     project: null,    // selected project name
+    missingLink: false,
     tasks: [],        // non-deleted tasks, sorted by priority (critical first), then id
     byId: new Map(),
     started: false,   // first successful /api/projects
@@ -1378,6 +1379,7 @@ textarea.input.comment-input { min-height: 72px; }
   function resetBoard() {
     knowledge.reset();
     team.reset();
+    state.missingLink = false;
     showPrUpdates([]);
     boardGeneration += 1;
     projectEditGeneration += 1;
@@ -1442,6 +1444,10 @@ textarea.input.comment-input { min-height: 72px; }
         document.createTextNode('Не удалось прочитать '),
         h('code', { text: sourcePath() }),
         document.createTextNode(': ' + state.readError));
+      el.banner.hidden = false;
+    } else if (state.missingLink) {
+      el.banner.dataset.kind = 'warn';
+      el.banner.textContent = 'Проект из ссылки не найден. Открыт проект «' + state.project + '».';
       el.banner.hidden = false;
     } else {
       el.banner.hidden = true;
@@ -1517,6 +1523,7 @@ textarea.input.comment-input { min-height: 72px; }
   }
 
   function renderState() {
+    updateAddress();
     const projectView = state.view === 'project';
     const searchView = state.view === 'search';
     const teamView = state.view === 'team';
@@ -1561,6 +1568,19 @@ textarea.input.comment-input { min-height: 72px; }
     try { localStorage.setItem(STORAGE_KEY, name); } catch (e) { /* storage unavailable */ }
   }
 
+  // Only share the current project and section. Searches, forms and drafts stay private.
+  function updateAddress() {
+    if (!state.project) return;
+    const url = new URL(location.href);
+    const view = knowledge.projectBriefOpen() ? 'brief' : state.view;
+    url.searchParams.set('project', state.project);
+    if (view === 'board') url.searchParams.delete('view');
+    else url.searchParams.set('view', view);
+    if (url.href !== location.href) {
+      try { history.replaceState(history.state, '', url); } catch { /* embedded browser */ }
+    }
+  }
+
   async function loadProjects(reselect) {
     const sequence = ++projectsRequestSequence;
     const list = await getJson('/api/projects');
@@ -1571,10 +1591,24 @@ textarea.input.comment-input { min-height: 72px; }
     state.started = true;
     const missing = !state.projects.some((p) => p.name === state.project);
     if (reselect && missing) {
+      const params = new URLSearchParams(location.search);
+      const requested = params.get('project');
+      const linked = state.projects.find((p) => p.name === requested);
       const saved = storedProject();
-      const next = state.projects.find((p) => p.name === saved) || state.projects[0];
+      const next = linked || state.projects.find((p) => p.name === saved) || state.projects[0];
       state.project = next ? next.name : null;
       resetBoard();
+      state.missingLink = !!(requested && !linked && next);
+      // Restore once, only for a project returned by the server, never on a poll.
+      if (linked) {
+        const view = params.get('view');
+        if (view === 'team' || view === 'brief') {
+          state.view = 'team';
+          renderState();
+          if (view === 'brief') knowledge.openProjectBrief();
+        } else if (view === 'project') openProjectPage();
+        else if (view === 'search') state.view = 'search';
+      }
     }
     renderHeader();
     renderSelectorList();
@@ -1659,6 +1693,7 @@ textarea.input.comment-input { min-height: 72px; }
       setSync('ok', 'обновлено ' + fmtTime(new Date()));
       syncTasks(visibleTasks, withFlash);
       if (state.view === 'team') team.refresh();
+      if (state.view === 'search' && !withFlash) knowledge.refreshOwners();
     } catch (e) {
       if (project !== state.project) return;
       clearTimeout(skeletonTimer);
@@ -2859,7 +2894,7 @@ textarea.input.comment-input { min-height: 72px; }
   });
 
   const knowledge = window.TaskCraftKnowledge({
-    $, h, state, getJson, postJson, openDrawer, closeDrawer, refreshTasks, statusLabel, statusDot, copyText, STATUSES, PRIORITIES,
+    $, h, state, getJson, postJson, openDrawer, closeDrawer, refreshTasks, statusLabel, statusDot, copyText, updateAddress, STATUSES, PRIORITIES,
     openSearch() {
       if (!state.project) return;
       closeSelector();
