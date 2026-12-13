@@ -5089,6 +5089,24 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_testing_claim_explains_why_run_check_is_unavailable() {
+        let (_dir, store) = bus_setup();
+        create_typed(&store, "check the handoff", "testing", None).unwrap();
+        register_worker(&store, "qa", "tester");
+        store
+            .task_claim_with_session("p", 1, "qa", false, None, Some("session-qa"))
+            .unwrap();
+        let tester = Worker {
+            agent: "qa".into(),
+            session: "session-qa".into(),
+            attempt: 1,
+        };
+        let error = store.check_candidate("p", 1, &tester, "rev").unwrap_err();
+        assert!(matches!(error, StoreError::Workflow(message)
+            if message.contains("no verified workflow") && message.contains("run-check")));
+    }
+
+    #[test]
     fn routed_claim_expiry_preserves_checkpoints_and_fences_old_attempt() {
         let (dir, store) = bus_setup();
         store
@@ -5147,7 +5165,10 @@ mod tests {
         assert_eq!(attempts.len(), 2);
         assert_eq!(attempts[0].outcome, Some(workflow::Outcome::Expired));
         assert_eq!(attempts[0].checkpoints, ["resume at test"]);
-        assert!(store.task_workflow("p", 1, checkpoint()).is_err());
+        assert!(matches!(
+            store.task_workflow("p", 1, checkpoint()),
+            Err(StoreError::Workflow(message)) if message == "stale workflow attempt"
+        ));
         let second = Worker {
             attempt: 2,
             ..first

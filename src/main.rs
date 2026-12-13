@@ -305,7 +305,8 @@ enum TaskCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Execute a local check and record stdout and exit status on the testing attempt.
+    /// Run a check on a submitted revision as the independent tester in a verified workflow.
+    /// For ordinary agent work handoffs, run the check separately and record the result with agent work.
     RunCheck {
         #[arg(long)]
         project: Option<String>,

@@ -189,7 +189,12 @@ impl Store {
         {
             return Err(reject("workflow action requires a live task claim"));
         }
-        let attempt = task.workflow.as_ref().and_then(|flow| flow.attempts.last());
+        let flow = task.workflow.as_ref().ok_or_else(|| {
+            reject(
+                "this task has no verified workflow. For a regular handoff, run checks separately and report via agent work. The run-check command requires a submitted revision and an independent tester.",
+            )
+        })?;
+        let attempt = flow.attempts.last();
         if !attempt.is_some_and(|a| {
             a.id == worker.attempt
                 && a.agent == worker.agent

@@ -205,6 +205,11 @@ During long checks the worker can renew the task lease with `workflow renew` and
 registration with `agent heartbeat`. Checkpoints record progress and what to do next.
 Lease expiry permits a fresh claim. A stale attempt cannot submit a late result.
 
+An ordinary `agent work … handoff --to testing` keeps the standard queue workflow.
+In that case run tests separately and record the result with `agent work … checkpoint`
+or `agent work … finish`. To require independent verification, start a verified workflow
+before the developer claims the task. Without it, `run-check` exits before starting the command.
+
 MCP workers use `task_workflow {project, id, action}`. For example, the action
 `{"operation":"verify","agent":"qa","session":"qa-1","attempt":2,"revision":"abc123","check":"race test","observed":"both IDs completed","exit_code":0}`
 records an external tester's report. The board distinguishes it from output captured by

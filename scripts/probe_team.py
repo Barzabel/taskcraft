@@ -2,6 +2,7 @@
 import argparse
 import json
 import subprocess
+import sys
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -75,7 +76,7 @@ def probe(exe, root):
         for i, client in enumerate(clients):
             client.call_tool("agent_register", {
                 "project": "lab", "agent_id": f"worker-{i}", "session_id": f"s-{i}",
-                "roles": ["analyst", "developer", "designer"],
+                "roles": ["analyst", "developer", "designer", "tester"],
             })
         first = clients[0]
         schemas = {tool["name"]: tool["inputSchema"] for tool in first.request("tools/list")["tools"]}
@@ -164,7 +165,44 @@ def probe(exe, root):
         assert added["items"][0]["focus"] == "бесплатный"
         assert "Гостевой доступ бесплатный" in first.call_tool("task_context", {"project": "lab", "id": 2})["text"]
         assert not json.loads(cli("task", "sources", "lab", "2", "--remove", "1"))["items"]
-        print("TEAM PROBE OK: retrieval, claim race, handoff, stale writes, context, dependency")
+        # A regular handoff can reach testing without a verified candidate. The
+        # CLI should explain that distinction before launching a local command.
+        first.call_tool("agent_work", work(0, "take", id=2))
+        first.call_tool("agent_work", work(0, "handoff", id=2, attempt=1, to="testing", summary="Check rev"))
+        testing = clients[1].call_tool("agent_work", work(1, "take", id=2))
+        assert testing["attempt"] == 2
+        before = (Path(root) / "lab/tasks.json").read_bytes()
+        marker = Path(root) / "ran-check"
+        rejected = subprocess.run([
+            exe, "--data-dir", root, "task", "run-check", "--project", "lab", "2",
+            "--agent", "worker-1", "--session", "s-1", "--attempt", "2", "--revision", "rev",
+            "--", sys.executable, "-c", "import pathlib,sys; pathlib.Path(sys.argv[1]).touch()", str(marker)
+        ], capture_output=True)
+        assert rejected.returncode and b"no verified workflow" in rejected.stderr, rejected.stderr
+        assert not marker.exists() and (Path(root) / "lab/tasks.json").read_bytes() == before
+        clients[1].call_tool("agent_work", work(1, "finish", id=2, attempt=2, result="Checked manually"))
+
+        # The verified path still captures an independent tester's stdout.
+        cli("task", "create", "lab", "Проверка расчёта", "--status", "pending")
+        flow = ["task", "workflow", "--project", "lab", "4"]
+        cli(*flow, "start", "--expected", "ok")
+        cli("task", "claim", "lab", "4", "--agent", "worker-0", "--session-id", "s-0")
+        cli(*flow, "submit", "--agent", "worker-0", "--session", "s-0", "--attempt", "1",
+            "--revision", "rev", "--summary", "Ready")
+        self_check = subprocess.run([
+            exe, "--data-dir", root, "task", "claim", "lab", "4",
+            "--agent", "worker-0", "--session-id", "s-0"
+        ], capture_output=True)
+        assert self_check.returncode and b"independent tester" in self_check.stderr, self_check.stderr
+        cli("task", "claim", "lab", "4", "--agent", "worker-1", "--session-id", "s-1")
+        cli("task", "run-check", "--project", "lab", "4", "--agent", "worker-1", "--session", "s-1",
+            "--attempt", "2", "--revision", "rev", "--", sys.executable, "-c", "print('ok')")
+        tasks = json.loads((Path(root) / "lab/tasks.json").read_text(encoding="utf-8"))["tasks"]
+        verified = next(t for t in tasks if t["id"] == 4)
+        last = verified["workflow"]["attempts"][-1]
+        assert verified["status"] == "completed" and last["captured_by_cli"]
+        assert last["report"]["observed"].strip() == "ok" and last["report"]["exit_code"] == 0
+        print("TEAM PROBE OK: retrieval, claim race, handoff, stale writes, context, dependency, run-check")
     finally:
         for client in clients:
             client.close_and_check_exit()
