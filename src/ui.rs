@@ -964,8 +964,14 @@ fn route(req: &Request, store: &Store) -> Vec<u8> {
         else {
             return json_response(400, &error_body("invalid id"));
         };
+        let Ok(brief_chars) = query_param(&req.query, "brief_chars")
+            .map(|s| s.parse::<usize>())
+            .transpose()
+        else {
+            return json_response(400, &error_body("invalid brief_chars"));
+        };
         return match query_param(&req.query, "project") {
-            Some(project) => process_json(store.team_status(&project, id)),
+            Some(project) => process_json(store.team_view(&project, id, brief_chars)),
             None => json_response(400, &error_body("missing query parameter: project")),
         };
     }
@@ -1231,6 +1237,18 @@ mod tests {
         s.task_create("p", "Metrics", "Budget", Some("backlog"), None, None, None)
             .unwrap();
         let get = |url, q| resp_parts(&route(&req("GET", url, q), &s));
+        let summary = get("/api/team", "project=p&brief_chars=500");
+        assert_eq!(summary.0, 200);
+        assert_eq!(summary.2["ids"], serde_json::json!([1]));
+        assert!(summary.2["text"].as_str().unwrap().contains("Metrics"));
+        for invalid in [
+            "project=p&brief_chars=499",
+            "project=p&brief_chars=oops",
+            "project=p&brief_chars=24001",
+            "project=p&brief_chars=6000&id=1",
+        ] {
+            assert_eq!(get("/api/team", invalid).0, 400);
+        }
         assert_eq!(
             get("/api/search", "project=p&q=budget").2["hits"][0]["id"],
             1

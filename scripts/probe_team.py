@@ -153,6 +153,13 @@ def probe(exe, root):
         assert len(status["queue"]) == 1 and status["queue"][0]["reason"] == "ready"
         assert "session" not in json.dumps(status)
         assert "Макет принят" in cli("task", "context", "lab", "2")
+        summary = first.call_tool("team_status", {"project": "lab", "brief_chars": 2000})
+        assert summary == json.loads(cli("agent", "team", "lab", "--brief", "--max-chars", "2000", "--json"))
+        assert summary["text"] == cli("agent", "team", "lab", "--brief", "--max-chars", "2000").strip()
+        assert summary["counts"]["completed"] >= 1 and "Макет принят" in summary["text"]
+        assert summary["chars"] == len(summary["text"]) <= 2000
+        assert first.call_tool_raw("team_status", {"project": "lab", "id": 1, "brief_chars": 2000})["isError"]
+        assert first.call_tool_raw("team_status", {"project": "lab", "brief_chars": 499})["isError"]
         added = json.loads(cli("task", "sources", "lab", "2", "--add", "1", "--focus", "бесплатный"))
         assert added["items"][0]["focus"] == "бесплатный"
         assert "Гостевой доступ бесплатный" in first.call_tool("task_context", {"project": "lab", "id": 2})["text"]

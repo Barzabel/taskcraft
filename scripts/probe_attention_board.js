@@ -70,5 +70,25 @@ async (page) => {
   await page.locator("#drawer-root").waitFor({ state: "hidden" });
   await panel.getByText("Действий пока нет").waitFor();
   if (await page.evaluate(() => document.documentElement.scrollWidth > innerWidth)) throw Error("Mobile overflow");
-  return "Attention OK: exact recipient, answer, superseded version, verdict, review, empty state and mobile";
+  // The team brief covers the whole project, including questions for a different recipient.
+  await page.locator("#team-nav").click();
+  await page.locator("#team-brief").click();
+  const brief = page.locator("#brief-text");
+  await page.locator("#brief-copy:enabled").waitFor();
+  const text = await brief.innerText();
+  if (!text.includes("Когда отправлять?") || !text.includes("Ожидание поставки") ||
+      text.includes("Какой вариант?") || text.includes("ждёт решения"))
+    throw Error("The project summary includes resolved work or lost an open issue");
+  await page.locator("#brief-size").selectOption("2000");
+  await page.locator("#brief-copy:enabled").waitFor();
+  for (const width of [320, 390, 840, 1366]) {
+    await page.setViewportSize({ width, height: 680 });
+    if (await brief.evaluate((el) => el.scrollWidth > el.clientWidth + 1)) throw Error("Brief overflow");
+  }
+  await brief.getByRole("button", { name: /Открыть задачу .*Ожидание поставки/ }).click();
+  await page.locator("#drawer-body .drawer-subject").filter({ hasText: "Ожидание поставки" }).waitFor();
+  await page.keyboard.press("Escape");
+  await page.locator("#team-brief:focus").waitFor();
+  await page.locator("#board-nav").click();
+  return "Attention OK: exact recipient, answer, superseded version, verdict, review, project brief and mobile";
 }

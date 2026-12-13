@@ -111,6 +111,15 @@ enum AgentCmd {
         /// Show this task's attempts, checkpoints and handoffs instead of the queue.
         #[arg(long)]
         id: Option<u64>,
+        /// Summarize recent results, ongoing work, next tasks and outstanding decisions.
+        #[arg(long, conflicts_with = "id")]
+        brief: bool,
+        /// Maximum characters in the project brief (500..24000, default 6000).
+        #[arg(long, requires = "brief")]
+        max_chars: Option<usize>,
+        /// Include structured counts and shown task IDs with the Markdown brief.
+        #[arg(long)]
+        json: bool,
     },
     /// Session-bound atomic task pickup, progress, handoff and completion.
     Work {
@@ -1851,10 +1860,24 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
             },
         },
         Command::Agent { cmd } => match cmd {
-            AgentCmd::Team { project, id } => println!(
-                "{}",
-                serde_json::to_string_pretty(&store.team_status(&project.unwrap(), id)?)?
-            ),
+            AgentCmd::Team {
+                project,
+                id,
+                brief,
+                max_chars,
+                json,
+            } => {
+                let view = store.team_view(
+                    &project.unwrap(),
+                    id,
+                    brief.then_some(max_chars.unwrap_or(6000)),
+                )?;
+                if brief && !json {
+                    println!("{}", view["text"].as_str().expect("project brief text"));
+                } else {
+                    println!("{}", serde_json::to_string_pretty(&view)?);
+                }
+            }
             AgentCmd::Work {
                 project,
                 agent,

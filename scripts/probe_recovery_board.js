@@ -22,6 +22,14 @@ async (page) => {
   };
   await notice.nth(1).waitFor();
   if ((await notice.count()) !== 2) throw Error('Disconnected work offered for return too early');
+  await page.locator('#team-nav').click();
+  await page.locator('#team-brief').click();
+  await page.locator('#brief-copy:enabled').waitFor();
+  const summary = page.locator('#brief-text');
+  if (!(await summary.innerText()).includes('Сверены договоры <aside>') || (await summary.locator('aside').count()))
+    throw Error('Missing or unsafe progress note in team summary');
+  await page.keyboard.press('Escape');
+  await page.locator('#board-nav').click();
   await open(1);
   await drawer.locator('.team-history summary').click();
   await drawer.locator('.team-attempt').filter({ hasText: 'Сверены договоры <aside>' }).waitFor();

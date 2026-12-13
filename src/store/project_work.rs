@@ -21,6 +21,36 @@ pub(super) struct ProjectWork {
 }
 
 impl ProjectWork {
+    fn open_questions(&self) -> impl Iterator<Item = &Decision> {
+        self.decisions
+            .iter()
+            .filter(|d| d.answer.is_none() && d.cancelled_at.is_none())
+    }
+
+    fn pending_materials(&self) -> impl Iterator<Item = &Submission> {
+        // A decision on the latest version never makes an earlier draft actionable again.
+        let mut seen = BTreeSet::new();
+        self.submissions
+            .iter()
+            .rev()
+            .filter(move |s| seen.insert(s.task) && s.verdict.is_none())
+    }
+
+    pub(super) fn pending_actions(&self, mut add: impl FnMut(u64, String)) {
+        for d in self.open_questions() {
+            add(d.task, format!("Вопрос · {} · {}", d.assignee, d.question));
+        }
+        for s in self.pending_materials() {
+            add(
+                s.task,
+                format!(
+                    "Материалы · {} · версия {} ждёт решения",
+                    s.author, s.version
+                ),
+            );
+        }
+    }
+
     pub(super) fn had_analysis(&self, id: u64) -> bool {
         self.timeline.get(&id).is_some_and(|stages| {
             stages
@@ -814,18 +844,14 @@ impl Store {
                 team::board_activity(&data, &view.task, &ts).map(|a| (view.task.id, a))
             })
             .collect();
-        let questions: Vec<_> = data.work.decisions.iter()
-            .filter(|d| d.answer.is_none() && d.cancelled_at.is_none() && visible.contains(&d.task))
+        let questions: Vec<_> = data.work.open_questions()
+            .filter(|d| visible.contains(&d.task))
             .map(|d| json!({"task": d.task, "id": d.id, "assignee": d.assignee, "question": d.question}))
             .collect();
-        // Only the most recent submission can receive a verdict, even if an older one is unanswered.
-        let mut seen = BTreeSet::new();
         let materials: Vec<_> = data
             .work
-            .submissions
-            .iter()
-            .rev()
-            .filter(|s| visible.contains(&s.task) && seen.insert(s.task) && s.verdict.is_none())
+            .pending_materials()
+            .filter(|s| visible.contains(&s.task))
             .map(|s| json!({"task": s.task, "version": s.version, "author": s.author}))
             .collect();
         Ok(
@@ -1018,7 +1044,14 @@ mod tests {
         .unwrap()["id"]
             .clone();
         let snapshot = || store.board_snapshot("p").unwrap()["attention"].clone();
+        let brief = || store.team_view("p", None, Some(2000)).unwrap();
         assert_eq!(snapshot()["questions"][0]["id"], id);
+        assert!(
+            brief()["text"]
+                .as_str()
+                .unwrap()
+                .contains("Вопрос · Ed · Ready?")
+        );
         for previous in [0, 1] {
             action(&store, json!({"action":"submit","task":1,"author":"Sam","summary":"Draft","previous":previous,"files":[]})).unwrap();
         }
@@ -1026,6 +1059,11 @@ mod tests {
             snapshot()["materials"],
             json!([{"task":1,"version":2,"author":"Sam"}])
         );
+        let summary = brief();
+        let text = summary["text"].as_str().unwrap();
+        assert!(text.contains("версия 2 ждёт решения"));
+        assert!(!text.contains("версия 1"));
+        assert_eq!(summary["ids"], json!([1]));
         action(&store, json!({"action":"judge","task":1,"actor":"Ed","version":2,"accepted":false,"note":"Revise"})).unwrap();
         action(
             &store,
@@ -1034,6 +1072,9 @@ mod tests {
         .unwrap();
         let empty = json!({"questions":[],"materials":[]});
         assert_eq!(snapshot(), empty);
+        let summary = brief();
+        let text = summary["text"].as_str().unwrap();
+        assert!(!text.contains("ждёт решения") && !text.contains("Ready?"));
         action(
             &store,
             json!({"action":"ask","task":1,"assignee":"Ed","question":"Again?"}),
@@ -1044,6 +1085,10 @@ mod tests {
             .task_update("p", 1, None, None, None, Some("deleted"), None, None, None)
             .unwrap();
         assert_eq!(snapshot(), empty);
+        let summary = brief();
+        assert_eq!(summary["ids"], json!([]));
+        assert_eq!(summary["counts"]["attention"], 0);
+        assert!(!summary["text"].as_str().unwrap().contains("Again?"));
     }
 
     #[test]

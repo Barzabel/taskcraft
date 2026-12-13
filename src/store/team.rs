@@ -5,6 +5,8 @@ use schemars::JsonSchema;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
 
+mod brief;
+
 #[derive(Debug, Clone, Deserialize, JsonSchema, Subcommand)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 pub enum WorkAction {
@@ -673,17 +675,38 @@ impl Store {
     }
 }
 
-fn queue_entry(data: &TasksFile, agents: &AgentsFile, t: &Task, ts: &str) -> Value {
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Reason {
+    Manual,
+    Blocked,
+    Disconnected,
+    Working,
+    Dependencies,
+    Human,
+    Expired,
+    Unstaffed,
+    Ready,
+}
+
+struct Placement<'a> {
+    reason: Reason,
+    blockers: Vec<u64>,
+    available: Vec<&'a str>,
+}
+
+fn placement<'a>(data: &TasksFile, agents: &'a AgentsFile, t: &Task, ts: &str) -> Placement<'a> {
     let blockers: Vec<_> = t
         .blocked_by
         .iter()
         .filter(|id| !resolved(&data.tasks, **id))
+        .copied()
         .collect();
     let available: Vec<_> = agents
         .agents
         .iter()
         .filter(|a| active_for(t, a, ts) && eligible_without_role(data, t, &a.agent_id, true, ts))
-        .map(|a| &a.agent_id)
+        .map(|a| a.agent_id.as_str())
         .collect();
     let history = data.work.assignments.get(&t.id);
     let last = history.and_then(|items| items.last());
@@ -697,17 +720,32 @@ fn queue_entry(data: &TasksFile, agents: &AgentsFile, t: &Task, ts: &str) -> Val
     });
     let active = t.claimed_by.is_some() && !lease_expired(t, ts);
     let reason = match t.status {
-        Status::Review | Status::Testing => "manual",
-        Status::Blocked => "blocked",
-        Status::InProgress if t.claimed_by.is_none() => "manual",
-        _ if active && offline => "disconnected",
-        _ if active => "working",
-        _ if !blockers.is_empty() => "dependencies",
-        _ if t.work_type == WorkType::Acceptance => "human",
-        _ if t.claimed_by.is_some() => "expired",
-        _ if available.is_empty() => "unstaffed",
-        _ => "ready",
+        Status::Review | Status::Testing => Reason::Manual,
+        Status::Blocked => Reason::Blocked,
+        Status::InProgress if t.claimed_by.is_none() => Reason::Manual,
+        _ if active && offline => Reason::Disconnected,
+        _ if active => Reason::Working,
+        _ if !blockers.is_empty() => Reason::Dependencies,
+        _ if t.work_type == WorkType::Acceptance => Reason::Human,
+        _ if t.claimed_by.is_some() => Reason::Expired,
+        _ if available.is_empty() => Reason::Unstaffed,
+        _ => Reason::Ready,
     };
+    Placement {
+        reason,
+        blockers,
+        available,
+    }
+}
+
+fn queue_entry(data: &TasksFile, agents: &AgentsFile, t: &Task, ts: &str) -> Value {
+    let Placement {
+        reason,
+        blockers,
+        available,
+    } = placement(data, agents, t, ts);
+    let history = data.work.assignments.get(&t.id);
+    let last = history.and_then(|items| items.last());
     let note = history.and_then(|items| last_note(items));
     let mut entry = json!({
         "id":t.id, "subject":t.subject, "work_type":t.work_type, "status":t.status,

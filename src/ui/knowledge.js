@@ -113,6 +113,50 @@ window.TaskCraftKnowledge = function ({
       loadContext();
     });
   }
+  $('team-brief').onclick = () => {
+    briefIds = [];
+    briefPicks = [];
+    dialog.showModal();
+    loadContext();
+  };
+  function projectLink(id, title, current) {
+    const link = button('#' + id + ' · ' + title, 'brief-task hit-title', async () => {
+      if (!state.byId.has(id)) await refreshTasks();
+      if (!dialog.open || current !== briefSequence) return;
+      if (!state.byId.has(id)) {
+        info.textContent = 'Задача больше недоступна. Обновите сводку.';
+        return;
+      }
+      dialog.close();
+      openDrawer(id, $('team-brief'));
+    });
+    link.setAttribute('aria-label', 'Открыть задачу #' + id + ' · ' + title);
+    return link;
+  }
+  function projectBody(data, current) {
+    // The server folds user-entered line breaks before producing this Markdown.
+    const ids = new Set(data.ids);
+    const nodes = [];
+    let row = null;
+    for (const line of data.text.split('\n')) {
+      if (!line) continue;
+      const match = /^- #(\d+) · (.+)$/.exec(line);
+      if (line.startsWith('### ')) {
+        row = null;
+        nodes.push(h('h3', { text: line.slice(4) }));
+      } else if (match && ids.has(Number(match[1]))) {
+        row = h('div', { class: 'brief-row' }, projectLink(Number(match[1]), match[2], current));
+        nodes.push(row);
+      } else if (row && line.startsWith('  ')) {
+        row.append(
+          h('div', { class: row.children.length === 1 ? 'hit-meta' : 'brief-detail', text: line.slice(2) }),
+        );
+      } else {
+        nodes.push(h('div', { class: nodes.length ? 'hit-meta' : 'brief-project', text: line }));
+      }
+    }
+    return nodes;
+  }
   function url(path, query) {
     return (
       '/api/' +
@@ -125,34 +169,50 @@ window.TaskCraftKnowledge = function ({
   }
   async function loadContext() {
     const current = ++briefSequence;
-    $('brief-title').textContent =
-      (briefIds.length === 1 ? 'Контекст задачи ' : 'Контекст задач ') +
-      briefIds.map((id) => '#' + id).join(', ');
+    const projectBrief = !briefIds.length;
+    $('brief-title').textContent = projectBrief
+      ? 'Сводка проекта'
+      : (briefIds.length === 1 ? 'Контекст задачи ' : 'Контекст задач ') +
+        briefIds.map((id) => '#' + id).join(', ');
     copy.disabled = true;
-    text.textContent = 'Собираем контекст…';
+    text.classList.toggle('is-project', projectBrief);
+    text.textContent = projectBrief ? 'Собираем сводку…' : 'Собираем контекст…';
     info.textContent = '';
     markdown = '';
     try {
-      const data = await postJson('/api/context', {
-        project: state.project,
-        id: briefIds[0],
-        picks: briefPicks,
-        max_chars: Number($('brief-size').value),
-      });
+      const size = Number($('brief-size').value);
+      const data = projectBrief
+        ? await getJson(url('team', { brief_chars: size }))
+        : await postJson('/api/context', {
+            project: state.project,
+            id: briefIds[0],
+            picks: briefPicks,
+            max_chars: size,
+          });
       if (current !== briefSequence) return;
       markdown = data.text;
-      const body = markdown.split('\n').map((line, i) => {
-        const node = line.startsWith('### ') ? h('strong', { text: line.slice(4) }) : line;
-        return [i ? '\n' : '', node];
-      });
-      text.replaceChildren(...body.flat());
+      const body = projectBrief
+        ? projectBody(data, current)
+        : markdown
+            .split('\n')
+            .flatMap((line, i) => [
+              i ? '\n' : '',
+              line.startsWith('### ') ? h('strong', { text: line.slice(4) }) : line,
+            ]);
+      text.replaceChildren(...body);
       text.scrollTop = 0;
-      info.textContent = [data.chars + ' симв.', data.truncated ? 'Выдержки сокращены' : '', ...data.warnings]
+      info.textContent = [
+        data.chars + ' симв.',
+        data.truncated ? (projectBrief ? 'Сводка сокращена' : 'Выдержки сокращены') : '',
+        ...(data.warnings || []),
+      ]
         .filter(Boolean)
         .join(' · ');
       copy.disabled = false;
     } catch (e) {
-      if (current === briefSequence) text.textContent = 'Не удалось собрать контекст. ' + e.message;
+      if (current === briefSequence)
+        text.textContent =
+          (projectBrief ? 'Не удалось собрать сводку. ' : 'Не удалось собрать контекст. ') + e.message;
     }
   }
   $('brief-close').onclick = () => dialog.close();
@@ -175,7 +235,11 @@ window.TaskCraftKnowledge = function ({
       const selection = getSelection();
       selection.selectAllChildren(text);
     }
-    info.textContent = ok ? 'Контекст скопирован в Markdown' : 'Текст выделен. Скопируйте его вручную.';
+    info.textContent = ok
+      ? briefIds.length
+        ? 'Контекст скопирован в Markdown'
+        : 'Сводка скопирована в Markdown'
+      : 'Текст выделен. Скопируйте его вручную.';
   };
 
   const filterOptions = h('div', { id: 'find-options', class: 'find-options' });

@@ -28,6 +28,8 @@ Windows: use `target\release\taskcraft-cli.exe`.
 
 ## Find earlier work and brief an agent
 
+Open **Команда → Сводка проекта** for pending decisions, blockers, current assignments and recent results. Click a title to open its card, or copy the summary as Markdown. In a terminal run `taskcraft-cli agent team taskcraft --brief`. MCP clients can pass `{"project":"taskcraft","brief_chars":6000}` to `team_status`. Dates on completed cards reflect their last update.
+
 On the board press **/** to open **Поиск**. Search task fields, comments, attachments, journal entries, decisions, checks and handoffs. **Исследования** also finds older research filed under general tasks. Select up to five cards across searches. Each card keeps its own query and source filter when you copy a combined Markdown brief.
 
 Use **Найти источники** on a destination card, select evidence, then **Закрепить в задаче**. Check the preview and add a note for the next worker. Each brief reads current passages from the source cards. Use **Изменить** to refine a saved query. **Команда** shows available workers and blockers. Open **История команды** in a card for handoffs and checkpoints. The board does not start model processes.
@@ -105,7 +107,7 @@ taskcraft-cli agent heartbeat [<project>] --agent-id <id> --session-id <id> [--c
 taskcraft-cli agent drain [<project>] --agent-id <id> --session-id <id>
 taskcraft-cli agent deregister [<project>] --agent-id <id> --session-id <id>
 taskcraft-cli agent list [<project>]
-taskcraft-cli agent team [<project>] [--id <task-id>]
+taskcraft-cli agent team [<project>] [--id <task-id> | --brief [--max-chars <n>]] [--json]
 taskcraft-cli agent work [<project>] --agent <name> --session <id> <take|renew|checkpoint|handoff|release|finish> [options]
 taskcraft-cli journal append [<project>] <text> [--author <name>]
 taskcraft-cli journal read [<project>] [--limit <N>]
