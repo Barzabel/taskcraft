@@ -99,7 +99,7 @@ window.TaskCraftTeam = function ({
         text: [
           '#' + t.id,
           types[t.work_type],
-          t.status === 'in_progress' ? 'В работе' : statusLabel(t),
+          t.status === 'in_progress' ? (t.recovery ? 'Работа прервана' : 'В работе') : statusLabel(t),
           t.verified ? 'С проверкой тестировщиком' : '',
           t.attempt ? 'Попытка ' + t.attempt : '',
         ]
@@ -157,7 +157,124 @@ window.TaskCraftTeam = function ({
     }
   }
 
+  function recoverTask(t, project, recovery) {
+    const owner = h('select', { class: 'input', disabled: true });
+    const hint = h('p', { role: 'status' });
+    const error = h('p', { role: 'alert', hidden: true });
+    const send = h('button', {
+      type: 'submit',
+      class: 'btn btn-primary',
+      text: 'Подтвердить возврат',
+      disabled: true,
+    });
+    const form = h(
+      'form',
+      {},
+      h('p', { text: 'Этап «' + types[t.work_type] + '», заметки и источники сохранятся.' }),
+      h('label', {}, 'Следующий исполнитель', owner),
+      hint,
+      send,
+      error,
+    );
+    const details = h(
+      'details',
+      { class: 'team-publish team-recovery' },
+      h('summary', { text: 'Вернуть в очередь' }),
+      form,
+    );
+    const live = () => details.isConnected && state.project === project;
+    let loading = 0,
+      saving = false;
+    async function loadCandidates() {
+      const seq = ++loading;
+      if (!details.open || saving) return;
+      send.disabled = owner.disabled = true;
+      owner.replaceChildren();
+      hint.textContent = 'Проверяем доступных исполнителей…';
+      try {
+        const data = await getJson('/api/team?project=' + encodeURIComponent(project));
+        if (!live() || seq !== loading) return;
+        const current = data.queue.find((row) => row.id === t.id);
+        const now = current?.recovery;
+        if (
+          !now ||
+          now.attempt !== recovery.attempt ||
+          now.agent !== recovery.agent ||
+          now.lease_until !== recovery.lease_until ||
+          current.owner !== t.owner
+        ) {
+          hint.textContent = 'Назначение уже изменилось. Обновляем задачу…';
+          await refreshTasks();
+          return;
+        }
+        const names = current.recovery_candidates;
+        owner.replaceChildren(
+          h('option', { value: '', text: 'Без назначения' }),
+          ...names.map((name) => h('option', { value: name, text: name })),
+        );
+        owner.value = names.includes(t.owner) ? t.owner : '';
+        const describe = () => {
+          hint.textContent = owner.value
+            ? 'Задача будет ждать, пока её возьмёт ' + owner.value + '.'
+            : (t.owner ? 'Назначение на ' + t.owner + ' будет снято. ' : '') +
+              (names.length
+                ? 'Задачу сможет взять любой агент нужной роли.'
+                : 'Сейчас нет подходящих агентов. Задача останется в очереди до их подключения.');
+        };
+        owner.onchange = () => {
+          error.hidden = true;
+          describe();
+        };
+        describe();
+        send.disabled = owner.disabled = false;
+      } catch (_) {
+        if (!live() || seq !== loading) return;
+        hint.textContent = 'Не удалось проверить очередь. Закройте и снова раскройте форму.';
+      }
+    }
+    details.ontoggle = () => {
+      error.hidden = true;
+      loadCandidates();
+    };
+    form.onsubmit = async (e) => {
+      e.preventDefault();
+      if (!live() || send.disabled || saving) return;
+      saving = send.disabled = owner.disabled = true;
+      error.hidden = true;
+      try {
+        await postJson('/api/tasks/' + t.id + '/queue?project=' + encodeURIComponent(project), {
+          previous_status: t.status,
+          previous_type: t.work_type,
+          previous_owner: t.owner,
+          work_type: t.work_type,
+          owner: owner.value || null,
+          recover: recovery,
+        });
+        if (state.project === project) {
+          hint.textContent = 'Задача возвращена в очередь.';
+          await refreshTasks();
+        }
+      } catch (err) {
+        if (!live()) return;
+        error.hidden = false;
+        error.textContent = err.network
+          ? 'Нет связи с TaskCraft. Проверьте состояние задачи.'
+          : err.status === 409
+            ? err.message
+            : 'Не удалось вернуть задачу в очередь. Проверьте состояние задачи и повторите попытку.';
+        saving = send.disabled = owner.disabled = false;
+        if (err.status === 409) {
+          await refreshTasks();
+          if (live()) await loadCandidates();
+        }
+        if (live() && details.open) (owner.disabled ? details.querySelector('summary') : owner).focus();
+      }
+    };
+    return details;
+  }
+
   function publish(t) {
+    if (t.activity?.recovery) return recoverTask(t, state.project, t.activity.recovery);
     if (
       t.workflow ||
       t.claimed_by ||
@@ -258,6 +375,7 @@ window.TaskCraftTeam = function ({
         completed: 'Завершено',
         handoff: 'Передано на этап «' + types[item.to] + '»',
         released: 'Возврат в очередь',
+        requeued: 'Возвращено в очередь после истечения срока',
         expired: 'Истёк срок работы',
       })[item.state];
     const content = h('div', { class: 'team-attempts' });
@@ -271,7 +389,7 @@ window.TaskCraftTeam = function ({
       'div',
       { class: 'team-headline' },
       h('strong', { text: label(latest) }),
-      latest.state === 'working'
+      latest.state === 'working' || t.activity.recovery
         ? h('span', { class: 'hit-meta', text: latest.agent + ' · до ' + fmtDateTime(t.lease_until) })
         : null,
     );

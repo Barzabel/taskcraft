@@ -97,6 +97,15 @@ pub struct Receipt {
 
 pub(super) type History = BTreeMap<u64, Vec<Assignment>>;
 
+/// Public precondition for a manual return. It cannot authorize worker writes.
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct Recovery {
+    agent: String,
+    attempt: u64,
+    lease_until: String,
+}
+
 impl Assignment {
     // Never serialize the raw assignment outside the on-disk project file.
     fn public_view(&self, task: &Task, ts: &str, with_notes: bool) -> Value {
@@ -118,17 +127,59 @@ impl Assignment {
         view
     }
 
+    fn matches_claim(&self, t: &Task) -> bool {
+        self.outcome.is_none()
+            && self.work_type == t.work_type
+            && t.workflow.is_none()
+            && t.status == Status::InProgress
+            && t.claimed_by.as_ref() == Some(&self.agent)
+    }
+
     fn is_current(&self, t: &Task, agent: &str, session: &str, attempt: u64, ts: &str) -> bool {
         self.number == attempt
             && self.agent == agent
             && self.session == session
-            && self.outcome.is_none()
-            && self.work_type == t.work_type
-            && t.workflow.is_none()
-            && t.status == Status::InProgress
-            && t.claimed_by.as_deref() == Some(agent)
+            && self.matches_claim(t)
             && !lease_expired(t, ts)
     }
+
+    fn recovery(&self, t: &Task, ts: &str) -> Option<Recovery> {
+        if !self.matches_claim(t) || !lease_expired(t, ts) {
+            return None;
+        }
+        Some(Recovery {
+            agent: self.agent.clone(),
+            attempt: self.number,
+            lease_until: t.lease_until.clone()?,
+        })
+    }
+}
+
+/// Warn the next worker even if the previous one never wrote a checkpoint.
+pub(super) fn interruption(history: &History, t: &Task) -> Option<String> {
+    if t.workflow.is_some() || !matches!(t.status, Status::Pending | Status::InProgress) {
+        return None;
+    }
+    let (last, earlier) = history.get(&t.id)?.split_last()?;
+    let interrupted = if last.matches_claim(t) && lease_expired(t, &now()) {
+        last
+    } else {
+        let previous = if last.matches_claim(t) && last.notes.is_empty() {
+            earlier.last()?
+        } else {
+            last
+        };
+        if !matches!(previous.outcome.as_deref(), Some("expired" | "requeued")) {
+            return None;
+        }
+        previous
+    };
+    (interrupted.work_type == t.work_type).then(|| {
+        format!(
+            "Прервана попытка №{} ({}). Проверьте уже выполненные изменения перед повтором.",
+            interrupted.number, interrupted.agent
+        )
+    })
 }
 
 pub(super) fn board_activity(data: &TasksFile, t: &Task, ts: &str) -> Option<Value> {
@@ -141,6 +192,7 @@ pub(super) fn board_activity(data: &TasksFile, t: &Task, ts: &str) -> Option<Val
     Some(json!({
         "latest": last.map(|a| a.public_view(t, ts, false)),
         "managed": last.is_some_and(|a| a.outcome.is_none()),
+        "recovery": last.and_then(|a| a.recovery(t, ts)),
         "last_note": history.and_then(|items| last_note(items)),
         "source_revision": book.map(|b| b.revision),
         "source_ids": book.into_iter().flat_map(|b| b.items.iter().map(|item| item.id)).collect::<Vec<_>>(),
@@ -217,6 +269,10 @@ fn compatible(t: &Task, a: &AgentRegistration) -> bool {
         .any(|r| allowed_claimant_roles(t.work_type).contains(&r.as_str()))
 }
 
+fn active_for(t: &Task, a: &AgentRegistration, ts: &str) -> bool {
+    a.state == AgentState::Active && !registration_expired(a, ts) && compatible(t, a)
+}
+
 fn receipt(task: &Task, attempt: u64) -> Receipt {
     Receipt {
         id: task.id,
@@ -277,8 +333,8 @@ impl Store {
         Ok(())
     }
 
-    /// Publish or reroute only unclaimed cards. Compare the routing fields the human saw
-    /// so a stale drawer cannot undo another person's assignment or a worker's handoff.
+    /// Compare the routing fields the human saw. Only an exact match on the last expired
+    /// assignment can also return a claimed task, in the same write as the new routing.
     pub fn queue_for_team(
         &self,
         project: &str,
@@ -297,28 +353,62 @@ impl Store {
             .iter_mut()
             .find(|t| t.id == id && t.status != Status::Deleted)
             .ok_or_else(|| StoreError::TaskNotFound(id, project.into()))?;
-        if task.claimed_by.is_some()
-            || task.workflow.is_some()
-            || !matches!(
-                task.status,
-                Status::Backlog | Status::Refinement | Status::Pending
-            )
+        let changed = || conflict("Задача изменилась. Откройте её заново и проверьте назначение.");
+        if task.workflow.is_some()
             || task.status != request.previous_status
             || task.work_type != request.previous_type
             || task.owner != request.previous_owner
         {
-            return Err(conflict(
-                "Задача изменилась. Откройте её заново и проверьте назначение.",
-            ));
+            return Err(changed());
         }
-        task.work_type = next;
-        task.owner = request
+        let ts = now();
+        let owner = request
             .owner
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty());
-        self.validate_task_owner(&dir, project, task)?;
+        if let Some(expected) = request.recover {
+            let last = data
+                .work
+                .assignments
+                .get_mut(&id)
+                .and_then(|items| items.last_mut())
+                .filter(|a| a.recovery(task, &ts).as_ref() == Some(&expected))
+                .ok_or_else(changed)?;
+            if next != task.work_type {
+                return Err(changed());
+            }
+            if let Some(name) = &owner
+                && !self
+                    .load_agents(&dir, project)?
+                    .agents
+                    .iter()
+                    .any(|a| &a.agent_id == name && active_for(task, a, &ts))
+            {
+                return Err(conflict(
+                    "Исполнитель недоступен. Выберите другого агента или верните задачу без назначения.",
+                ));
+            }
+            last.outcome = Some("requeued".into());
+            last.ended_at = Some(ts.clone());
+            task.claimed_by = None;
+            task.claimed_at = None;
+            task.lease_until = None;
+            task.owner = owner;
+        } else {
+            if task.claimed_by.is_some()
+                || !matches!(
+                    task.status,
+                    Status::Backlog | Status::Refinement | Status::Pending
+                )
+            {
+                return Err(changed());
+            }
+            task.work_type = next;
+            task.owner = owner;
+            self.validate_task_owner(&dir, project, task)?;
+        }
         task.status = Status::Pending;
-        task.updated_at = now();
+        task.updated_at = ts;
         project_work::save(&dir, &mut data)?;
         Ok(self.view(&data, data.tasks.iter().find(|t| t.id == id).unwrap()))
     }
@@ -592,12 +682,7 @@ fn queue_entry(data: &TasksFile, agents: &AgentsFile, t: &Task, ts: &str) -> Val
     let available: Vec<_> = agents
         .agents
         .iter()
-        .filter(|a| {
-            !registration_expired(a, ts)
-                && a.state == AgentState::Active
-                && compatible(t, a)
-                && eligible_without_role(data, t, &a.agent_id, true, ts)
-        })
+        .filter(|a| active_for(t, a, ts) && eligible_without_role(data, t, &a.agent_id, true, ts))
         .map(|a| &a.agent_id)
         .collect();
     let history = data.work.assignments.get(&t.id);
@@ -624,12 +709,26 @@ fn queue_entry(data: &TasksFile, agents: &AgentsFile, t: &Task, ts: &str) -> Val
         _ => "ready",
     };
     let note = history.and_then(|items| last_note(items));
-    json!({
+    let mut entry = json!({
         "id":t.id, "subject":t.subject, "work_type":t.work_type, "status":t.status,
         "owner":t.owner, "claimed_by":t.claimed_by, "lease_until":t.lease_until,
         "verified":t.workflow.is_some(), "reason":reason, "blockers":blockers, "available":available,
         "attempt":last.map(|a|a.number), "last_note":note
-    })
+    });
+    // The prospective owner is not constrained by the old assignment. Dependencies
+    // still apply to actual pickup after a return.
+    if let Some(recovery) = last.and_then(|a| a.recovery(t, ts)) {
+        entry["recovery"] = json!(recovery);
+        entry["recovery_candidates"] = json!(
+            agents
+                .agents
+                .iter()
+                .filter(|a| active_for(t, a, ts))
+                .map(|a| &a.agent_id)
+                .collect::<Vec<_>>()
+        );
+    }
+    entry
 }
 
 #[derive(Debug, Deserialize)]
@@ -640,6 +739,7 @@ pub struct QueueRequest {
     pub previous_owner: Option<String>,
     pub work_type: String,
     pub owner: Option<String>,
+    recover: Option<Recovery>,
 }
 
 #[cfg(test)]
@@ -682,6 +782,205 @@ mod tests {
             attempt,
             result: "evidence".into(),
         }
+    }
+
+    fn expire_first(store: &Store, root: &tempfile::TempDir) {
+        let dir = root.path().join("p");
+        let mut data = store.load_tasks(&dir, "p").unwrap();
+        data.tasks[0].lease_until = Some("2001-01-01T00:00:00Z".into());
+        project_work::save(&dir, &mut data).unwrap();
+    }
+
+    fn recovery_request(attempt: u64, owner: Option<&str>) -> QueueRequest {
+        serde_json::from_value(json!({
+            "previous_status":"in_progress", "previous_type":"analysis", "previous_owner":"a",
+            "work_type":"analysis", "owner":owner,
+            "recover":{"agent":"a","attempt":attempt,"lease_until":"2001-01-01T00:00:00Z"}
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn recovery_preserves_work_and_routes_only_to_an_active_compatible_agent() {
+        let (root, s) = setup();
+        for (agent, role) in [("b", "analyst"), ("dev", "developer")] {
+            s.agent_register(
+                "p",
+                agent,
+                Some("private-session"),
+                vec![role.into()],
+                vec![],
+                None,
+            )
+            .unwrap();
+        }
+        s.task_create(
+            "p",
+            "Plan",
+            "Скидка для гостей",
+            Some("completed"),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        s.task_sources(
+            "p",
+            1,
+            serde_json::from_value(json!({"add":[{"id":2}]})).unwrap(),
+            None,
+        )
+        .unwrap();
+        s.agent_work("p", "a", "s", take()).unwrap();
+        s.agent_work(
+            "p",
+            "a",
+            "s",
+            Checkpoint {
+                id: 1,
+                attempt: 1,
+                note: "Сверены договоры".into(),
+            },
+        )
+        .unwrap();
+        s.agent_deregister("p", "a", "s").unwrap();
+        let board = || s.board_snapshot("p").unwrap()["activity"]["1"].clone();
+        assert!(board()["recovery"].is_null());
+        expire_first(&s, &root);
+        let entry = s.team_status("p", None).unwrap()["queue"][0].clone();
+        assert_eq!(entry["recovery_candidates"], json!(["b"]));
+        assert_eq!(board()["recovery"], entry["recovery"]);
+        assert_eq!(entry["recovery"]["attempt"], 1);
+        assert!(!entry.to_string().contains("private-session"));
+        let path = root.path().join("p/tasks.json");
+        let before = fs::read(&path).unwrap();
+        for invalid in ["a", "dev", "missing"] {
+            assert!(
+                s.queue_for_team("p", 1, recovery_request(1, Some(invalid)))
+                    .is_err()
+            );
+            assert_eq!(fs::read(&path).unwrap(), before);
+        }
+        let returned = s
+            .queue_for_team("p", 1, recovery_request(1, Some("b")))
+            .unwrap()
+            .task;
+        assert_eq!(returned.owner.as_deref(), Some("b"));
+        assert_eq!(returned.status, Status::Pending);
+        assert!(
+            returned.claimed_by.is_none()
+                && returned.claimed_at.is_none()
+                && returned.lease_until.is_none()
+        );
+        assert!(board()["recovery"].is_null());
+        assert_eq!(board()["managed"], false);
+        assert_eq!(board()["latest"]["state"], "requeued");
+        assert!(s.queue_for_team("p", 1, recovery_request(1, None)).is_err());
+        let receipt = s
+            .agent_work(
+                "p",
+                "b",
+                "private-session",
+                Take {
+                    id: Some(1),
+                    lease_ttl: None,
+                    any_owner: false,
+                    context_chars: Some(2000),
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(receipt.attempt, 2);
+        let context = receipt.context.unwrap();
+        for detail in [
+            "Прервана попытка №1",
+            "Сверены договоры",
+            "Скидка для гостей",
+        ] {
+            assert!(
+                context.text.contains(detail),
+                "missing {detail}: {}",
+                context.text
+            );
+        }
+        assert_eq!(context.sources.items[0].link.id, 2);
+        s.agent_work(
+            "p",
+            "b",
+            "private-session",
+            Checkpoint {
+                id: 1,
+                attempt: 2,
+                note: "Сверка продолжена".into(),
+            },
+        )
+        .unwrap();
+        assert!(
+            !s.task_context("p", 1, None)
+                .unwrap()
+                .text
+                .contains("Прервана попытка")
+        );
+        s.agent_work("p", "b", "private-session", finish(2))
+            .unwrap();
+        assert!(
+            !s.task_context("p", 1, None)
+                .unwrap()
+                .text
+                .contains("Прервана попытка")
+        );
+    }
+
+    #[test]
+    fn recovery_cannot_displace_a_newer_attempt_even_after_its_lease_expires() {
+        let (root, s) = setup();
+        s.task_update(
+            "p",
+            1,
+            Some(&"Длинное название ".repeat(100)),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let path = root.path().join("p/tasks.json");
+        let reject = |req| {
+            let before = fs::read(&path).unwrap();
+            assert!(s.queue_for_team("p", 1, req).is_err());
+            assert_eq!(fs::read(&path).unwrap(), before);
+        };
+        s.agent_work("p", "a", "s", take()).unwrap();
+        reject(recovery_request(1, None));
+        expire_first(&s, &root);
+        let fresh = s.agent_work("p", "a", "s", take()).unwrap().unwrap();
+        assert_eq!(fresh.attempt, 2);
+        let short = s.task_context("p", 1, Some(500)).unwrap();
+        assert!(short.chars <= 500 && short.text.contains("Прервана попытка №1"));
+        assert!(
+            s.task_context("p", 1, None)
+                .unwrap()
+                .text
+                .contains("Прервана попытка №1")
+        );
+        reject(recovery_request(1, None));
+        expire_first(&s, &root);
+        reject(recovery_request(1, None));
+        let mut changed_role = recovery_request(2, None);
+        changed_role.work_type = "development".into();
+        reject(changed_role);
+        s.queue_for_team("p", 1, recovery_request(2, None)).unwrap();
+        assert!(s.task_get("p", 1).unwrap().task.owner.is_none());
+        assert!(s.agent_work("p", "a", "s", finish(2)).is_err());
+        assert_eq!(
+            s.agent_work("p", "a", "s", take())
+                .unwrap()
+                .unwrap()
+                .attempt,
+            3
+        );
     }
 
     #[test]
@@ -880,6 +1179,7 @@ mod tests {
             previous_owner: Some("a".into()),
             work_type: "design".into(),
             owner,
+            recover: None,
         };
         assert!(s.queue_for_team("p", 1, change(Some("a".into()))).is_err());
         assert!(

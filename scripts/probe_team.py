@@ -10,6 +10,40 @@ from threading import Barrier
 from probe_mcp import DEFAULT_EXE, McpStdioClient
 
 
+def recovery_fixture(exe, root):
+    """Prepare a fresh, isolated board before starting the server."""
+    project = "recovery-probe"
+
+    def cli(*args):
+        subprocess.check_output([exe, "--data-dir", root, *args])
+
+    cli("project", "create", project)
+    for who, role in [("old", "analyst"), ("next", "analyst"), ("dev", "developer")]:
+        cli("agent", "register", project, "--agent-id", who, "--session-id", "test-" + who,
+            "--role", role, "--lease-ttl", "3600")
+    for title, owner in [
+        ("Сверить оплату за гостевой доступ", ["--owner", "old"]),
+        ("Уточнить правила оплаты", []),
+        ("Проверить срок договора", []),
+    ]:
+        cli("task", "create", project, title, "--work-type", "analysis", "--status", "pending", *owner)
+    cli("task", "create", project, "Условия гостевого доступа",
+        "--description", "До трёх гостей входят в подписку", "--status", "completed")
+    cli("task", "sources", project, "1", "--add", "4", "--source", "description", "--focus", "гостей")
+    worker = ["agent", "work", project, "--agent", "old", "--session", "test-old"]
+    for task in ["1", "2", "3"]:
+        cli(*worker, "take", "--id", task, "--lease-ttl", "3600")
+    cli(*worker, "checkpoint", "--id", "1", "--attempt", "1", "--note", "Сверены договоры <aside>")
+    cli("agent", "deregister", project, "--agent-id", "old", "--session-id", "test-old")
+    # Expire only 1 and 2. Task 3 has lost contact but its lease is still valid.
+    path = Path(root) / project / "tasks.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    for task in data["tasks"]:
+        if task["id"] in (1, 2):
+            task["lease_until"] = "2001-01-01T00:00:00Z"
+    path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+
+
 def probe(exe, root):
     def cli(*args):
         return subprocess.check_output([exe, "--data-dir", root, *args]).decode("utf-8")
@@ -132,6 +166,16 @@ def probe(exe, root):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--exe", default=DEFAULT_EXE)
+    parser.add_argument("--recovery-board", type=int, metavar="PORT",
+                        help="Serve a temporary project for probe_recovery_board.js")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="taskcraft-team-") as directory:
-        probe(str(Path(args.exe).resolve()), directory)
+        exe = str(Path(args.exe).resolve())
+        if args.recovery_board is None:
+            probe(exe, directory)
+        else:
+            recovery_fixture(exe, directory)
+            try:
+                subprocess.run([exe, "--data-dir", directory, "ui", "--port", str(args.recovery_board)], check=True)
+            except KeyboardInterrupt:
+                pass  # The board also receives Ctrl+C. Clean up the temporary project.

@@ -1065,7 +1065,14 @@ fn brief_card(
             .join(", ");
         header.push_str(&format!("Источники: {ids}\n"));
     }
-    let (text, truncated) = brief(header, fragments, budget);
+    // Reserve the interruption warning even when the subject alone exceeds the header budget.
+    let notice = team::interruption(&data.work.assignments, task)
+        .map(|s| format!("\n{}", shorten(&s, budget / 2)))
+        .unwrap_or_default();
+    let (mut text, truncated) = brief(header, fragments, budget - notice.chars().count());
+    if !notice.is_empty() {
+        text.insert_str(text.find('\n').unwrap_or(text.len()), &notice);
+    }
     (text, truncated || clipped)
 }
 

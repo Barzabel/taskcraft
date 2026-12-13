@@ -477,11 +477,12 @@ textarea.input.comment-input { min-height: 72px; }
 .team-layout .hit-meta { font-size:13px; }
 .team-reason { margin-top:5px; font-size:13px; color:var(--text-2); }
 .team-issue { color:var(--warn); }
+.card-claim.is-expired { color:var(--warn); border-color:currentColor; }
 .team-live { color:var(--ok); }
 .team-person { display:flex; flex-wrap:wrap; gap:4px 10px; align-items:baseline; justify-content:space-between; }
 .team-person small { font-size:12px; }
 .team-empty { margin:0; padding:16px; color:var(--text-2); }
-.team-publish { border-block:1px solid var(--border); padding:12px 0; margin:16px 0; }
+.team-publish { border-block:1px solid var(--border); padding:12px 0; margin:16px 0; overflow-wrap:anywhere; }
 .team-publish summary { cursor:pointer; color:var(--accent); font-weight:500; }
 .team-publish label { display:block; font-size:13px; margin:10px 0; }
 .team-publish .input { margin-top:4px; }
@@ -911,6 +912,7 @@ textarea.input.comment-input { min-height: 72px; }
     return 'data\\' + state.project + '\\' + name;
   }
   function statusLabel(t) {
+    if (t.activity?.recovery) return 'Срок истёк';
     if (t.activity?.managed && t.status === 'in_progress') return 'В работе';
     const s = STATUS_BY_KEY[t.status];
     return s ? s.label : String(t.status);
@@ -1091,6 +1093,12 @@ textarea.input.comment-input { min-height: 72px; }
       });
     }
     for (const task of state.tasks) {
+      const interrupted = task.activity?.recovery;
+      if (interrupted) rows.push({
+        kind: 'recover', task: task.id, title: task.subject,
+        detail: '#' + task.id + ' · Истёк срок работы · ' + interrupted.agent + ' · Попытка ' + interrupted.attempt,
+        verb: 'В очередь',
+      });
       const review = !task.workflow && task.status === 'review';
       const acceptance = task.work_type === 'acceptance' && !task.human_accepted &&
         (task.status === 'completed' || (!task.workflow && ['pending', 'in_progress'].includes(task.status) && !waitingFor(task).length));
@@ -1124,6 +1132,14 @@ textarea.input.comment-input { min-height: 72px; }
           }, { once: true });
         } else {
           openDrawer(row.task, button);
+          if (row.kind === 'recover') {
+            const details = el.drawerBody.querySelector('.team-recovery');
+            if (details) {
+              details.open = true;
+              details.querySelector('summary').focus();
+            }
+            return;
+          }
           const action = row.kind === 'review' ? '#review-approve' :
             state.byId.get(row.task)?.status === 'completed' ? '.accept-flag' : 'select[aria-label^="Статус задачи"]';
           el.drawerBody.querySelector(action)?.focus();
@@ -1196,11 +1212,14 @@ textarea.input.comment-input { min-height: 72px; }
     prioChip.dataset.priority = prio.key;
     prioChip.classList.toggle('is-critical', prio.key === 'critical');
     const claimedBy = typeof t.claimed_by === 'string' ? t.claimed_by : '';
+    const expired = !!t.activity?.recovery;
     subject.setAttribute('aria-label', '#' + t.id + ' ' + statusLabel(t)
-      + ', приоритет ' + prio.label + (claimedBy ? ', взято агентом ' + claimedBy : '') + ': ' + t.subject);
+      + ', приоритет ' + prio.label + (claimedBy ? (expired ? ', последний агент ' : ', взято агентом ') + claimedBy : '') + ': ' + t.subject);
     const claim = card.querySelector('.card-claim');
+    claim.textContent = expired ? 'срок работы истёк' : 'взято агентом';
+    claim.classList.toggle('is-expired', expired);
     claim.hidden = !claimedBy;
-    claim.title = claimedBy ? claimedBy + (t.lease_until ? ' · lease до ' + fmtDateTime(t.lease_until) : '') : '';
+    claim.title = claimedBy ? claimedBy + (t.lease_until ? ' · до ' + fmtDateTime(t.lease_until) : '') : '';
     // #85: ревьюер карточки — отдельный чип рядом с claim-бейджем (гайд #84: карточка/drawer).
     // #85: карточка в ревью несёт чип «Ревью» рядом с чипом ревьюера.
     card.querySelector('.card-review-status').hidden = t.status !== 'review';
@@ -1868,7 +1887,7 @@ textarea.input.comment-input { min-height: 72px; }
   function statusField(t) {
     if (t.activity?.managed) return field('Статус', statusLabel(t),
       h('p', { class:'field-hint', text:t.activity.latest.state === 'expired'
-        ? 'Срок работы истёк. Следующий агент может забрать задачу из очереди.'
+        ? 'Задачу может забрать подходящий агент. Для смены исполнителя верните её в очередь.'
         : 'Статус и источники меняет агент, который взял задачу.' }));
     const select = h('select', { class: 'input', 'aria-label': 'Статус задачи #' + t.id });
     const statuses = [

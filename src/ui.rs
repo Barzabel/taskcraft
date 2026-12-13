@@ -1263,6 +1263,75 @@ mod tests {
     }
 
     #[test]
+    fn recovery_route_requires_expired_work_and_a_current_attempt() {
+        let (root, store) = write_store();
+        store
+            .task_create("p", "Investigate", "", Some("pending"), None, None, None)
+            .unwrap();
+        store
+            .agent_register(
+                "p",
+                "ana",
+                Some("private-session"),
+                vec!["analyst".into()],
+                vec![],
+                None,
+            )
+            .unwrap();
+        let receipt = store
+            .agent_work(
+                "p",
+                "ana",
+                "private-session",
+                crate::store::team::WorkAction::Take {
+                    id: Some(1),
+                    lease_ttl: None,
+                    any_owner: false,
+                    context_chars: None,
+                },
+            )
+            .unwrap()
+            .unwrap();
+        let path = root.path().join("p/tasks.json");
+        let before = std::fs::read(&path).unwrap();
+        let submit = |data: &serde_json::Value| {
+            let request = post_json("/api/tasks/1/queue", "project=p", data.clone());
+            resp_parts(&route(&request, &store))
+        };
+        let mut data = serde_json::json!({
+            "previous_status":"in_progress","previous_type":"general","previous_owner":null,
+            "work_type":"general","owner":null,"recover":{"attempt":1,"agent":"ana"}
+        });
+        assert_eq!(submit(&data).0, 400);
+        data["recover"]["lease_until"] = serde_json::json!(receipt.lease_until);
+        assert_eq!(submit(&data).0, 409);
+        store
+            .agent_deregister("p", "ana", "private-session")
+            .unwrap();
+        assert_eq!(submit(&data).0, 409);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        let mut file: serde_json::Value = serde_json::from_slice(&before).unwrap();
+        file["tasks"][0]["lease_until"] = serde_json::json!("2001-01-01T00:00:00Z");
+        std::fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
+        assert_eq!(submit(&data).0, 409);
+        let queue = resp_parts(&route(&req("GET", "/api/team", "project=p"), &store)).2;
+        assert_eq!(
+            queue["queue"][0]["recovery_candidates"],
+            serde_json::json!([])
+        );
+        data["recover"] = queue["queue"][0]["recovery"].clone();
+        let mut cross_origin = post_json("/api/tasks/1/queue", "project=p", data.clone());
+        cross_origin
+            .headers
+            .push(("origin".into(), "https://example.org".into()));
+        assert_eq!(resp_parts(&route(&cross_origin, &store)).0, 403);
+        let (status, _, returned) = submit(&data);
+        assert_eq!(status, 200);
+        assert_eq!(returned["status"], "pending");
+        assert_eq!(submit(&data).0, 409);
+    }
+
+    #[test]
     fn combined_brief_keeps_each_query_inside_one_budget_without_writing() {
         let (root, s) = write_store();
         for (i, word) in ["цена", "ставка"].iter().enumerate() {

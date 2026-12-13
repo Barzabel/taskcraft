@@ -32,6 +32,8 @@ On the board press **/** to open **Поиск**. Search task fields, comments, a
 
 Use **Найти источники** on a destination card, select evidence, then **Закрепить в задаче**. Check the preview and add a note for the next worker. Each brief reads current passages from the source cards. Use **Изменить** to refine a saved query. **Команда** shows available workers and blockers. Open **История команды** in a card for handoffs and checkpoints. The board does not start model processes.
 
+After an interruption, check **Требует внимания**. An expired team attempt can be returned to the queue with its history and sources intact. Open **В очередь**, review the last checkpoint, choose an active worker or **Без назначения**, then confirm. A disconnected worker keeps its claim until the task lease expires.
+
 ```sh
 # Read this repository's task history. Use your own project and IDs for another workspace.
 taskcraft-cli task search taskcraft "handoff"
