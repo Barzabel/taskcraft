@@ -2,3 +2,4 @@
 data/**/*.lock
 data/**/*.tmp
 __pycache__/
+.serena/
