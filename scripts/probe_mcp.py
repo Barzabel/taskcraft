@@ -31,6 +31,7 @@ import sys
 import tempfile
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 
@@ -701,9 +702,17 @@ def main() -> int:
             check("comments: missing role rejected by schema (-32602)", False, "no error raised")
         except ProbeError as e:
             check("comments: missing role rejected by schema (-32602)", "-32602" in str(e), str(e)[:160])
-        client.call_tool(
-            "task_update", {"project": "probe", "id": cm_id, "status": "deleted"}
-        )
+        task = {"project": "probe", "id": cm_id}
+        reply = dict(task, author="qa", role="tester", text="D1", reply_to=2,
+                     recipient="developer2", client_message_id="qa-1")
+        sent = client.call_tool("task_comment_add", reply)
+        check("reply retry returns original", sent == client.call_tool("task_comment_add", reply))
+        page = client.call_tool("task_comments_read", dict(task, after_id=0, limit=1, recipient="developer2"))
+        check("recipient feed", page["comments"] == [sent] and sent["reply_to"] == 2
+              and page["after_id"] == 4)
+        tail = client.call_tool("task_comments_read", dict(task, after_id=4, wait_ms=10))
+        check("empty feed retains cursor", tail["after_id"] == 4 and not tail["comments"])
+        client.call_tool("task_update", dict(task, status="deleted"))
 
         # v0.5 #49 (bus-spec §4): task_wait
         # Use a fresh project to avoid interference from existing tasks
@@ -1078,6 +1087,21 @@ def main() -> int:
             and client.call_tool("agent_list", {"project": "probe"}) == [],
             str(removed),
         )
+
+        fresh = client.call_tool("task_create", {"project": "probe", "subject": "Live comments"})
+        feed = {"project": "probe", "id": fresh["id"]}
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            waiting = pool.submit(client.call_tool, "task_comments_read",
+                                  dict(feed, after_id=0, recipient="dev", wait_ms=3000))
+            time.sleep(0.1)
+            client2.call_tool("task_comment_add", dict(feed, author="qa", role="tester", text="D1 FAIL"))
+            message = client2.call_tool("task_comment_add", dict(
+                feed, author="qa", role="tester", text="D1 PASS", reply_to=1, recipient="dev"))
+            delivered = waiting.result(timeout=5)
+        check("two MCP processes: wait and reply", delivered["comments"] == [message]
+              and delivered["after_id"] == 2)
+        exact = client.call_tool("task_context", dict(feed, picks=[{"id": fresh["id"], "comment_id": 1}]))
+        check("exact pick excludes newer match", "D1 FAIL" in exact["text"] and "D1 PASS" not in exact["text"])
 
         # Domain error: isError true with exact template text
         client.expect_tool_error(

@@ -334,13 +334,16 @@ struct EditPayload {
     blocked_by: Option<Vec<u64>>,
 }
 
-/// POST /api/tasks/{id}/comments (bus-spec §5.3): strictly {author, role, text}.
+/// POST /api/tasks/{id}/comments (bus-spec §5.3).
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CommentPayload {
     author: String,
     role: String,
     text: String,
+    reply_to: Option<u64>,
+    recipient: Option<String>,
+    client_message_id: Option<String>,
 }
 
 /// POST /api/tasks/{id}/review (#85): strictly {action, reason?, to?, author?, role?}.
@@ -733,7 +736,18 @@ fn handle_comment_post(req: &Request, store: &Store, id: u64) -> Vec<u8> {
         Ok(p) => p,
         Err(e) => return json_response(400, &error_body(&e.to_string())),
     };
-    match store.comment_add(&project, id, &payload.author, &payload.role, &payload.text) {
+    match store.comment_post(
+        &project,
+        id,
+        &payload.author,
+        &payload.role,
+        &payload.text,
+        crate::store::CommentMeta {
+            reply_to: payload.reply_to,
+            recipient: payload.recipient,
+            client_message_id: payload.client_message_id,
+        },
+    ) {
         Ok(c) => json_response(201, &serde_json::to_vec(&c).expect("serialize comment")),
         Err(e) => json_response(error_status(&e), &error_body(&e.to_string())),
     }
@@ -744,7 +758,15 @@ fn handle_comments_get(req: &Request, store: &Store, id: u64) -> Vec<u8> {
     let Some(project) = query_param(&req.query, "project") else {
         return json_response(400, &error_body("missing query parameter: project"));
     };
-    match store.comments_read(&project, id, None) {
+    let result = if let Some(after) = query_param(&req.query, "after_id") {
+        let Ok(cursor) = after.parse() else {
+            return json_response(400, &error_body("invalid after_id"));
+        };
+        store.comment_page(&project, id, cursor, None, None)
+    } else {
+        store.comments_read(&project, id, None)
+    };
+    match result {
         Ok(v) => json_response(200, &serde_json::to_vec(&v).expect("serialize comments")),
         Err(e) => json_response(error_status(&e), &error_body(&e.to_string())),
     }
@@ -1112,6 +1134,7 @@ fn knowledge_response(req: &Request, store: &Store) -> Vec<u8> {
             if req.path == "/api/source-preview" {
                 let link = crate::store::knowledge::SourceInput {
                     id,
+                    comment_id: number("comment_id")?.map(|n| n as u64),
                     source: param("source"),
                     focus: param("focus").unwrap_or_default(),
                     note: String::new(),

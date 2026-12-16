@@ -310,6 +310,9 @@ enum TaskCmd {
         /// Preserve a search filter, e.g. comment, decision, attachment or document.
         #[arg(long, requires = "add")]
         source: Option<String>,
+        /// Pin one exact comment from a single --add source task.
+        #[arg(long, requires = "add", conflicts_with = "focus")]
+        comment_id: Option<u64>,
         #[arg(long, requires = "add")]
         focus: Option<String>,
         #[arg(long, requires = "add")]
@@ -338,7 +341,7 @@ enum TaskCmd {
         /// Also gather these task ids in one brief, comma-separated (up to five total).
         #[arg(long, value_delimiter = ',')]
         include: Vec<u64>,
-        /// Select and focus a card, e.g. --pick 77/document=handoff_total_ms. Repeat per card.
+        /// Select and focus a card, e.g. --pick 77/document=handoff_total_ms or --pick 87/comment:2.
         #[arg(long = "pick", value_name = "ID[/SOURCE]=QUERY")]
         picks: Vec<store::knowledge::ContextPick>,
         #[arg(long)]
@@ -643,15 +646,32 @@ enum CommentCmd {
         /// Comment text (non-empty)
         #[arg(long)]
         text: String,
+        /// Comment id in this task.
+        #[arg(long)]
+        reply_to: Option<u64>,
+        #[arg(long)]
+        recipient: Option<String>,
+        /// Stable idempotency key for retries by this author on this task.
+        #[arg(long)]
+        client_message_id: Option<String>,
     },
     /// List comments ordered by created_at then id.
     List {
         project: Option<String>,
         #[arg(required_unless_present = "project")]
         id: Option<u64>,
-        /// Show only the last N comments
+        /// Last N in history, first N in cursor mode (1..500).
         #[arg(long)]
         limit: Option<usize>,
+        /// Read forward after this id. Use 0 to start.
+        #[arg(long)]
+        after_id: Option<u64>,
+        #[arg(long, requires = "after_id")]
+        recipient: Option<String>,
+        #[arg(long, requires = "after_id")]
+        wait_ms: Option<u64>,
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -1531,6 +1551,7 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
                 add,
                 remove,
                 source,
+                comment_id,
                 focus,
                 note,
                 revision,
@@ -1539,6 +1560,9 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
                 attempt,
             } => {
                 use store::knowledge::{SourceEdit, SourceInput};
+                if comment_id.is_some() && add.len() != 1 {
+                    anyhow::bail!("--comment-id requires exactly one --add task");
+                }
                 let worker = agent.map(|agent| store::Worker {
                     agent,
                     session: session.unwrap(),
@@ -1548,6 +1572,7 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
                     .into_iter()
                     .map(|id| SourceInput {
                         id,
+                        comment_id,
                         source: source.clone(),
                         focus: focus.clone().unwrap_or_default(),
                         note: note.clone().unwrap_or_default(),
@@ -1916,8 +1941,11 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
                     author,
                     role,
                     text,
+                    reply_to,
+                    recipient,
+                    client_message_id,
                 } => {
-                    let c = store.comment_add(
+                    let c = store.comment_post(
                         project
                             .as_deref()
                             .expect("project resolved before dispatch"),
@@ -1925,22 +1953,60 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
                         &author,
                         &role,
                         &text,
+                        store::CommentMeta {
+                            reply_to,
+                            recipient,
+                            client_message_id,
+                        },
                     )?;
                     println!("added comment #{} at {}", c.id, c.created_at);
                 }
-                CommentCmd::List { project, id, limit } => {
-                    let v = store.comments_read(
-                        project
-                            .as_deref()
-                            .expect("project resolved before dispatch"),
-                        id.expect("id normalized before dispatch"),
-                        limit,
-                    )?;
+                CommentCmd::List {
+                    project,
+                    id,
+                    limit,
+                    after_id,
+                    recipient,
+                    wait_ms,
+                    json,
+                } => {
+                    let v = store
+                        .read_comment_feed(
+                            project
+                                .as_deref()
+                                .expect("project resolved before dispatch"),
+                            id.expect("id normalized before dispatch"),
+                            after_id,
+                            limit,
+                            recipient.as_deref(),
+                            wait_ms.unwrap_or_default(),
+                        )
+                        .await?;
+                    if json {
+                        println!("{}", serde_json::to_string(&v)?);
+                        return Ok(());
+                    }
                     for c in &v.comments {
                         println!(
-                            "[{}] {} {} ({}): {}",
-                            c.id, c.created_at, c.author, c.role, c.text
+                            "[{}] {} {} ({}){}{}: {}",
+                            c.id,
+                            c.created_at,
+                            c.author,
+                            c.role,
+                            c.meta
+                                .recipient
+                                .as_ref()
+                                .map(|n| format!(" → {n}"))
+                                .unwrap_or_default(),
+                            c.meta
+                                .reply_to
+                                .map(|n| format!(" ↩ №{n}"))
+                                .unwrap_or_default(),
+                            c.text
                         );
+                    }
+                    if let Some(cursor) = v.after_id {
+                        println!("after_id={cursor}");
                     }
                 }
             },

@@ -25,6 +25,7 @@ window.TaskCraftSources = function ({
   let generation = 0;
   let inputs = [];
   let editing = null;
+  let direct = null;
   const fold = (text) => text.toLowerCase().replaceAll('ё', 'е');
   const message = (e) => {
     if (e.network) return 'Нет связи с TaskCraft. Повторите попытку.';
@@ -40,6 +41,7 @@ window.TaskCraftSources = function ({
     if (dialog.open) dialog.close();
     form.reset();
     editing = null;
+    direct = null;
     for (const input of inputs) input.dispose();
     inputs = [];
     $('source-inputs').replaceChildren();
@@ -50,7 +52,7 @@ window.TaskCraftSources = function ({
   function options(preferred) {
     const term = fold(query.value.trim());
     const tasks = state.tasks
-      .filter((task) => !selected.has(task.id) && !task.activity?.managed)
+      .filter((task) => !(direct ? direct.id === task.id : selected.has(task.id)) && !task.activity?.managed)
       .filter((task) =>
         term.startsWith('#')
           ? String(task.id).startsWith(term.slice(1))
@@ -98,17 +100,27 @@ window.TaskCraftSources = function ({
     field.value = item.focus === '#' + id ? '' : item.focus || '';
     kind.value = item.source || '';
     const preview = h('div', { class: 'hit-quote source-preview', 'aria-live': 'polite' });
-    const read = () => ({ id, focus: field.value.trim(), source: kind.value || undefined });
+    const number = h('input', { class: 'input', type: 'number', min: 1, max: Number.MAX_SAFE_INTEGER,
+      'aria-label': 'Номер комментария для #' + id, placeholder: 'Номер комментария' });
+    number.value = item.comment_id || '';
+    const read = () => {
+      const comment_id = kind.value === 'comment' && number.value ? Number(number.value) : undefined;
+      return { id, focus: comment_id ? '' : field.value.trim(), source: kind.value || undefined, comment_id };
+    };
     let change = 0,
       timer;
     function schedule(delay) {
+      number.hidden = number.disabled = kind.value !== 'comment';
+      field.disabled = !number.hidden && !!number.value;
+      field.hidden = field.disabled;
       const current = ++change;
       clearTimeout(timer);
       preview.textContent = 'Ищем фрагмент…';
       timer = setTimeout(async () => {
-        const { focus, source } = read();
+        const { focus, source, comment_id } = read();
         try {
-          const data = await getJson(url('source-preview', { id, focus, ...(source ? { source } : {}) }));
+          const data = await getJson(url('source-preview', { id, focus, ...(source ? { source } : {}),
+            ...(comment_id ? { comment_id } : {}) }));
           if (current !== change) return;
           const p = data.passage;
           preview.replaceChildren();
@@ -133,6 +145,7 @@ window.TaskCraftSources = function ({
     }
     kind.onchange = () => schedule(0);
     field.oninput = () => schedule(280);
+    number.oninput = () => schedule(280);
     inputs.push({
       read,
       dispose() {
@@ -145,31 +158,34 @@ window.TaskCraftSources = function ({
         'div',
         { class: 'source-input' },
         h('strong', { text: '#' + id + ' · ' + item.subject }),
-        h('div', { class: 'source-filters' }, kind, field),
+        direct ? null : h('div', { class: 'source-filters' }, kind, field),
+        direct ? null : number,
         preview,
       ),
     );
     schedule(0);
   }
-  function open(preferred, edit = null) {
+  function open(preferred, edit = null, comment = null) {
     reset();
+    direct = comment;
     editing = edit;
     $('source-destination').hidden = target.disabled = !!edit;
     $('source-title').textContent = edit ? 'Изменить источник для #' + preferred : 'Закрепить источники';
     submit.textContent = edit ? 'Сохранить' : 'Закрепить';
     const note = $('source-note');
     note.placeholder =
-      !edit && selected.size > 1 ? 'Общее примечание для всех источников' : 'Примечание для агента';
+      !edit && !direct && selected.size > 1 ? 'Общее примечание для всех источников' : 'Примечание для агента';
     if (edit) {
       addInput(edit.item.id, edit.item);
       note.value = edit.item.note || '';
     } else {
       options(preferred);
-      for (const [id, source] of selected) addInput(id, source);
+      if (direct) addInput(direct.id, direct);
+      else for (const [id, source] of selected) addInput(id, source);
     }
     dialog.showModal();
     dialog.querySelector('.source-body').scrollTop = 0;
-    if (edit) $('source-inputs').querySelector('input').focus({ preventScroll: true });
+    if (edit) $('source-inputs').querySelector('input:not([hidden])').focus({ preventScroll: true });
     else if (target.value) note.focus({ preventScroll: true });
     else query.focus();
   }
@@ -179,6 +195,7 @@ window.TaskCraftSources = function ({
     const project = state.project;
     const seq = ++generation;
     const edit = editing;
+    const fromComment = direct;
     const id = edit ? edit.id : Number(target.value);
     const note = $('source-note').value.trim();
     const add = inputs.map((input) => ({ ...input.read(), note }));
@@ -190,10 +207,11 @@ window.TaskCraftSources = function ({
       if (project !== state.project || seq !== generation) return;
       reset();
       if (edit) edit.render(next);
-      else saved();
+      else if (!fromComment) saved();
       await refreshTasks();
-      if (!edit && state.project === project && state.view === 'search' && state.byId.has(id))
+      if (!edit && !fromComment && state.project === project && state.view === 'search' && state.byId.has(id))
         openDrawer(id, $('find-query'));
+      if (fromComment && state.project === project) fromComment.onSaved(id);
     } catch (e) {
       if (project !== state.project || seq !== generation) return;
       cancel.disabled = false;
@@ -225,7 +243,7 @@ window.TaskCraftSources = function ({
           if (!state.byId.has(item.id)) await refreshTasks();
           if (!live()) return;
           if (!state.byId.has(item.id)) return showError({ status: 404 });
-          openDrawer(item.id, title);
+          openDrawer(item.id, title, item.comment_id);
         });
         title.disabled = item.subject == null;
         const edit = button('Изменить', 'btn btn-quiet', () =>
@@ -262,6 +280,7 @@ window.TaskCraftSources = function ({
         const info = [
           item.status ? statusLabel(item) : '',
           labels[item.source],
+          item.comment_id ? '№' + item.comment_id : '',
           item.focus ? '«' + item.focus + '»' : '',
           item.note,
         ]
@@ -285,5 +304,8 @@ window.TaskCraftSources = function ({
       .catch(showError);
     return root;
   }
-  return { list, open, reset };
+  function pinComment(task, number, onSaved) {
+    open(null, null, { id: task.id, subject: task.subject, source: 'comment', comment_id: number, onSaved });
+  }
+  return { list, open, reset, pinComment };
 };

@@ -108,7 +108,10 @@ window.TaskCraftKnowledge = function ({
     return button(label, 'btn btn-quiet', () => {
       briefIds = Array.isArray(id) ? id : [id];
       briefPicks = Array.isArray(id)
-        ? id.map((n) => ({ id: n, focus: selected.get(n).focus, source: selected.get(n).source }))
+        ? id.map((n) => {
+            const { focus, source, comment_id } = selected.get(n);
+            return { id: n, focus, source, comment_id };
+          })
         : [{ id, focus: focus === '*' ? '' : focus, source }];
       dialog.showModal();
       loadContext();
@@ -319,8 +322,8 @@ window.TaskCraftKnowledge = function ({
       target.title = state.byId.get(destination)?.subject || '';
       selection.append(target);
     }
-    for (const [id, { subject }] of selected) {
-      const remove = button('#' + id + ' ×', 'btn btn-quiet', () => {
+    for (const [id, { subject, comment_id }] of selected) {
+      const remove = button('#' + id + (comment_id ? ' · №' + comment_id : '') + ' ×', 'btn btn-quiet', () => {
         selected.delete(id);
         showSelection();
       });
@@ -336,6 +339,11 @@ window.TaskCraftKnowledge = function ({
     for (const box of results.querySelectorAll('input[data-pick]')) {
       box.checked = selected.has(Number(box.dataset.pick));
       box.disabled = Number(box.dataset.pick) === destination || (!box.checked && selected.size === 5);
+    }
+    for (const b of results.querySelectorAll('button[data-comment-pick]')) {
+      const task = Number(b.dataset.commentPick);
+      b.disabled = task === destination || (!selected.has(task) && selected.size === 5);
+      b.setAttribute('aria-pressed', selected.get(task)?.comment_id === Number(b.dataset.number));
     }
   }
   function row(hit, query, source) {
@@ -393,9 +401,24 @@ window.TaskCraftKnowledge = function ({
               text: [labels[m.source], m.reference].filter(Boolean).join(' · '),
             }),
             highlight(m.text, query),
+            m.comment_id ? commentActions(hit, m.comment_id) : null,
           ),
         ),
     );
+  }
+  function commentActions(hit, number) {
+    const show = button('Открыть №' + number, 'comment-action', () => {
+      if (state.byId.has(hit.id)) openDrawer(hit.id, show, number);
+      else note.textContent = 'Задача больше недоступна. Повторите поиск.';
+    });
+    const pick = button('В подборку только №' + number, 'comment-action', () => {
+      if (selected.get(hit.id)?.comment_id === number) selected.delete(hit.id);
+      else selected.set(hit.id, { subject: hit.subject, source: 'comment', comment_id: number, focus: '' });
+      showSelection();
+    });
+    pick.dataset.commentPick = hit.id;
+    pick.dataset.number = number;
+    return h('div', { class: 'hit-meta' }, show, pick);
   }
   function empty() {
     note.textContent =
@@ -532,6 +555,7 @@ window.TaskCraftKnowledge = function ({
   empty();
   return {
     reset, contextButton, types, tools, refreshOwners, openProjectBrief,
+    pinComment: sources.pinComment,
     projectBriefOpen: () => dialog.open && briefIds.length === 0,
   };
 };

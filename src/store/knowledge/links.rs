@@ -12,6 +12,9 @@ pub struct SourceInput {
     /// Optional task_search source filter, e.g. comment, decision or document.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
+    /// Pin this exact comment on the source task instead of a changing search.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment_id: Option<u64>,
     /// Optional terms for locating the relevant passage in that card.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub focus: String,
@@ -33,6 +36,7 @@ impl SourceInput {
             self.focus.clear();
         }
         terms(&self.focus)?;
+        exact_comment(&mut self.source, &self.focus, self.comment_id)?;
         if self
             .source
             .as_deref()
@@ -156,6 +160,17 @@ impl Store {
                 return Err(StoreError::TaskNotFound(item.id, project.into()));
             }
             item.normalize()?;
+            if let Some(n) = item.comment_id
+                && !Self::load_comments(&dir, item.id)?
+                    .comments
+                    .iter()
+                    .any(|c| c.id == n)
+            {
+                return Err(invalid(&format!(
+                    "#{}: комментарий №{n} недоступен",
+                    item.id
+                )));
+            }
             if let Some(old) = items.iter().find(|v| v.id == item.id) {
                 if old != &item {
                     return Err(conflict(
@@ -219,6 +234,14 @@ impl Store {
     ) -> Option<Evidence> {
         let filter = link.source.as_deref();
         let mut fields = self.evidence(data, task, sources, filter, warnings);
+        if let Some(n) = link.comment_id {
+            let Some(mut found) = fields.into_iter().find(|f| f.comment_id == Some(n)) else {
+                warnings.push(format!("#{}: комментарий №{n} недоступен", task.id));
+                return None;
+            };
+            found.text = shorten(found.text.trim(), 600);
+            return Some(found);
+        }
         if filter == Some("reference") {
             fields.extend(references_for_search(data, task.id));
         }
@@ -266,6 +289,7 @@ impl Store {
         };
         best.map(|f| Evidence {
             source: f.source,
+            comment_id: f.comment_id,
             reference: f.reference.clone(),
             text: shorten(f.text.trim(), 600),
         })
@@ -305,6 +329,7 @@ impl Store {
             }
             out.push(Evidence {
                 source: "reference",
+                comment_id: None,
                 reference: format!("#{} [{}]", other.id, other.status),
                 text: parts.join("\n"),
             });
@@ -318,6 +343,7 @@ pub(super) fn references_for_search(data: &TasksFile, id: u64) -> impl Iterator<
     list(data, id).items.into_iter().filter_map(|linked| {
         Some(Evidence {
             source: "reference",
+            comment_id: None,
             reference: format!("#{}", linked.link.id),
             text: format!(
                 "{}\n{}\n{}",

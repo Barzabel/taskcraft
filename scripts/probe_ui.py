@@ -900,8 +900,9 @@ def main():
               "|| input.value.trim() === '';" in html
               and "send.setAttribute('aria-busy', 'true')" in html
               and "send.removeAttribute('aria-busy')" in html)
-        check("HTML §10.3: payload строго {author, role, text} с ролью «человек» (роль не выбирается)",
+        check("HTML §10.3: роль «человек», ключ повтора и родитель ответа",
               "const COMMENT_HUMAN = 'человек';" in html
+              and "payload.client_message_id" in html and "payload.reply_to" in html
               and "{ author: COMMENT_HUMAN, role: COMMENT_HUMAN, text }" in html
               and "'/api/tasks/' + t.id + '/comments?project='" in html
               and "comment-role-select" not in html
@@ -998,6 +999,16 @@ def main():
         st, hd, body = http("PUT", f"/api/tasks/{cid}/comments?project=w", port)
         check("PUT /comments -> 405, Allow: GET, POST",
               st == 405 and hd.get("Allow") == "GET, POST" and "error" in json_body(body), (st, hd))
+        path = f"/api/tasks/{cid}/comments?project=w"
+        payload = dict(author="qa", role="tester", text="D1", reply_to=1, client_message_id="qa-1")
+        st, sent, _ = post_json(port, path, payload)
+        repeated, same, _ = post_json(port, path, payload)
+        check("HTTP retry returns same comment", st == repeated == 201 and sent == same and sent["id"] == 3)
+        conflict, _, _ = post_json(port, path, dict(payload, text="other"))
+        check("HTTP retry with changed text conflicts", conflict == 409)
+        st, _, body = http("GET", path + "&after_id=2", port)
+        check("HTTP cursor returns one reply", st == 200 and json_body(body) == {
+            "task_id": cid, "comments": [sent], "after_id": 3})
         st, _, body = http("GET", "/api/tasks?project=w", port)
         tasks_w = {x["id"]: x for x in json.loads(body.decode("utf-8"))["tasks"]}
         check("комментарии не меняют задачу: status и updated_at прежние",

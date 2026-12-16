@@ -580,6 +580,18 @@ pub struct Comment {
     pub role: String,
     pub text: String,
     pub created_at: String,
+    #[serde(flatten)]
+    pub meta: CommentMeta,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommentMeta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipient: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_message_id: Option<String>,
 }
 
 /// `data/<project>/comments/<task_id>.json` (§12.5). Absent file = empty list.
@@ -595,6 +607,8 @@ struct CommentsFile {
 pub struct CommentsView {
     pub task_id: u64,
     pub comments: Vec<Comment>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub after_id: Option<u64>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -2854,7 +2868,7 @@ impl Store {
         updated.updated_at = now();
         // Comment first, tasks.json second: a failure of the second write leaves an orphan
         // comment, never a task without its review reason.
-        self.comment_add_locked(&dir, id, actor, role, reason)?;
+        self.comment_add_locked(&dir, id, actor, role, reason, CommentMeta::default())?;
         data.tasks[idx] = updated.clone();
         project_work::save(&dir, &mut data)?;
         Ok(self.view(&data, &updated))
@@ -3080,6 +3094,7 @@ impl Store {
                 agent,
                 "system",
                 &format!("lease expired, re-claimed from '{old}'"),
+                CommentMeta::default(),
             )?;
         }
         Ok(self.view(&data, &updated))
@@ -3146,6 +3161,7 @@ impl Store {
                 agent,
                 "system",
                 &format!("released by force from '{old}' (lease expired)"),
+                CommentMeta::default(),
             )?;
         }
         Ok(self.view(&data, &updated))
@@ -3332,6 +3348,33 @@ impl Store {
         role: &str,
         text: &str,
     ) -> Result<Comment> {
+        self.comment_post(project, task_id, author, role, text, CommentMeta::default())
+    }
+
+    pub fn comment_post(
+        &self,
+        project: &str,
+        task_id: u64,
+        author: &str,
+        role: &str,
+        text: &str,
+        mut meta: CommentMeta,
+    ) -> Result<Comment> {
+        if let Some(name) = &mut meta.recipient {
+            *name = name.trim().to_owned();
+            if name.is_empty() || name.chars().count() > 100 || name.chars().any(char::is_control) {
+                return Err(StoreError::InvalidQuery("invalid recipient".into()));
+            }
+        }
+        if let Some(key) = &meta.client_message_id
+            && (key.is_empty()
+                || key.len() > 80
+                || !key
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)))
+        {
+            return Err(StoreError::InvalidQuery("invalid client_message_id".into()));
+        }
         if author.trim().is_empty() {
             return Err(StoreError::EmptyCommentAuthor);
         }
@@ -3345,7 +3388,7 @@ impl Store {
         if !data.tasks.iter().any(|t| t.id == task_id) {
             return Err(StoreError::TaskNotFound(task_id, project.to_string()));
         }
-        self.comment_add_locked(&dir, task_id, author, role, text)
+        self.comment_add_locked(&dir, task_id, author, role, text, meta)
     }
 
     /// `comment_add` body without the lock: callers that already hold the project lock (the
@@ -3357,10 +3400,33 @@ impl Store {
         author: &str,
         role: &str,
         text: &str,
+        meta: CommentMeta,
     ) -> Result<Comment> {
         let mut file = Self::load_comments(dir, task_id)?;
+        // Validate and deduplicate inside the same critical section as the append.
+        if let Some(key) = &meta.client_message_id
+            && let Some(old) = file
+                .comments
+                .iter()
+                .find(|c| c.author == author && c.meta.client_message_id.as_ref() == Some(key))
+        {
+            if old.text == text && old.role == role && old.meta == meta {
+                return Ok(old.clone());
+            }
+            return Err(StoreError::Workflow(
+                "client_message_id already used for a different comment".into(),
+            ));
+        }
+        if let Some(parent) = meta.reply_to
+            && !file.comments.iter().any(|c| c.id == parent)
+        {
+            return Err(StoreError::InvalidQuery(format!(
+                "unknown reply_to: {parent}"
+            )));
+        }
         let comment = Comment {
             id: file.next_id,
+            meta,
             author: author.to_string(),
             role: role.to_string(),
             text: text.to_string(),
@@ -3397,7 +3463,92 @@ impl Store {
         Ok(CommentsView {
             task_id,
             comments: file.comments,
+            after_id: None,
         })
+    }
+
+    // A feed is ordered by append ID, independent of clock changes. Advance only
+    // through scanned entries, including entries skipped by the recipient filter.
+    pub fn comment_page(
+        &self,
+        project: &str,
+        task_id: u64,
+        after: u64,
+        limit: Option<usize>,
+        recipient: Option<&str>,
+    ) -> Result<CommentsView> {
+        let limit = limit.unwrap_or(100);
+        if !(1..=500).contains(&limit) || recipient.is_some_and(|s| s.trim().is_empty()) {
+            return Err(StoreError::InvalidQuery(
+                "expected limit 1..500 and a non-empty recipient".into(),
+            ));
+        }
+        let dir = self.project_dir(project)?;
+        let data = self.load_tasks(&dir, project)?;
+        if !data.tasks.iter().any(|t| t.id == task_id) {
+            return Err(StoreError::TaskNotFound(task_id, project.to_string()));
+        }
+        let file = Self::load_comments(&dir, task_id)?;
+        if after >= file.next_id {
+            return Err(StoreError::InvalidQuery(
+                "after_id beyond end of this task's comments".into(),
+            ));
+        }
+        let mut cursor = after;
+        let mut comments = Vec::new();
+        for c in file.comments.into_iter().filter(|c| c.id > after) {
+            cursor = c.id;
+            if recipient.is_none_or(|name| c.meta.recipient.as_deref() == Some(name.trim())) {
+                comments.push(c);
+                if comments.len() == limit {
+                    break;
+                }
+            }
+        }
+        Ok(CommentsView {
+            task_id,
+            comments,
+            after_id: Some(cursor),
+        })
+    }
+
+    pub async fn read_comment_feed(
+        &self,
+        project: &str,
+        task_id: u64,
+        after: Option<u64>,
+        limit: Option<usize>,
+        recipient: Option<&str>,
+        wait_ms: u64,
+    ) -> Result<CommentsView> {
+        let Some(mut cursor) = after else {
+            if recipient.is_some() || wait_ms != 0 {
+                return Err(StoreError::InvalidQuery(
+                    "recipient and wait_ms require after_id".into(),
+                ));
+            }
+            return self.comments_read(project, task_id, limit);
+        };
+        if wait_ms > 30000 {
+            return Err(StoreError::InvalidQuery("wait_ms must be 0..30000".into()));
+        }
+        let deadline = Instant::now() + Duration::from_millis(wait_ms);
+        let path = Self::comments_path(&self.project_dir(project)?, task_id);
+        let size = || fs::metadata(&path).ok().map(|m| m.len());
+        loop {
+            // Sample before reading so a concurrent append cannot be missed.
+            // Idle waiters only stat the append-only file. Always read at timeout.
+            let before = size();
+            let page = self.comment_page(project, task_id, cursor, limit, recipient)?;
+            if !page.comments.is_empty() || Instant::now() >= deadline {
+                return Ok(page);
+            }
+            cursor = page.after_id.unwrap_or(cursor);
+            while Instant::now() < deadline && size() == before {
+                let left = deadline.saturating_duration_since(Instant::now());
+                tokio::time::sleep(left.min(Duration::from_millis(250))).await;
+            }
+        }
     }
 
     pub fn task_list(
@@ -6006,6 +6157,78 @@ mod tests {
         assert!(
             v.comments.is_empty(),
             "§6.1: нет файла = пустой список, не ошибка"
+        );
+    }
+
+    #[test]
+    fn comment_replies_are_local_and_retries_are_atomic() {
+        let (_dir, s) = bus_setup();
+        create_task(&s, "p", "one");
+        create_task(&s, "p", "two");
+        let first = s.comment_add("p", 1, "a", "agent", "question").unwrap();
+        let meta = CommentMeta {
+            reply_to: Some(first.id),
+            recipient: Some("a".into()),
+            client_message_id: Some("attempt-1".into()),
+        };
+        let post = |task, text| s.comment_post("p", task, "b", "agent", text, meta.clone());
+        assert!(post(2, "reply").is_err());
+        std::thread::scope(|scope| {
+            let a = scope.spawn(|| post(1, "reply").unwrap());
+            let b = scope.spawn(|| post(1, "reply").unwrap());
+            assert_eq!(a.join().unwrap(), b.join().unwrap());
+        });
+        assert!(matches!(post(1, "changed"), Err(StoreError::Workflow(_))));
+        let history = s.comments_read("p", 1, None).unwrap();
+        assert_eq!(history.comments.len(), 2);
+        assert_eq!(history.comments[1].meta, meta);
+        let legacy = serde_json::to_value(history).unwrap();
+        assert!(legacy.get("after_id").is_none());
+        assert!(legacy["comments"][0].get("reply_to").is_none());
+    }
+
+    #[tokio::test]
+    async fn comment_cursor_never_skips_unread_or_blocks_writers() {
+        let (_dir, s) = bus_setup();
+        create_task(&s, "p", "one");
+        for i in 1..=4 {
+            let meta = CommentMeta {
+                recipient: (i % 2 == 0).then(|| "dev".into()),
+                ..Default::default()
+            };
+            s.comment_post("p", 1, "tester", "tester", &i.to_string(), meta)
+                .unwrap();
+        }
+        let page = s.comment_page("p", 1, 0, Some(1), Some("dev")).unwrap();
+        assert_eq!(page.after_id, Some(2));
+        assert_eq!(page.comments[0].id, 2);
+        let next = s.comment_page("p", 1, 2, Some(1), Some("dev")).unwrap();
+        assert_eq!(next.comments[0].id, 4);
+        let empty = s
+            .read_comment_feed("p", 1, Some(0), None, Some("other"), 5)
+            .await
+            .unwrap();
+        assert!(empty.comments.is_empty());
+        assert_eq!(empty.after_id, Some(4));
+        let (page, posted) = tokio::join!(
+            s.read_comment_feed("p", 1, Some(4), None, None, 2000),
+            async {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                s.comment_add("p", 1, "a", "agent", "live").unwrap()
+            }
+        );
+        assert_eq!(page.unwrap().comments, vec![posted]);
+        assert!(s.comment_page("p", 1, 0, Some(0), None).is_err());
+        assert!(s.comment_page("p", 1, 999, None, None).is_err());
+        assert!(
+            s.read_comment_feed("p", 1, None, None, None, 1)
+                .await
+                .is_err()
+        );
+        assert!(
+            s.read_comment_feed("p", 1, Some(0), None, None, 30001)
+                .await
+                .is_err()
         );
     }
 

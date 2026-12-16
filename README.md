@@ -90,7 +90,7 @@ taskcraft-cli task list [<project>] [--status <st>] [--priority <p>] [--owner <n
 taskcraft-cli task get [<project>] <id>
 taskcraft-cli task search [<project>] <query> [--research] [--source <source>] [--status <st>] [--work-type <type>] [--priority <p>] [--owner <name>] [--limit <n>] [--offset <n>] [--json]
 taskcraft-cli task context [<project>] <id> [--include <id,id>] [--focus <words>] [--pick ID[/SOURCE]=QUERY ...] [--max-chars <n>] [--json]
-taskcraft-cli task sources [<project>] <id> [--add <id,id>] [--source <source>] [--focus <words>] [--note <text>] [--remove <id,id>] [--revision <n>] [--agent <name> --session <id> --attempt <n>]
+taskcraft-cli task sources [<project>] <id> [--add <id,id>] [--source <source>] [--focus <words> | --comment-id <n>] [--note <text>] [--remove <id,id>] [--revision <n>] [--agent <name> --session <id> --attempt <n>]
 taskcraft-cli task export [<project>] --markdown [--status <st> ...]
 taskcraft-cli task import [<project>] <file|-> [--status <st>] [--work-type <type>] [--owner <name>] [--author <name>] [--dry-run] [--no-skip-duplicates]
 taskcraft-cli task claim [<project>] <id> --agent <a> [--require-owner] [--lease-ttl <sec>] [--session-id <id>]
@@ -98,8 +98,8 @@ taskcraft-cli task release [<project>] <id> --agent <a> [--force]
 taskcraft-cli task heartbeat [<project>] <id> --agent <a>
 taskcraft-cli task next [<project>] --agent <a> [--role <r>] [--require-owner] [--session-id <id>]
 taskcraft-cli task wait [<project>] --agent <a> [--timeout-ms <ms>] [--poll-ms <ms>] [--session-id <id>]
-taskcraft-cli task comment add [<project>] <id> --author <a> --role <r> --text <text>
-taskcraft-cli task comment list [<project>] <id> [--limit <n>]
+taskcraft-cli task comment add [<project>] <id> --author <a> --role <r> --text <text> [--reply-to <n>] [--recipient <name>] [--client-message-id <key>]
+taskcraft-cli task comment list [<project>] <id> [--limit <n>] [--after-id <n> [--wait-ms <ms>] [--recipient <name>]] [--json]
 taskcraft-cli task review [<project>] <id> [--agent <a>]
 taskcraft-cli task approve [<project>] <id> [--to testing] [--agent <a>]
 taskcraft-cli task return [<project>] <id> --reason <text> [--agent <a>] [--role <r>]
@@ -177,7 +177,21 @@ change the task's `updated_at`:
 ```sh
 taskcraft-cli task comment add myproject 12 --author developer2 --role developer --text "сделано, жду приёмку"
 taskcraft-cli task comment list myproject 12 --limit 5
+taskcraft-cli task comment add myproject 12 --author qa --role tester --reply-to 1 --recipient developer2 --client-message-id qa-12-1 --text "Проверено"
+taskcraft-cli task comment list myproject 12 --after-id 0 --recipient developer2 --wait-ms 20000 --json
+taskcraft-cli task context myproject 12 --pick 12/comment:1
+taskcraft-cli task sources myproject 13 --add 12 --comment-id 1
 ```
+
+Click the comment number to copy a local link such as `/?project=myproject&task=12&comment=1`.
+**Ответить** quotes the original. **Закрепить** saves the exact comment as evidence on another card.
+For MCP, use `comment_id` in a `task_context` pick or a `task_sources` entry. Omit `focus` for exact references.
+
+`task_comments_read` with `after_id: 0` reads forward in ID order. Keep the returned
+`after_id` per project, task and recipient filter, including on empty pages. A post ID
+cannot substitute for the read cursor. `wait_ms` is bounded at 30000. Recipient labels
+are public. Reuse a `client_message_id` on retries of the same post only.
+Upgrade all writers together to preserve the new fields.
 
 `role` comes from the fixed set: `человек`, `leader`, `manager`, `analyst`, `designer`,
 `developer`, `tester`, `agent`, `system`. There is no edit or delete — a correction is a

@@ -300,6 +300,13 @@ textarea.input { height: auto; min-height: 96px; padding: 8px 12px; line-height:
 .comment-list { display: flex; flex-direction: column; gap: 16px; }
 .comment { padding-left: 12px; border-left: 1px solid var(--border); border-radius: 0; transition: background-color 600ms ease; }
 .comment.is-changed { background: var(--changed); transition: none; }
+.comment.is-target { border-color: var(--accent); background: var(--changed); }
+.comment-action { color: var(--accent); font-size: 13px; min-height: 26px; }
+.comment-action:hover { text-decoration: underline; }
+.comment-author:empty { display: none; }
+.comment-action[aria-pressed=true] { font-weight: 600; text-decoration: underline; }
+.comment-quote { display: block; max-width: 100%; text-align: left; font-size: 13px; color: var(--text-2); overflow-wrap: anywhere; border-left: 2px solid var(--border-hover); padding: 4px 10px; margin: 4px 0; }
+button.comment-quote:hover { color: var(--accent); }
 .comment-meta { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px; margin-bottom: 4px; }
 .comment-role { flex: none; padding: 2px 6px; border-radius: var(--radius-chip); background: var(--bg); font-family: var(--mono); font-size: 12px; font-weight: 400; color: var(--text-2); }
 .comment-author { font-family: var(--mono); font-size: 12px; color: var(--text-3); overflow-wrap: anywhere; }
@@ -918,6 +925,7 @@ textarea.input.comment-input { min-height: 72px; }
   let inflight = false;
   let projectsRequestSequence = 0;
   const drawerStack = [];    // open task ids, last = current
+  let pendingComment = null, linkedComment = null, activeComments = null;
   let drawerReturnFocus = null;
   let drawerSnap = null;     // снимок данных открытой таски: перерисовка только при изменении
   let editingTaskId = null;
@@ -1418,6 +1426,8 @@ textarea.input.comment-input { min-height: 72px; }
     knowledge.reset();
     team.reset();
     state.missingLink = false;
+    state.commentLinkError = '';
+    pendingComment = null;
     showPrUpdates([]);
     boardGeneration += 1;
     projectEditGeneration += 1;
@@ -1486,6 +1496,10 @@ textarea.input.comment-input { min-height: 72px; }
     } else if (state.missingLink) {
       el.banner.dataset.kind = 'warn';
       el.banner.textContent = 'Проект из ссылки не найден. Открыт проект «' + state.project + '».';
+      el.banner.hidden = false;
+    } else if (state.commentLinkError) {
+      el.banner.dataset.kind = 'warn';
+      el.banner.textContent = state.commentLinkError;
       el.banner.hidden = false;
     } else {
       el.banner.hidden = true;
@@ -1606,12 +1620,20 @@ textarea.input.comment-input { min-height: 72px; }
     try { localStorage.setItem(STORAGE_KEY, name); } catch (e) { /* storage unavailable */ }
   }
 
-  // Only share the current project and section. Searches, forms and drafts stay private.
+  // Only explicit comment targets go into the URL. Searches, forms and drafts stay private.
   function updateAddress() {
     if (!state.project) return;
     const url = new URL(location.href);
     const view = knowledge.projectBriefOpen() ? 'brief' : state.view;
     url.searchParams.set('project', state.project);
+    const target = linkedComment || pendingComment;
+    if (target && target.project === state.project) {
+      url.searchParams.set('task', target.task);
+      url.searchParams.set('comment', target.comment);
+    } else {
+      url.searchParams.delete('task');
+      url.searchParams.delete('comment');
+    }
     if (view === 'board') url.searchParams.delete('view');
     else url.searchParams.set('view', view);
     if (url.href !== location.href) {
@@ -1637,8 +1659,14 @@ textarea.input.comment-input { min-height: 72px; }
       state.project = next ? next.name : null;
       resetBoard();
       state.missingLink = !!(requested && !linked && next);
+      if (params.has('comment') || params.has('task')) {
+        const valid = key => /^[1-9]\d*$/.test(params.get(key)) && Number.isSafeInteger(Number(params.get(key)));
+        if (linked && valid('task') && valid('comment')) {
+          pendingComment = { project: linked.name, task: Number(params.get('task')), comment: Number(params.get('comment')) };
+        } else state.commentLinkError = 'Неверная ссылка на комментарий.';
+      }
       // Restore once, only for a project returned by the server, never on a poll.
-      if (linked) {
+      if (linked && !pendingComment) {
         const view = params.get('view');
         if (view === 'team' || view === 'brief') {
           state.view = 'team';
@@ -1730,6 +1758,12 @@ textarea.input.comment-input { min-height: 72px; }
       state.loaded = true;
       setSync('ok', 'обновлено ' + fmtTime(new Date()));
       syncTasks(visibleTasks, withFlash);
+      if (pendingComment?.project === project) {
+        const target = pendingComment;
+        pendingComment = null;
+        if (state.byId.has(target.task)) openDrawer(target.task, null, target.comment);
+        else state.commentLinkError = 'Задача #' + target.task + ' из ссылки недоступна.';
+      } else if (!el.drawerRoot.hidden) activeComments?.refresh();
       if (state.view === 'team') team.refresh();
       if (state.view === 'search' && !withFlash) knowledge.refreshOwners();
     } catch (e) {
@@ -2120,52 +2154,15 @@ textarea.input.comment-input { min-height: 72px; }
   // Роль в UI не выбирается: человек пишет от «человек» (§10.3, набор ролей — bus-spec §2.4).
   const COMMENT_HUMAN = 'человек';
 
-  function commentItem(c) {
-    return h('div', { class: 'comment' },
-      h('div', { class: 'comment-meta' },
-        h('span', { class: 'comment-role', text: c.role || COMMENT_HUMAN }),
-        h('span', { class: 'comment-author', text: c.author || '' }),
-        h('span', { class: 'comment-time', text: fmtDateTime(c.created_at) })),
-      h('p', { class: 'comment-text', text: c.text || '' }));
-  }
-
-  function renderCommentList(list, empty, items) {
-    list.replaceChildren(...items.map(commentItem));
-    list.hidden = items.length === 0;
-    empty.hidden = items.length !== 0;
-  }
-
-  // §10.2: скелеты — только если первый GET длится дольше 200 мс (без shimmer);
-  // ошибка чтения ленты → .form-error под лентой, drawer остаётся живым (не banner §4.5).
-  async function loadComments(id, list, empty, errEl) {
-    const skeleton = setTimeout(() => {
-      if (list.childElementCount === 0) {
-        list.replaceChildren(
-          h('div', { class: 'comment-skel' }),
-          h('div', { class: 'comment-skel' }),
-          h('div', { class: 'comment-skel' }));
-        list.hidden = false;
-        empty.hidden = true;
-      }
-    }, 200);
-    try {
-      const doc = await getJson('/api/tasks/' + id + '/comments?project='
-        + encodeURIComponent(state.project));
-      renderCommentList(list, empty, (doc && Array.isArray(doc.comments)) ? doc.comments : []);
-    } catch (e) {
-      list.replaceChildren();
-      list.hidden = true;
-      empty.hidden = true;
-      showFieldError(errEl, e);
-    } finally {
-      clearTimeout(skeleton);
-    }
-  }
-
   function commentsField(t) {
+    // Reuse the composer across unrelated task updates, including an unsent reply.
+    const project = state.project;
+    if (activeComments?.id === t.id && activeComments.project === project) return activeComments.root;
+    const endpoint = '/api/tasks/' + t.id + '/comments?project=' + encodeURIComponent(project);
     const list = h('div', { class: 'comment-list', hidden: true });
     const empty = h('p', { class: 'comment-empty', text: 'Комментариев пока нет', hidden: true });
-    const listErr = h('p', { class: 'form-error', role: 'alert', hidden: true });
+    const errEl = h('p', { class: 'form-error', role: 'alert', hidden: true });
+    const notice = h('p', { class: 'comment-empty', role: 'status', hidden: true });
     const inputId = 'comment-input-' + t.id;
     const input = h('textarea', {
       class: 'input comment-input', id: inputId, rows: '3',
@@ -2173,67 +2170,176 @@ textarea.input.comment-input { min-height: 72px; }
     });
     const send = h('button', { type: 'button', class: 'btn btn-primary', text: 'Отправить' });
     const formErr = h('p', { class: 'form-error', role: 'alert', hidden: true });
-
-    function syncSend() {
-      // §10.3: кнопка недоступна, пока текст пуст после trim или запрос в полёте.
-      send.disabled = send.getAttribute('aria-busy') === 'true' || input.value.trim() === '';
+    const reply = h('div', { hidden: true });
+    const root = h('div', { class: 'field' },
+      h('div', { class: 'field-label', text: 'Комментарии' }),
+      list, empty, errEl, notice,
+      h('div', { class: 'field comment-form' },
+        h('label', { class: 'field-label', for: inputId, text: 'Комментарий' }),
+        reply, input, h('div', { class: 'comment-form-footer' }, send), formErr));
+    const entries = new Map();
+    const panel = { id: t.id, project, root, refresh };
+    activeComments = panel;
+    let cursor = 0, loading = false, again = false, first = true;
+    let parent = null, retry = null;
+    const skeleton = setTimeout(() => {
+      if (!first || activeComments !== panel) return;
+      list.replaceChildren(...Array.from({ length: 3 }, () => h('div', { class: 'comment-skel' })));
+      list.hidden = false;
+    }, 200);
+    function action(text, handler, label) {
+      const button = h('button', { type: 'button', class: 'comment-action', text, 'aria-label': label });
+      button.onclick = handler;
+      return button;
     }
-    // §10.2 changed-сигнал: тот же паттерн, что у карточки (мгновенный фон --changed,
-    // затем переход обратно 600 мс; prefers-reduced-motion гасит его в CSS).
-    function flash(node) {
-      node.classList.add('is-changed');
-      requestAnimationFrame(() => requestAnimationFrame(() => node.classList.remove('is-changed')));
+    function announce(text) {
+      notice.textContent = text;
+      notice.hidden = false;
+    }
+    function jump(id) {
+      const node = entries.get(id)?.node;
+      if (!node) {
+        announce('Комментарий №' + id + ' недоступен.');
+        notice.scrollIntoView({ block: 'nearest' });
+        return;
+      }
+      linkedComment = { project, task: t.id, comment: id };
+      updateAddress();
+      list.querySelector('.is-target')?.classList.remove('is-target');
+      node.classList.add('is-target');
+      node.querySelector('button').focus({ preventScroll: true });
+      node.scrollIntoView({ block: 'center' });
+    }
+    function quote(c) {
+      const text = c.text.replace(/\s+/g, ' ');
+      return '№' + c.id + ' · ' + c.author + ' — ' + (text.length > 120 ? text.slice(0, 120) + '…' : text);
+    }
+    function choose(c) {
+      if (input.readOnly) return;
+      parent = c;
+      reply.hidden = !c;
+      reply.replaceChildren();
+      if (c) reply.append(h('div', { class: 'comment-quote', text: 'Ответ на ' + quote(c) }),
+        action('Отменить ответ', () => choose(null)));
+      input.focus();
+    }
+    function append(c) {
+      if (entries.has(c.id)) return;
+      const link = action('№' + c.id, async () => {
+        const url = new URL('/', location.origin);
+        url.search = new URLSearchParams({ project, task: t.id, comment: c.id });
+        let copied = false;
+        try { await navigator.clipboard.writeText(url.href); copied = true; }
+        catch { copied = copyText(url.href); }
+        if (activeComments !== panel) return;
+        link.textContent = copied ? 'Скопировано' : '№' + c.id;
+        if (!copied) announce(url.href);
+        setTimeout(() => { link.textContent = '№' + c.id; }, 1800);
+      }, 'Скопировать ссылку на комментарий №' + c.id);
+      link.title = link.getAttribute('aria-label');
+      const original = entries.get(c.reply_to)?.comment;
+      const citation = original ? action(quote(original), () => jump(original.id)) : null;
+      if (citation) citation.className = 'comment-quote';
+      const node = h('div', { class: 'comment', 'data-comment': c.id },
+        h('div', { class: 'comment-meta' }, link,
+          h('span', { class: 'comment-role', text: c.role || COMMENT_HUMAN }),
+          h('span', { class: 'comment-author', text: (c.author === c.role ? '' : c.author) + (c.recipient ? ' → ' + c.recipient : '') }),
+          h('span', { class: 'comment-time', text: fmtDateTime(c.created_at) }),
+          action('Ответить', () => choose(c), 'Ответить на комментарий №' + c.id),
+          action('Закрепить', (event) => {
+            const button = event.currentTarget;
+            knowledge.pinComment(state.byId.get(t.id), c.id, id => {
+              button.textContent = 'Закреплено в #' + id;
+              setTimeout(() => { button.textContent = 'Закрепить'; }, 3000);
+            });
+          }, 'Закрепить комментарий №' + c.id + ' в другой задаче')),
+        citation || (c.reply_to ? h('span', { class: 'comment-quote', text: 'Комментарий №' + c.reply_to + ' недоступен' }) : null),
+        h('p', { class: 'comment-text', text: c.text }));
+      entries.set(c.id, { comment: c, node });
+      list.append(node);
+      if (!first) {
+        node.classList.add('is-changed');
+        requestAnimationFrame(() => requestAnimationFrame(() => node.classList.remove('is-changed')));
+      }
+    }
+    async function refresh() {
+      if (loading) { again = true; return; }
+      loading = true;
+      try {
+        do {
+          again = false;
+          const page = await getJson(endpoint + '&after_id=' + cursor);
+          if (activeComments !== panel) return;
+          clearTimeout(skeleton);
+          if (first) list.replaceChildren();
+          for (const c of page.comments) append(c);
+          cursor = page.after_id; // Only a completed read can advance this cursor.
+          list.hidden = !entries.size;
+          empty.hidden = !!entries.size;
+          hideFieldError(errEl);
+          first = false;
+          if (firstTarget && (entries.has(firstTarget) || page.comments.length < 100)) {
+            jump(firstTarget);
+            firstTarget = null;
+          }
+          if (page.comments.length === 100) again = true;
+        } while (again);
+      } catch (e) {
+        if (first) list.hidden = true;
+        showFieldError(errEl, e);
+      } finally {
+        clearTimeout(skeleton);
+        loading = false;
+      }
+    }
+    function syncSend() {
+      send.disabled = send.getAttribute('aria-busy') === 'true' || input.value.trim() === '';
     }
     async function submitComment() {
       const text = input.value.trim();
-      if (text === '' || send.disabled) return;
+      if (!text || send.disabled) return;
+      const payload = { author: COMMENT_HUMAN, role: COMMENT_HUMAN, text };
+      if (parent) {
+        payload.reply_to = parent.id;
+        if (parent.author.trim() && parent.author.trim().length <= 100 && !/[\x00-\x1f\x7f]/.test(parent.author))
+          payload.recipient = parent.author;
+      }
+      const signature = JSON.stringify(payload);
+      if (retry?.signature !== signature) retry = { signature, key: crypto.randomUUID() };
+      payload.client_message_id = retry.key;
       send.setAttribute('aria-busy', 'true');
+      input.readOnly = true;
       syncSend();
       hideFieldError(formErr);
       try {
-        const created = await postJson('/api/tasks/' + t.id + '/comments?project='
-          + encodeURIComponent(state.project), { author: COMMENT_HUMAN, role: COMMENT_HUMAN, text });
-        const c = (created && typeof created === 'object')
-          ? created
-          : { author: COMMENT_HUMAN, role: COMMENT_HUMAN, text, created_at: new Date().toISOString() };
-        // append без refetch: updated_at задачи не меняется (bus-spec §2.5), поэтому
-        // карточка не подсвечивается и polling не форсируется.
-        const node = commentItem(c);
-        list.append(node);
-        list.hidden = false;
-        empty.hidden = true;
-        hideFieldError(listErr);
+        await postJson(endpoint, payload);
+        if (activeComments !== panel) return;
+        retry = null;
         input.value = '';
-        input.focus();
-        flash(node);
+        input.readOnly = false;
+        choose(null);
+        refresh();
       } catch (e) {
-        // 400/404/415/403/5xx: дословный текст store под формой, текст пользователя сохраняется.
         showFieldError(formErr, e);
-        if (input.isConnected) input.focus();
+        if (input.isConnected && activeComments === panel) input.focus();
       } finally {
+        input.readOnly = false;
         send.removeAttribute('aria-busy');
         syncSend();
       }
     }
     input.addEventListener('input', syncSend);
     input.addEventListener('keydown', (ev) => {
-      // Ctrl/Cmd+Enter — отправка; Esc и focus-trap v0.4 не трогаем (§10.3).
       if ((ev.ctrlKey || ev.metaKey) && ev.key === 'Enter') {
         ev.preventDefault();
         submitComment();
       }
     });
     send.addEventListener('click', submitComment);
+    let firstTarget = linkedComment?.comment;
     syncSend();
-    loadComments(t.id, list, empty, listErr);
-    return h('div', { class: 'field' },
-      h('div', { class: 'field-label', text: 'Комментарии' }),
-      list, empty, listErr,
-      h('div', { class: 'field comment-form' },
-        h('label', { class: 'field-label', for: inputId, text: 'Комментарий' }),
-        input,
-        h('div', { class: 'comment-form-footer' }, send),
-        formErr));
+    refresh();
+    return root;
   }
 
   // Снимок данных drawer: сама таска + показанные в ней связи (чипы «Ждёт»/«Блокирует»).
@@ -2529,9 +2635,13 @@ textarea.input.comment-input { min-height: 72px; }
       pendingTransferForStatus = null;
     }
   }
-  function openDrawer(id, origin) {
+  function openDrawer(id, origin, comment = null) {
     const t = state.byId.get(id);
     if (!t) return;
+    linkedComment = comment ? { project: state.project, task: id, comment } : null;
+    state.commentLinkError = '';
+    activeComments = null;
+    updateAddress();
     // Форма и drawer взаимоисключащи (§8.2).
     closeForm();
     pendingTransferForStatus = null; // clear any pending transfer state
@@ -2549,6 +2659,11 @@ textarea.input.comment-input { min-height: 72px; }
   }
   function closeDrawer() {
     const wasOpen = !el.drawerRoot.hidden;
+    activeComments = null;
+    if (linkedComment) {
+      linkedComment = null;
+      updateAddress();
+    }
     const returnTo = drawerReturnFocus;
     el.drawerRoot.hidden = true;
     drawerStack.length = 0;
@@ -2566,6 +2681,8 @@ textarea.input.comment-input { min-height: 72px; }
   function goBack() {
     if (drawerStack.length > 1) {
       drawerStack.pop();
+      activeComments = linkedComment = null;
+      updateAddress();
       const id = drawerStack[drawerStack.length - 1];
       const t = state.byId.get(id);
       if (t) {
@@ -2583,6 +2700,10 @@ textarea.input.comment-input { min-height: 72px; }
     while (drawerStack.length && !state.byId.has(drawerStack[drawerStack.length - 1])) drawerStack.pop();
     if (!drawerStack.length) { closeDrawer(); return; }
     const id = drawerStack[drawerStack.length - 1];
+    if (linkedComment && linkedComment.task !== id) {
+      linkedComment = null;
+      updateAddress();
+    }
     if (editingTaskId === id) { markOpen(id); return; }
     if (el.drawerBody.querySelector('.comment-form [aria-busy="true"]')) { markOpen(id); return; }
     if (el.drawerBody.contains(document.activeElement) && document.activeElement.matches('.pr-watch input')) {

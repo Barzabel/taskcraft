@@ -69,6 +69,8 @@ pub struct Hit {
 #[derive(Serialize, Debug)]
 pub struct Evidence {
     pub source: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub comment_id: Option<u64>,
     pub reference: String,
     pub text: String,
 }
@@ -82,18 +84,46 @@ pub struct ContextPick {
     pub focus: String,
     /// A task_search source such as comment, attachment or document.
     pub source: Option<String>,
+    /// Exact comment within the selected task. Omit focus when set.
+    pub comment_id: Option<u64>,
+}
+
+fn exact_comment(source: &mut Option<String>, focus: &str, id: Option<u64>) -> Result<()> {
+    if let Some(n) = id {
+        if n == 0 || !focus.trim().is_empty() || source.as_deref().is_some_and(|s| s != "comment") {
+            return Err(invalid(
+                "comment_id требует положительный номер, раздел comment и пустой запрос",
+            ));
+        }
+        *source = Some("comment".into());
+    }
+    Ok(())
 }
 
 impl std::str::FromStr for ContextPick {
     type Err = String;
     fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
-        let (key, focus) = value.split_once('=').ok_or("expected ID[/SOURCE]=QUERY")?;
+        if let Some((id, number)) = value
+            .split_once("/comment:")
+            .filter(|(id, _)| !id.contains('='))
+        {
+            return Ok(Self {
+                id: id.parse().map_err(|_| "invalid task id")?,
+                source: Some("comment".into()),
+                comment_id: Some(number.parse().map_err(|_| "invalid comment id")?),
+                focus: String::new(),
+            });
+        }
+        let (key, focus) = value
+            .split_once('=')
+            .ok_or("expected ID[/SOURCE]=QUERY or ID/comment:N")?;
         let (id, source) = key
             .split_once('/')
             .map_or((key, None), |(n, s)| (n, Some(s.to_owned())));
         Ok(Self {
             id: id.parse().map_err(|_| "invalid task id")?,
             source,
+            comment_id: None,
             focus: focus.into(),
         })
     }
@@ -120,6 +150,7 @@ pub struct ContextRequest {
 pub(super) struct Focus {
     words: Vec<String>,
     source: Option<String>,
+    comment_id: Option<u64>,
 }
 
 #[derive(Serialize, Debug)]
@@ -405,6 +436,7 @@ impl Store {
             if wanted(source) && !text.trim().is_empty() {
                 fields.push(Evidence {
                     source,
+                    comment_id: None,
                     reference,
                     text,
                 });
@@ -463,15 +495,25 @@ impl Store {
                 }
             }
         }
+        let mut comments = Vec::new();
         if wanted("comment") {
             match Self::load_comments(&self.root.join(&data.project), t.id) {
                 Ok(file) => {
                     for c in file.comments.into_iter().rev() {
-                        add(
-                            "comment",
-                            format!("№{} · {} ({}) · {}", c.id, c.author, c.role, c.created_at),
-                            c.text,
-                        );
+                        let mut reference =
+                            format!("№{} · {} ({}) · {}", c.id, c.author, c.role, c.created_at);
+                        if let Some(n) = c.meta.reply_to {
+                            reference.push_str(&format!(" · ответ на №{n}"));
+                        }
+                        if let Some(name) = c.meta.recipient {
+                            reference.push_str(&format!(" → {name}"));
+                        }
+                        comments.push(Evidence {
+                            source: "comment",
+                            comment_id: Some(c.id),
+                            reference,
+                            text: c.text,
+                        });
                     }
                 }
                 Err(_) => warnings.push(format!("#{}: не удалось прочитать комментарии", t.id)),
@@ -504,6 +546,11 @@ impl Store {
                 );
             }
         }
+        let at = fields
+            .iter()
+            .position(|f| matches!(f.source, "attachment" | "journal"))
+            .unwrap_or(fields.len());
+        fields.splice(at..at, comments);
         fields
     }
 
@@ -608,6 +655,7 @@ impl Store {
                 };
                 let preview = Evidence {
                     source,
+                    comment_id: None,
                     reference: String::new(),
                     text: shorten(text.trim(), 220),
                 };
@@ -707,6 +755,7 @@ fn rank(fields: &[Evidence], words: &[String]) -> Option<(usize, Vec<Evidence>)>
             count * 10 + weight,
             Evidence {
                 source: field.source,
+                comment_id: field.comment_id,
                 reference: shorten(&reference, 280),
                 text,
             },
@@ -813,7 +862,8 @@ impl Store {
         check_budget(budget)?;
         let mut ids = vec![request.id];
         let mut picks = BTreeMap::new();
-        for pick in request.picks {
+        for mut pick in request.picks {
+            exact_comment(&mut pick.source, &pick.focus, pick.comment_id)?;
             if pick
                 .source
                 .as_deref()
@@ -832,6 +882,7 @@ impl Store {
                     Focus {
                         words: terms,
                         source: pick.source,
+                        comment_id: pick.comment_id,
                     },
                 )
                 .is_some()
@@ -868,6 +919,7 @@ impl Store {
                 let focus = picks.remove(&n).unwrap_or_else(|| Focus {
                     words: words.clone(),
                     source: None,
+                    comment_id: None,
                 });
                 Ok((task, focus))
             })
@@ -896,6 +948,12 @@ impl Store {
         let mut truncated = false;
         for (index, (task, focus)) in tasks.iter().enumerate() {
             let mut fields = self.evidence(data, task, &mut sources, None, &mut warnings);
+            if let Some(n) = focus.comment_id {
+                fields.retain(|f| f.source != "comment" || f.comment_id == Some(n));
+                if !fields.iter().any(|f| f.comment_id == Some(n)) {
+                    warnings.push(format!("#{}: комментарий №{n} недоступен", task.id));
+                }
+            }
             fields.extend(self.source_excerpts(data, task.id, &mut sources, &mut warnings));
             let page = if index == 0 {
                 match self.project_get(project) {
@@ -1344,6 +1402,7 @@ mod tests {
                 .iter()
                 .map(|&id| SourceInput {
                     id,
+                    comment_id: None,
                     source: None,
                     focus: "".into(),
                     note: "Обоснование".into(),
@@ -1444,6 +1503,49 @@ mod tests {
     }
 
     #[test]
+    fn exact_comment_pins_do_not_drift_or_fall_back_to_other_matches() {
+        let (dir, s) = sample();
+        let c = s.comment_add("p", 2, "qa", "tester", "D1 FAIL").unwrap();
+        let add = |n| SourceInput {
+            id: 2,
+            comment_id: Some(n),
+            source: None,
+            focus: String::new(),
+            note: String::new(),
+        };
+        let pin = |n| {
+            s.task_sources(
+                "p",
+                1,
+                SourceEdit {
+                    add: vec![add(n)],
+                    ..Default::default()
+                },
+                None,
+            )
+        };
+        assert!(pin(999).is_err());
+        pin(c.id).unwrap();
+        s.comment_add("p", 2, "qa", "tester", "D1 PASS").unwrap();
+        let saved = s.task_context("p", 1, None).unwrap();
+        assert!(saved.text.contains("D1 FAIL") && !saved.text.contains("D1 PASS"));
+        let request = || {
+            serde_json::from_value(serde_json::json!({
+                "project":"p", "id":2, "picks":[{"id":2,"comment_id":c.id}]
+            }))
+            .unwrap()
+        };
+        let exact = s.collect_context(request()).unwrap();
+        assert!(exact.text.contains("D1 FAIL") && !exact.text.contains("D1 PASS"));
+        let preview = serde_json::to_value(s.source_preview("p", add(c.id)).unwrap()).unwrap();
+        assert_eq!(preview["passage"]["comment_id"], c.id);
+        fs::remove_file(dir.path().join("p/comments/2.json")).unwrap();
+        let missing = s.task_context("p", 1, None).unwrap();
+        assert!(!missing.text.contains("D1 FAIL"));
+        assert!(missing.warnings.iter().any(|w| w.contains("недоступен")));
+    }
+
+    #[test]
     fn saved_source_loses_its_focus_without_reusing_stale_text() {
         let (_d, s) = sample();
         s.task_sources(
@@ -1452,6 +1554,7 @@ mod tests {
             SourceEdit {
                 add: vec![SourceInput {
                     id: 2,
+                    comment_id: None,
                     source: None,
                     focus: "скидку".into(),
                     note: String::new(),
