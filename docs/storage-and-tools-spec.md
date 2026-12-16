@@ -184,7 +184,7 @@ As-built контракт:
 - Ошибки (stderr, код ≠ 0): `import failed: line <N>: <причина>` для синтаксиса и `import failed: invalid UTF-8 at byte <N>` для невалидного UTF-8; прочие ошибки хранилища — общий формат `error: <текст>`. При ошибке tasks.json байт-в-байт прежний.
 - Журнал: ровно одна запись на импорт (`--dry-run` не пишет), текст `import: created <N> task(s) (#<a>–#<b>), skipped <M>`, author — из `--author` (без флага — без автора). Запись делается ПОСЛЕ снятия блокировки tasks.json (блокировка каталога не реентерабельна).
 
-Проверки: `cargo test` — 84 passed (12 тестов парсера + 9 тестов `task_import`); `cargo build --release` — 0; `cargo clippy --all-targets` — 0 errors, 6 warnings, все предсуществующие (`src/store.rs:299,300,656`, `src/ui.rs:293,326,483` — чужой код, не трогал); `cargo fmt --check` НЕ проходит и до этих правок (репозиторий не fmt-чист: диффы в `src/mcp.rs`, `src/ui.rs`), поэтому fmt не запускался, чтобы не перезаписывать чужие файлы. E2E-прогон P1–P13/P15 на TEMP-каталогах: 24/24 PASS (скрипт `<path>`).
+Проверки: `cargo test` — 84 passed (12 тестов парсера + 9 тестов `task_import`); `cargo build --release` — 0; `cargo clippy --all-targets` — 0 errors, 6 warnings, все предсуществующие (`src/store.rs:299,300,656`, `src/ui.rs:293,326,483` — чужой код, не трогал); `cargo fmt --check` НЕ проходит и до этих правок (репозиторий не fmt-чист: диффы в `src/mcp.rs`, `src/ui.rs`), поэтому fmt не запускался, чтобы не перезаписывать чужие файлы. E2E-прогон P1–P13/P15 на TEMP-каталогах: 24/24 PASS (скрипт `<tmp>/pilot_e2e_import.py`).
 
 ### 8.3. Реализация среза 2 — `--markdown`-экспорт (таска #57, developer3, 2026-11-30)
 

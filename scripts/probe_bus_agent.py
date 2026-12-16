@@ -286,7 +286,7 @@ def main() -> int:
               f"agents from result: {result_agents}")
 
         # Verify live data dir not touched
-        live_data = r"<path>"
+        live_data = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data")
         if os.path.exists(live_data):
             live_tasks = os.path.join(live_data, "taskcraft", "tasks.json")
             if os.path.exists(live_tasks):
