@@ -106,73 +106,46 @@ impl Store {
     }
 
     pub fn team_stats(&self, project: &str) -> Result<Value> {
+        self.metrics(project, None, false)
+    }
+
+    pub fn team_timeline(&self, project: &str, id: Option<u64>) -> Result<Value> {
+        self.metrics(project, id, true)
+    }
+
+    fn metrics(&self, project: &str, id: Option<u64>, timeline: bool) -> Result<Value> {
+        const MAX_ENTRIES: usize = 100;
         let data = self.load_tasks(&self.project_dir(project)?, project)?;
         let ts = now();
         let mut totals = Metrics::default();
         let mut rows = BTreeMap::<&str, Metrics>::new();
-        for t in data.tasks.iter().filter(|t| t.status != Status::Deleted) {
-            let current = t
-                .lease_until
-                .as_deref()
-                .filter(|_| lease_expired(t, &ts))
-                .unwrap_or(&ts);
-            for a in data.work.assignments.get(&t.id).into_iter().flatten() {
-                let outcome = match a.outcome.as_deref() {
-                    Some("completed") => End::Completed,
-                    Some(to) if to.starts_with('→') => End::Handoff,
-                    Some("resumed") => End::Resumed,
-                    Some("expired" | "requeued") => End::Expired,
-                    Some(_) => End::Released,
-                    None if lease_expired(t, &ts) => End::Expired,
-                    None => End::Active,
-                };
-                for row in [&mut totals, rows.entry(&a.agent).or_default()] {
-                    row.add(
-                        &a.started_at,
-                        a.ended_at.as_deref().unwrap_or(current),
-                        outcome,
-                        &a.usage,
-                    );
+        let mut entries = Vec::new();
+        let mut found = false;
+        for t in data
+            .tasks
+            .iter()
+            .filter(|t| t.status != Status::Deleted && id.is_none_or(|id| id == t.id))
+        {
+            found = true;
+            for span in attempts(&data, t, &ts) {
+                for row in [&mut totals, rows.entry(span.agent).or_default()] {
+                    row.add(span.started_at, span.until, span.state, span.events);
                 }
-            }
-            let Some(flow) = &t.workflow else { continue };
-            let mut developer = None;
-            for a in &flow.attempts {
-                use workflow::Outcome;
-                let outcome = match a.outcome {
-                    Some(Outcome::Expired) => End::Expired,
-                    Some(Outcome::Resumed) => End::Resumed,
-                    Some(Outcome::Submitted) => {
-                        developer = Some(a.agent.as_str());
-                        End::Handoff
-                    }
-                    Some(Outcome::Passed) => End::Passed,
-                    Some(Outcome::Failed) => End::Failed,
-                    Some(Outcome::Released | Outcome::Deleted) => End::Released,
-                    None if lease_expired(t, &ts) => End::Expired,
-                    None => End::Active,
-                };
-                // The first development submission is also in the ordinary history.
-                if a.from_team {
-                    continue;
-                }
-                for row in [&mut totals, rows.entry(&a.agent).or_default()] {
-                    row.add(
-                        &a.started_at,
-                        a.ended_at.as_deref().unwrap_or(current),
-                        outcome,
-                        &a.usage,
-                    );
-                }
-                if matches!(outcome, End::Passed | End::Failed)
-                    && let Some(dev) = developer.take()
-                {
+                if let Some(dev) = span.reviewed_developer {
                     for row in [&mut totals, rows.entry(dev).or_default()] {
                         row.reviewed += 1;
-                        row.accepted += u64::from(matches!(outcome, End::Passed));
+                        row.accepted += u64::from(matches!(span.state, End::Passed));
                     }
                 }
+                if timeline {
+                    entries.push(span);
+                }
             }
+        }
+        if let Some(id) = id
+            && !found
+        {
+            return Err(StoreError::TaskNotFound(id, project.into()));
         }
         let agents = rows
             .into_iter()
@@ -182,13 +155,25 @@ impl Store {
                 output
             })
             .collect::<Vec<_>>();
-        Ok(
-            json!({"project":project,"as_of":ts,"agents":agents,"totals":totals.report(),"builds":data.work.builds}),
-        )
+        let mut result =
+            json!({"project":project,"as_of":ts,"agents":agents,"totals":totals.report()});
+        if timeline {
+            // Stable ties retain attempt order inside a task, including the
+            // ordinary -> verified boundary in the same timestamp second.
+            entries.sort_by_key(|s| (s.started_at, s.id));
+            let omitted = entries.len().saturating_sub(MAX_ENTRIES);
+            result["id"] = json!(id);
+            result["omitted"] = json!(omitted);
+            result["entries"] = json!(&entries[omitted..]);
+        } else {
+            result["builds"] = json!(data.work.builds);
+        }
+        Ok(result)
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
 enum End {
     Completed,
     Passed,
@@ -198,6 +183,100 @@ enum End {
     Released,
     Expired,
     Active,
+}
+
+#[derive(Serialize)]
+struct Span<'a> {
+    id: u64,
+    agent: &'a str,
+    work_type: WorkType,
+    verified: bool,
+    attempt: u64,
+    started_at: &'a str,
+    until: &'a str,
+    state: End,
+    #[serde(skip)]
+    events: &'a [Usage],
+    #[serde(skip)]
+    reviewed_developer: Option<&'a str>,
+}
+
+fn attempts<'a>(data: &'a TasksFile, t: &'a Task, ts: &'a str) -> impl Iterator<Item = Span<'a>> {
+    let expired = lease_expired(t, ts);
+    let current = t.lease_until.as_deref().filter(|_| expired).unwrap_or(ts);
+    let ordinary = data
+        .work
+        .assignments
+        .get(&t.id)
+        .into_iter()
+        .flatten()
+        .map(move |a| {
+            let state = match a.outcome.as_deref() {
+                Some("completed") => End::Completed,
+                Some(to) if to.starts_with('→') => End::Handoff,
+                Some("resumed") => End::Resumed,
+                Some("expired" | "requeued") => End::Expired,
+                Some(_) => End::Released,
+                None if expired => End::Expired,
+                None => End::Active,
+            };
+            Span {
+                id: t.id,
+                agent: &a.agent,
+                work_type: a.work_type,
+                verified: false,
+                attempt: a.number,
+                started_at: &a.started_at,
+                until: a.ended_at.as_deref().unwrap_or(current),
+                state,
+                events: &a.usage,
+                reviewed_developer: None,
+            }
+        });
+    let mut developer = None;
+    let verified = t
+        .workflow
+        .iter()
+        .flat_map(|flow| &flow.attempts)
+        .filter_map(move |a| {
+            use workflow::Outcome;
+            let state = match a.outcome {
+                Some(Outcome::Expired) => End::Expired,
+                Some(Outcome::Resumed) => End::Resumed,
+                Some(Outcome::Submitted) => {
+                    developer = Some(a.agent.as_str());
+                    End::Handoff
+                }
+                Some(Outcome::Passed) => End::Passed,
+                Some(Outcome::Failed) => End::Failed,
+                Some(Outcome::Released | Outcome::Deleted) => End::Released,
+                None if expired => End::Expired,
+                None => End::Active,
+            };
+            // A submission from agent_work is already counted in ordinary history.
+            // Keep its developer for attribution of the independent verdict.
+            if a.from_team {
+                return None;
+            }
+            let reviewed_developer = if matches!(state, End::Passed | End::Failed) {
+                developer.take()
+            } else {
+                None
+            };
+            Some(Span {
+                id: t.id,
+                agent: &a.agent,
+                work_type: a.work_type,
+                verified: true,
+                attempt: a.id,
+                started_at: &a.started_at,
+                until: a.ended_at.as_deref().unwrap_or(current),
+                state,
+                events: &a.usage,
+                reviewed_developer,
+            })
+        });
+    ordinary.chain(verified)
 }
 
 #[derive(Default, Serialize)]
@@ -224,6 +303,8 @@ struct Metrics {
     duration_ms: Option<u64>,
     effort_seconds: u64,
     busy_seconds: u64,
+    span_seconds: Option<u64>,
+    gap_seconds: Option<u64>,
     missing_time: u64,
     success_percent: Option<f64>,
     acceptance_percent: Option<f64>,
@@ -292,13 +373,30 @@ impl Metrics {
                 until = *end;
             }
         }
+        if self.missing_time == 0
+            && let Some((first, _)) = self.intervals.first()
+        {
+            let span = (until - first) as u64;
+            self.span_seconds = Some(span);
+            self.gap_seconds = Some(span - self.busy_seconds);
+        }
         let success = self.completed + self.handoffs;
         self.success_percent = percent(
             success,
             success + self.failed + self.released + self.expired,
         );
         self.acceptance_percent = percent(self.accepted, self.reviewed);
-        json!(self)
+        // Preserve the existing partial sums, and explicitly distinguish
+        // totals for which every known attempt and call supplied a value.
+        let metered = self.unmetered_attempts == 0 && self.calls > 0;
+        let tokens = metered && self.calls == self.token_calls;
+        let mut result = json!(self);
+        result["fully_reported"] = json!({
+            "cost_microusd": self.cost_microusd.filter(|_| metered && self.priced_calls == self.calls),
+            "input_tokens": self.input_tokens.filter(|_| tokens),
+            "output_tokens": self.output_tokens.filter(|_| tokens),
+        });
+        result
     }
 }
 
@@ -333,7 +431,92 @@ mod tests {
         assert_eq!(r["cost_microusd"], 0);
         assert!(r["output_tokens"].is_null());
         assert_eq!(r["unmetered_attempts"], 2);
+        assert_eq!(r["span_seconds"], 30);
+        assert_eq!(r["gap_seconds"], 0);
+        assert!(r["fully_reported"]["cost_microusd"].is_null());
         let empty = Metrics::default().report();
         assert!(empty["cost_microusd"].is_null() && empty["success_percent"].is_null());
+        assert!(empty["span_seconds"].is_null());
+    }
+
+    #[test]
+    fn gaps_and_reported_zero_are_not_missing_values() {
+        let mut metrics = Metrics::default();
+        let usage = Usage {
+            event_id: "req".into(),
+            input_tokens: Some(1),
+            output_tokens: Some(0),
+            cost_microusd: Some(0),
+            duration_ms: None,
+            failed: false,
+        };
+        metrics.add(
+            "2026-01-01T10:00:20Z",
+            "2026-01-01T10:00:35Z",
+            End::Passed,
+            std::slice::from_ref(&usage),
+        );
+        metrics.add(
+            "2026-01-01T10:00:00Z",
+            "2026-01-01T10:00:10Z",
+            End::Handoff,
+            &[usage],
+        );
+        let view = metrics.report();
+        assert_eq!(view["span_seconds"], 35);
+        assert_eq!(view["busy_seconds"], 25);
+        assert_eq!(view["gap_seconds"], 10);
+        assert_eq!(view["fully_reported"]["cost_microusd"], 0);
+        assert_eq!(view["fully_reported"]["input_tokens"], 2);
+        let mut bad = Metrics::default();
+        bad.add(
+            "2026-01-01T10:00:20Z",
+            "2026-01-01T10:00:10Z",
+            End::Expired,
+            &[],
+        );
+        assert!(bad.report()["gap_seconds"].is_null());
+    }
+
+    #[test]
+    fn timeline_limits_entries_only_and_hides_sessions_and_deleted_tasks() {
+        let root = tempfile::tempdir().unwrap();
+        let s = Store::new(root.path());
+        s.project_create("p").unwrap();
+        s.task_create("p", "one", "", Some("pending"), None, None, None)
+            .unwrap();
+        s.agent_register(
+            "p",
+            "dev",
+            Some("hidden"),
+            vec!["developer".into()],
+            vec![],
+            None,
+        )
+        .unwrap();
+        let take = serde_json::from_value(json!({"operation":"take","id":1})).unwrap();
+        s.agent_work("p", "dev", "hidden", take).unwrap();
+        let dir = root.path().join("p");
+        let mut data = s.load_tasks(&dir, "p").unwrap();
+        let history = data.work.assignments.get_mut(&1).unwrap();
+        history[0].outcome = Some("released".into());
+        history[0].ended_at = Some(history[0].started_at.clone());
+        let sample = json!(history[0]);
+        for number in 2..=101 {
+            let mut a: Assignment = serde_json::from_value(sample.clone()).unwrap();
+            a.number = number;
+            history.push(a);
+        }
+        project_work::save(&dir, &mut data).unwrap();
+        let timeline = s.team_timeline("p", Some(1)).unwrap();
+        assert_eq!(timeline["entries"].as_array().unwrap().len(), 100);
+        assert_eq!(timeline["omitted"], 1);
+        assert_eq!(timeline["entries"][0]["attempt"], 2);
+        assert_eq!(timeline["totals"]["attempts"], 101);
+        assert!(!timeline.to_string().contains("hidden"));
+        data.tasks[0].status = Status::Deleted;
+        project_work::save(&dir, &mut data).unwrap();
+        assert!(s.team_timeline("p", Some(1)).is_err());
+        assert_eq!(s.team_timeline("p", None).unwrap()["entries"], json!([]));
     }
 }

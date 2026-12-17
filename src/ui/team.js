@@ -88,6 +88,90 @@ window.TaskCraftTeam = function ({
       hint(coverage(row)),
     );
   }
+  function intervals(report) {
+    const totals = report.totals;
+    if (!totals.attempts) return [hint('Для этой выборки нет попыток.')];
+    const labels = {
+      active: 'В работе', completed: 'Завершено', passed: 'Проверено', failed: 'На доработку',
+      handoff: 'Передано', resumed: 'Возобновлено', released: 'Возвращено', expired: 'Срок истёк',
+    };
+    const rows = report.entries.map((entry) => {
+      const start = Date.parse(entry.started_at), end = Date.parse(entry.until);
+      return { entry, start, end, known: Number.isFinite(start) && Number.isFinite(end) && start <= end };
+    });
+    const valid = rows.filter((r) => r.known);
+    const first = Math.min(...valid.map((r) => r.start)), last = Math.max(...valid.map((r) => r.end));
+    const sameDay = valid.length && new Date(first).toDateString() === new Date(last).toDateString();
+    const stamp = (ms) => {
+      const d = new Date(ms);
+      const full = fmtDateTime(ms) + ':' + String(d.getSeconds()).padStart(2, '0');
+      return sameDay ? full.slice(-8) : full;
+    };
+    const summary = ['Попыток ' + totals.attempts];
+    if (totals.span_seconds != null) {
+      summary.push('прошло ' + time(totals.span_seconds), 'без захвата ' + time(totals.gap_seconds));
+    }
+    summary.push('полная стоимость ' + (totals.fully_reported.cost_microusd == null
+      ? 'неизвестна' : amount(totals.fully_reported)));
+    return [
+      hint(summary.join(' · ')),
+      report.omitted ? hint('На шкале последние ' + rows.length + ' попыток. Более ранних в итогах ' + report.omitted + '.') : null,
+      valid.length ? hint((sameDay ? fmtDateTime(first).slice(0, 10) + ' · ' : '') +
+        'Местное время. Общий масштаб для показанных интервалов. Ожидание внутри попытки включено.') : null,
+      h('ol', { class: 'timeline-list' }, rows.map(({ entry, start, end, known }) => {
+        const track = h('div', { class: 'timeline-track', 'aria-hidden': 'true' });
+        if (known) {
+          const bar = h('span');
+          const span = Math.max(1, last - first);
+          bar.style.left = 'min(' + (100 * (start - first) / span) + '%, calc(100% - 2px))';
+          bar.style.width = (100 * (end - start) / span) + '%';
+          track.append(bar);
+        }
+        return h('li', { 'data-outcome': entry.state },
+          h('div', {}, h('b', { text: '#' + entry.id + ' · ' + entry.agent }),
+            h('small', { text: (types[entry.work_type] || entry.work_type) + ' · попытка ' + entry.attempt })),
+          known ? h('div', { class: 'timeline-range' }, stamp(start) + ' – ' + stamp(end), track) :
+            h('div', { class: 'timeline-range', text: 'Нет точного времени' }),
+          h('div', { class: 'timeline-end' }, labels[entry.state] || entry.state,
+            h('small', { text: known ? time(Math.round((end - start) / 1000)) : '—' })));
+      })),
+    ];
+  }
+  function timeline(previousTask) {
+    const project = state.project;
+    const select = h('select', { class: 'input', 'aria-label': 'Задача на временной шкале' });
+    const output = h('div', { 'aria-live': 'polite' });
+    const panel = h('details', { class: 'metric-timeline' },
+      h('summary', { text: 'Временная шкала' }), select, output);
+    let seq = 0;
+    async function load() {
+      const n = ++seq;
+      const live = () => n === seq && stats.open && panel.isConnected && project === state.project;
+      const filter = select.value ? '&id=' + encodeURIComponent(select.value) : '';
+      output.replaceChildren(hint('Загружаем попытки…'));
+      try {
+        const data = await getJson('/api/team?project=' + encodeURIComponent(project) + '&timeline=1' + filter);
+        if (live()) output.replaceChildren(...intervals(data).filter(Boolean));
+      } catch (e) {
+        if (live()) output.replaceChildren(hint('Не удалось прочитать историю. ' + e.message));
+      }
+    }
+    panel.ontoggle = () => {
+      if (!panel.open) return;
+      if (!select.options.length) {
+        select.append(h('option', { value: '', text: 'Все задачи' }));
+        for (const task of state.byId.values()) {
+          if (task.status !== 'deleted') select.append(h('option', { value: task.id,
+            text: '#' + task.id + ' · ' + task.subject.slice(0, 100) }));
+        }
+        if (previousTask && state.byId.has(Number(previousTask))) select.value = previousTask;
+      }
+      load();
+    };
+    select.onchange = load;
+    panel.open = previousTask !== undefined;
+    return panel;
+  }
   async function loadStats() {
     const stamp = ++request;
     const project = state.project;
@@ -100,17 +184,23 @@ window.TaskCraftTeam = function ({
       const metric = (name, value, note) =>
         h('div', {}, h('span', { text: name }), h('strong', { text: value }), h('small', { text: note }));
       const expanded = [...body.querySelectorAll('.metric-row[open] b')].map((n) => n.textContent);
+      const selected = body.querySelector('.metric-timeline[open] select')?.value;
       body.replaceChildren(
         h('div', { class: 'metric-strip' },
           metric('Занятость', time(row.busy_seconds), time(row.effort_seconds) + ' в сумме'),
           metric('Завершено', row.completed, 'Попыток ' + row.attempts + ' · передач ' + row.handoffs),
           metric('Прошли проверку', percent(row.acceptance_percent), row.accepted + ' из ' + row.reviewed + ' версий'),
           metric('Учтено расходов', amount(row), 'С ценой ' + row.priced_calls + ' из ' + row.calls + ' вызовов')),
+        timeline(selected),
         h('h3', { text: 'Исполнители' }),
         ...(data.agents.length ? data.agents.map(statsRow) : [empty('Ещё нет попыток. Здесь появятся и отключившиеся исполнители.')]),
         hint('Успех этапов учитывает завершения и передачи. Возвраты, истёкшие сроки и проваленные проверки снижают долю. Активные и продолженные попытки исключены.'),
         hint('Занятость исключает пересечения по времени. Сумма включает параллельную работу.' +
           (row.missing_time ? ' Без точного времени ' + row.missing_time + '.' : '')),
+        ...(row.span_seconds == null ? [] : [
+          hint('От начала первой попытки до конца последней или текущего момента прошло ' +
+            time(row.span_seconds) + '. Между попытками без активного захвата — ' + time(row.gap_seconds) + '.'),
+        ]),
         h('h3', { text: 'Расходы и токены' }),
         hint('Входные токены ' + tokens(row.input_tokens) + ' · выходные ' + tokens(row.output_tokens) +
           ' · неуспешные вызовы ' + row.failed_calls),
@@ -147,7 +237,25 @@ window.TaskCraftTeam = function ({
       hint('Если прежний процесс остановлен и can_resume установлен в true, начните новую попытку с сохранённым контекстом.'),
       h('code', { text: preview + ' --apply --attempt ' + t.attempt }));
   }
+  function taskLink(id, text, key, className = 'team-link') {
+    const button = h('button', { type: 'button', class: className, text, 'data-team-focus': key });
+    button.onclick = async () => {
+      const project = state.project;
+      if (!state.byId.has(id)) await refreshTasks();
+      if (project !== state.project || state.view !== 'team') return;
+      if (!state.byId.has(id)) {
+        note.textContent = 'Задача больше недоступна.';
+        return;
+      }
+      openDrawer(id, button);
+    };
+    return button;
+  }
   function person(a) {
+    const next = a.next;
+    const load = a.held?.length
+      ? 'В работе ' + a.held.map((id) => '#' + id).join(', ')
+      : a.state === 'active' ? 'Нет активных задач' : '';
     return h(
       'div',
       { class: 'find-entry' },
@@ -159,26 +267,18 @@ window.TaskCraftTeam = function ({
       ),
       h('div', { class: 'team-reason', text: a.roles.map((r) => roles[r] || r).join(', ') }),
       a.capabilities.length ? h('div', { class: 'hit-meta', text: a.capabilities.join(' · ') }) : null,
+      load ? h('div', { class: 'team-reason', text: load }) : null,
+      next ? taskLink(next.id, next.action === 'task_comment_add'
+        ? 'Помочь ' + next.recipient + ' в #' + next.id
+        : 'Можно взять #' + next.id, 'agent-' + a.agent) : null,
       h('div', { class: 'hit-meta', text: 'Последняя связь ' + fmtDateTime(a.last_seen_at) }),
     );
   }
   function task(t) {
-    const title = h('button', {
-      type: 'button',
-      class: 'hit-title',
-      text: t.subject,
-      'data-team-id': t.id,
-    });
-    title.onclick = async () => {
-      const project = state.project;
-      if (!state.byId.has(t.id)) await refreshTasks();
-      if (project !== state.project || state.view !== 'team') return;
-      if (!state.byId.has(t.id)) {
-        note.textContent = 'Задача больше недоступна.';
-        return;
-      }
-      openDrawer(t.id, title);
-    };
+    const title = taskLink(t.id, t.subject, 'task-' + t.id, 'hit-title');
+    title.dataset.teamId = t.id;
+    const plan = t.intent;
+    const scope = plan ? [...plan.paths, ...plan.topics].join(' · ') : '';
     const available = t.available.join(', ');
     const reason = {
       working: 'В работе у ' + t.claimed_by + ' до ' + fmtDateTime(t.lease_until),
@@ -219,6 +319,19 @@ window.TaskCraftTeam = function ({
       }),
       h('div', { class: 'hit-head' }, title, contextButton(t.id)),
       h('div', { class: 'team-reason ' + tone, text: reason }),
+      t.repeated_stage ? h('div', { class: 'team-reason team-issue',
+        text: 'Повторный этап. Передач с начала цикла — ' + t.handoffs }) : null,
+      plan ? h('div', { class: 'team-plan', text: plan.summary }) : null,
+      scope ? h('div', { class: 'hit-meta', text: scope }) : null,
+      (t.overlaps || []).map((other) =>
+        h('div', { class: 'team-reason team-issue' },
+          other.kind === 'path' ? 'Общий путь ' : 'Общая тема ',
+          other.scope, ' с ',
+          taskLink(other.id, '#' + other.id + ' (' + other.agent + ')', 'overlap-' + t.id + '-' + other.id))),
+      plan?.help_role ? h('div', { class: 'team-reason', text:
+        'Нужна помощь · ' + (roles[plan.help_role] || plan.help_role) +
+        (plan.help_capability ? ' · ' + plan.help_capability : '') +
+        (t.suggested_agent ? '. Можно обратиться к ' + t.suggested_agent : '') }) : null,
       t.last_note ? h('div', { class: 'hit-quote', text: t.last_note }) : null,
       restart(t),
     );
@@ -248,7 +361,7 @@ window.TaskCraftTeam = function ({
       const snapshot = JSON.stringify(data);
       if (previous === snapshot) return;
       previous = snapshot;
-      const focused = document.activeElement?.dataset.teamId;
+      const focused = document.activeElement?.dataset.teamFocus;
       people.replaceChildren(
         ...(data.agents.length
           ? data.agents.map(person)
@@ -263,7 +376,11 @@ window.TaskCraftTeam = function ({
           ? data.queue.map(task)
           : [empty('Очередь пуста. Поставьте задачу из бэклога или создайте новую.')]),
       );
-      if (focused) queue.querySelector('[data-team-id="' + focused + '"]')?.focus({ preventScroll: true });
+      if (focused) {
+        const target = [...$('team').querySelectorAll('[data-team-focus]')]
+          .find((el) => el.dataset.teamFocus === focused);
+        target?.focus({ preventScroll: true });
+      }
     } catch (e) {
       if (current === generation) note.textContent = 'Не удалось обновить очередь. ' + e.message;
     }
@@ -544,6 +661,8 @@ window.TaskCraftTeam = function ({
                 class: 'hit-meta',
                 text: label(item) + ' · ' + fmtDateTime(item.ended_at || item.started_at),
               }),
+              item.intent ? h('div', { class: 'team-entry' },
+                h('span', { class: 'hit-origin', text: 'План' }), item.intent.summary) : null,
               notes.reverse(),
               evidence(item.evidence),
               evidence(item.start, 'В начале'),

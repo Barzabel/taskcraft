@@ -380,6 +380,7 @@ mod tests {
                 lease_ttl: None,
                 any_owner: false,
                 context_chars: None,
+                max_handoffs: None,
             },
         )
         .unwrap();

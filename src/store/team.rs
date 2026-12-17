@@ -6,13 +6,27 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
 
 mod brief;
+mod coordination;
+mod inbox;
 mod resume;
 mod stats;
+pub use coordination::Intent;
+pub use inbox::{Ack, InboxRequest};
 pub use stats::Usage;
 
 #[derive(Debug, Clone, Deserialize, JsonSchema, Subcommand)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 pub enum WorkAction {
+    /// Publish or replace this attempt's plan. Advisory only, including on verified tasks.
+    Intent {
+        #[arg(long)]
+        id: u64,
+        #[arg(long)]
+        attempt: u64,
+        #[command(flatten)]
+        #[serde(flatten)]
+        plan: Intent,
+    },
     /// Record one provider call. The event id is unique within this attempt.
     Usage {
         #[arg(long)]
@@ -36,6 +50,9 @@ pub enum WorkAction {
         /// Include a Markdown context brief in this receipt (500..24000 characters).
         #[arg(long)]
         context_chars: Option<usize>,
+        /// Skip new claims after this many ordinary handoffs since completion (minimum 1).
+        #[arg(long)]
+        max_handoffs: Option<usize>,
     },
     /// Save a durable progress note and renew the task lease.
     Checkpoint {
@@ -114,6 +131,8 @@ pub(super) struct Assignment {
     evidence: Option<workspace::Snapshot>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     usage: Vec<Usage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    intent: Option<Intent>,
 }
 
 #[derive(Debug, Serialize)]
@@ -126,6 +145,12 @@ pub struct Receipt {
     pub lease_until: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub context: Option<knowledge::Context>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    inbox: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    intent: Option<Intent>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    overlaps: Vec<Value>,
 }
 
 pub(super) type History = BTreeMap<u64, Vec<Assignment>>;
@@ -156,6 +181,9 @@ impl Assignment {
         });
         if with_notes {
             view["notes"] = json!(self.notes);
+            if let Some(plan) = &self.intent {
+                view["intent"] = json!(plan);
+            }
             view["calls"] = json!(self.usage.len());
             view["start"] = json!(self.start);
             view["evidence"] = json!(self.evidence);
@@ -250,6 +278,22 @@ fn conflict(message: &str) -> StoreError {
     StoreError::Workflow(message.into())
 }
 
+// Releases, retries and process restarts must not reset the transfer count.
+fn handoffs(data: &TasksFile, id: u64) -> impl Iterator<Item = &Assignment> {
+    data.work
+        .assignments
+        .get(&id)
+        .into_iter()
+        .flatten()
+        .rev()
+        .take_while(|a| a.outcome.as_deref() != Some("completed"))
+        .filter(|a| a.outcome.as_deref().is_some_and(|o| o.starts_with("→ ")))
+}
+
+fn limit_reached(data: &TasksFile, id: u64, max: Option<usize>) -> bool {
+    max.is_some_and(|n| handoffs(data, id).take(n).count() == n)
+}
+
 pub(super) fn guard(data: &TasksFile, id: u64) -> Result<()> {
     if data
         .work
@@ -318,9 +362,12 @@ pub(super) fn independent(data: &TasksFile, t: &Task, agent: &str, session: Opti
                 .find(|a| a.outcome == Some(workflow::Outcome::Submitted))
                 .is_some_and(|a| Some(a.session.as_str()) == session);
     }
-    data.work
-        .assignments
-        .get(&t.id)
+    independent_handoff(&data.work.assignments, t.id, agent, session)
+}
+
+fn independent_handoff(history: &History, id: u64, agent: &str, session: Option<&str>) -> bool {
+    history
+        .get(&id)
         .into_iter()
         .flatten()
         .rev()
@@ -347,6 +394,9 @@ fn receipt(task: &Task, attempt: u64) -> Receipt {
         work_type: task.work_type,
         lease_until: task.lease_until.clone(),
         context: None,
+        inbox: None,
+        intent: None,
+        overlaps: Vec::new(),
     }
 }
 
@@ -432,27 +482,38 @@ impl Store {
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty());
         if let Some(expected) = request.recover {
-            let last = data
-                .work
+            data.work
                 .assignments
-                .get_mut(&id)
-                .and_then(|items| items.last_mut())
+                .get(&id)
+                .and_then(|items| items.last())
                 .filter(|a| a.recovery(task, &ts).as_ref() == Some(&expected))
                 .ok_or_else(changed)?;
             if next != task.work_type {
                 return Err(changed());
             }
             if let Some(name) = &owner
-                && !self
-                    .load_agents(&dir, project)?
-                    .agents
-                    .iter()
-                    .any(|a| &a.agent_id == name && active_for(task, a, &ts))
+                && !self.load_agents(&dir, project)?.agents.iter().any(|a| {
+                    &a.agent_id == name
+                        && active_for(task, a, &ts)
+                        && (task.work_type != WorkType::Testing
+                            || independent_handoff(
+                                &data.work.assignments,
+                                id,
+                                name,
+                                Some(&a.session_id),
+                            ))
+                })
             {
                 return Err(conflict(
                     "Исполнитель недоступен. Выберите другого агента или верните задачу без назначения.",
                 ));
             }
+            let last = data
+                .work
+                .assignments
+                .get_mut(&id)
+                .and_then(|items| items.last_mut())
+                .expect("checked recovery");
             last.outcome = Some("requeued".into());
             last.ended_at = task.lease_until.clone().or_else(|| Some(ts.clone()));
             task.claimed_by = None;
@@ -498,6 +559,20 @@ impl Store {
     ) -> Result<Option<Receipt>> {
         validate_agent(agent)?;
         validate_session_id(session)?;
+        if let WorkAction::Intent { id, attempt, plan } = action {
+            return self
+                .publish_intent(
+                    project,
+                    id,
+                    Worker {
+                        agent: agent.into(),
+                        session: session.into(),
+                        attempt,
+                    },
+                    plan,
+                )
+                .map(Some);
+        }
         if let WorkAction::Usage { id, attempt, event } = action {
             return self.usage(
                 project,
@@ -533,7 +608,11 @@ impl Store {
                 lease_ttl,
                 any_owner,
                 context_chars,
+                max_handoffs,
             } => {
+                if *max_handoffs == Some(0) {
+                    return Err(conflict("max_handoffs must be positive"));
+                }
                 if reg.state != AgentState::Active {
                     return Err(StoreError::AgentSessionDraining(agent.into()));
                 }
@@ -555,6 +634,7 @@ impl Store {
                             && compatible(t, reg)
                             && independent(&data, t, agent, Some(session))
                             && eligible_without_role(&data, t, agent, !any_owner, &ts)
+                            && !limit_reached(&data, t.id, *max_handoffs)
                     })
                     .min_by_key(|(_, t)| (priority_rank(t.priority), t.id));
                 let Some((idx, t)) = pick else {
@@ -580,6 +660,11 @@ impl Store {
                             return Err(conflict("the candidate requires an independent tester"));
                         }
                         validate_typed_claimant(t, &agents, agent, Some(session), &ts)?;
+                        if limit_reached(&data, t.id, *max_handoffs) {
+                            return Err(conflict(
+                                "handoff limit reached; inspect team_status history before continuing",
+                            ));
+                        }
                         return Err(conflict(
                             "task unavailable: check owner, status, blockers and lease in team_status",
                         ));
@@ -607,6 +692,7 @@ impl Store {
                     start: snapshot,
                     evidence: None,
                     usage: vec![],
+                    intent: None,
                 });
                 let t = &mut data.tasks[idx];
                 t.status = Status::InProgress;
@@ -624,7 +710,7 @@ impl Store {
                     *context_chars,
                 )));
             }
-            WorkAction::Usage { .. } => unreachable!(),
+            WorkAction::Usage { .. } | WorkAction::Intent { .. } => unreachable!(),
             WorkAction::Checkpoint { id, attempt, .. }
             | WorkAction::Renew { id, attempt }
             | WorkAction::Handoff { id, attempt, .. }
@@ -660,7 +746,9 @@ impl Store {
             a.evidence = snapshot;
         }
         match action {
-            WorkAction::Take { .. } | WorkAction::Usage { .. } => unreachable!(),
+            WorkAction::Take { .. } | WorkAction::Usage { .. } | WorkAction::Intent { .. } => {
+                unreachable!()
+            }
             WorkAction::Checkpoint { note, .. } => {
                 required(&note)?;
                 a.notes.push(note);
@@ -745,14 +833,14 @@ impl Store {
         if let Some(next) = next {
             self.journal_append(project, &recurring_journal_entry(repeat, id, next), None)?;
         }
-        Ok(Some(response))
+        Ok(Some(response.with_intent(&data, &data.tasks[idx], &ts)))
     }
 
     fn pickup(&self, data: &TasksFile, task: &Task, attempt: u64, chars: Option<usize>) -> Receipt {
         let mut result = receipt(task, attempt);
         result.context =
             chars.map(|budget| self.context_for_cards(data, &[(task, Default::default())], budget));
-        result
+        result.with_intent(data, task, &now())
     }
 
     /// Fetch either a single task's assignment history or the compact project queue.
@@ -795,15 +883,6 @@ impl Store {
             return Ok(json!({"project":project, "id":id, "attempts":attempts, "checks":checks}));
         }
         let agents = self.load_agents(&dir, project)?;
-        let roster: Vec<_> = agents
-            .agents
-            .iter()
-            .map(|a| {
-                json!({"agent":a.agent_id,"roles":a.roles,"capabilities":a.capabilities,
-                "state":if registration_expired(a,&ts){"expired"}else{a.state.as_str()},
-                "last_seen_at":a.last_seen_at,"expires_at":a.registration_expires_at})
-            })
-            .collect();
         let mut tasks: Vec<_> = data
             .tasks
             .iter()
@@ -819,9 +898,20 @@ impl Store {
             })
             .collect();
         tasks.sort_by_key(|t| (priority_rank(t.priority), t.id));
-        let queue: Vec<_> = tasks
+        let placements: Vec<_> = tasks
             .into_iter()
-            .map(|t| queue_entry(&data, &agents, t, &ts))
+            .map(|t| (t, placement(&data, &agents, t, &ts)))
+            .collect();
+        let (roster, suggestions) = coordination::recommend(&data, &agents, &placements, &ts);
+        let queue: Vec<_> = placements
+            .into_iter()
+            .map(|(t, place)| {
+                let mut entry = queue_entry(&data, &agents, t, &ts, place);
+                if let Some(name) = suggestions.get(&t.id) {
+                    entry["suggested_agent"] = json!(name);
+                }
+                entry
+            })
             .collect();
         Ok(json!({"project":project,"agents":roster,"queue":queue}))
     }
@@ -866,10 +956,18 @@ fn placement<'a>(data: &TasksFile, agents: &'a AgentsFile, t: &Task, ts: &str) -
         .collect();
     let history = data.work.assignments.get(&t.id);
     let last = history.and_then(|items| items.last());
-    let offline = last.filter(|a| a.outcome.is_none()).is_some_and(|a| {
+    let session = if let Some(flow) = &t.workflow {
+        flow.attempts
+            .last()
+            .filter(|a| a.outcome.is_none())
+            .map(|a| &a.session)
+    } else {
+        last.filter(|a| a.outcome.is_none()).map(|a| &a.session)
+    };
+    let offline = session.is_some_and(|session| {
         !agents.agents.iter().any(|reg| {
-            reg.agent_id == a.agent
-                && reg.session_id == a.session
+            Some(&reg.agent_id) == t.claimed_by.as_ref()
+                && &reg.session_id == session
                 && !registration_expired(reg, ts)
                 && compatible(t, reg)
         })
@@ -894,12 +992,18 @@ fn placement<'a>(data: &TasksFile, agents: &'a AgentsFile, t: &Task, ts: &str) -
     }
 }
 
-fn queue_entry(data: &TasksFile, agents: &AgentsFile, t: &Task, ts: &str) -> Value {
+fn queue_entry(
+    data: &TasksFile,
+    agents: &AgentsFile,
+    t: &Task,
+    ts: &str,
+    place: Placement<'_>,
+) -> Value {
     let Placement {
         reason,
         blockers,
         available,
-    } = placement(data, agents, t, ts);
+    } = place;
     let history = data.work.assignments.get(&t.id);
     let last = history.and_then(|items| items.last());
     let active_attempt = t.workflow.as_ref().and_then(|w| w.attempts.last());
@@ -913,6 +1017,16 @@ fn queue_entry(data: &TasksFile, agents: &AgentsFile, t: &Task, ts: &str) -> Val
         "verified":t.workflow.is_some(), "reason":reason, "blockers":blockers, "available":available,
         "attempt":active_attempt.map(|a|a.id).or_else(||last.map(|a|a.number)), "last_note":note
     });
+    coordination::describe(&mut entry, data, t, ts);
+    if t.workflow.is_none() {
+        let (count, repeated) = handoffs(data, t.id).fold((0usize, false), |(n, seen), a| {
+            (n + 1, seen || a.work_type == t.work_type)
+        });
+        if count > 0 {
+            entry["handoffs"] = json!(count);
+            entry["repeated_stage"] = json!(repeated);
+        }
+    }
     // The prospective owner is not constrained by the old assignment. Dependencies
     // still apply to actual pickup after a return.
     if let Some(recovery) = last.and_then(|a| a.recovery(t, ts)) {
@@ -921,7 +1035,8 @@ fn queue_entry(data: &TasksFile, agents: &AgentsFile, t: &Task, ts: &str) -> Val
             agents
                 .agents
                 .iter()
-                .filter(|a| active_for(t, a, ts))
+                .filter(|a| active_for(t, a, ts)
+                    && independent(data, t, &a.agent_id, Some(&a.session_id)))
                 .map(|a| &a.agent_id)
                 .collect::<Vec<_>>()
         );
@@ -972,6 +1087,7 @@ mod tests {
             any_owner: false,
             lease_ttl: Some(90),
             context_chars: None,
+            max_handoffs: None,
         }
     }
     fn finish(attempt: u64) -> WorkAction {
@@ -1084,6 +1200,7 @@ mod tests {
                     lease_ttl: None,
                     any_owner: false,
                     context_chars: Some(2000),
+                    max_handoffs: None,
                 },
             )
             .unwrap()
@@ -1405,6 +1522,7 @@ mod tests {
             any_owner: false,
             lease_ttl: None,
             context_chars: None,
+            max_handoffs: None,
         };
         assert!(
             s.work_excluding("p", "a", "s", next.clone(), &HashSet::from([1]))

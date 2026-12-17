@@ -231,6 +231,9 @@ pub struct AgentRegistration {
 struct AgentsFile {
     project: String,
     agents: Vec<AgentRegistration>,
+    // Delivery belongs to the logical recipient, even between registrations.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    inbox_cursors: std::collections::BTreeMap<String, std::collections::BTreeMap<u64, u64>>,
 }
 
 /// Allowed repeat anchors (#80). Extension only via a spec delta.
@@ -592,6 +595,25 @@ pub struct CommentMeta {
     pub recipient: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_message_id: Option<String>,
+}
+
+/// Posting policy belongs to the request. Only CommentMeta is persisted and
+/// participates in the identity of a retried message.
+#[derive(Debug, Clone, Default, Deserialize, schemars::JsonSchema, clap::Args)]
+#[group(skip)]
+pub struct CommentOptions {
+    /// Parent comment id in this task.
+    #[arg(long)]
+    pub reply_to: Option<u64>,
+    /// Public routing label. Replies do not infer it.
+    #[arg(long)]
+    pub recipient: Option<String>,
+    /// Stable retry key per task and author (1..80 ASCII letters, digits, dot, underscore or dash).
+    #[arg(long)]
+    pub client_message_id: Option<String>,
+    /// Optional reply chain limit (1..64). The first message has depth 0.
+    #[arg(long)]
+    pub max_reply_depth: Option<u8>,
 }
 
 /// `data/<project>/comments/<task_id>.json` (§12.5). Absent file = empty list.
@@ -1343,9 +1365,10 @@ fn select_next<'a>(
             eligible_without_role(data, task, agent, require_owner, now_ts)
                 && (task.work_type == WorkType::General
                     || claimant.is_some_and(|registration| {
-                        registration.roles.iter().any(|role| {
-                            allowed_claimant_roles(task.work_type).contains(&role.as_str())
-                        })
+                        team::independent(data, task, agent, Some(&registration.session_id))
+                            && registration.roles.iter().any(|role| {
+                                allowed_claimant_roles(task.work_type).contains(&role.as_str())
+                            })
                     }))
         })
         .collect();
@@ -1853,6 +1876,7 @@ impl Store {
             return Ok(AgentsFile {
                 project: project.to_string(),
                 agents: Vec::new(),
+                inbox_cursors: Default::default(),
             });
         }
         let text = fs::read_to_string(&path).map_err(|e| io_op("read", &path, e))?;
@@ -2868,7 +2892,7 @@ impl Store {
         updated.updated_at = now();
         // Comment first, tasks.json second: a failure of the second write leaves an orphan
         // comment, never a task without its review reason.
-        self.comment_add_locked(&dir, id, actor, role, reason, CommentMeta::default())?;
+        self.comment_add_locked(&dir, id, actor, role, reason, CommentOptions::default())?;
         data.tasks[idx] = updated.clone();
         project_work::save(&dir, &mut data)?;
         Ok(self.view(&data, &updated))
@@ -3051,6 +3075,17 @@ impl Store {
         if original.work_type != WorkType::General {
             let agents = self.load_agents(&dir, project)?;
             validate_typed_claimant(&original, &agents, agent, session_id, &ts)?;
+            // The legacy API can omit the session. Its effective registration
+            // must still be independent of the submitter, even under an alias.
+            if session_id.is_none()
+                && original.work_type == WorkType::Testing
+                && let Some(reg) = active_claimant(&agents, agent, None, &ts)?
+                && !team::independent(&data, &original, agent, Some(&reg.session_id))
+            {
+                return Err(StoreError::Workflow(
+                    "the candidate requires an independent tester".into(),
+                ));
+            }
         }
         if !blockers_done(&data.tasks, &original) {
             return Err(StoreError::Workflow("task has unresolved blockers".into()));
@@ -3094,7 +3129,7 @@ impl Store {
                 agent,
                 "system",
                 &format!("lease expired, re-claimed from '{old}'"),
-                CommentMeta::default(),
+                CommentOptions::default(),
             )?;
         }
         Ok(self.view(&data, &updated))
@@ -3161,7 +3196,7 @@ impl Store {
                 agent,
                 "system",
                 &format!("released by force from '{old}' (lease expired)"),
-                CommentMeta::default(),
+                CommentOptions::default(),
             )?;
         }
         Ok(self.view(&data, &updated))
@@ -3348,7 +3383,14 @@ impl Store {
         role: &str,
         text: &str,
     ) -> Result<Comment> {
-        self.comment_post(project, task_id, author, role, text, CommentMeta::default())
+        self.comment_post(
+            project,
+            task_id,
+            author,
+            role,
+            text,
+            CommentOptions::default(),
+        )
     }
 
     pub fn comment_post(
@@ -3358,15 +3400,23 @@ impl Store {
         author: &str,
         role: &str,
         text: &str,
-        mut meta: CommentMeta,
+        mut options: CommentOptions,
     ) -> Result<Comment> {
-        if let Some(name) = &mut meta.recipient {
+        if options
+            .max_reply_depth
+            .is_some_and(|n| !(1..=64).contains(&n))
+        {
+            return Err(StoreError::InvalidQuery(
+                "expected max_reply_depth 1..64".into(),
+            ));
+        }
+        if let Some(name) = &mut options.recipient {
             *name = name.trim().to_owned();
             if name.is_empty() || name.chars().count() > 100 || name.chars().any(char::is_control) {
                 return Err(StoreError::InvalidQuery("invalid recipient".into()));
             }
         }
-        if let Some(key) = &meta.client_message_id
+        if let Some(key) = &options.client_message_id
             && (key.is_empty()
                 || key.len() > 80
                 || !key
@@ -3388,7 +3438,7 @@ impl Store {
         if !data.tasks.iter().any(|t| t.id == task_id) {
             return Err(StoreError::TaskNotFound(task_id, project.to_string()));
         }
-        self.comment_add_locked(&dir, task_id, author, role, text, meta)
+        self.comment_add_locked(&dir, task_id, author, role, text, options)
     }
 
     /// `comment_add` body without the lock: callers that already hold the project lock (the
@@ -3400,9 +3450,14 @@ impl Store {
         author: &str,
         role: &str,
         text: &str,
-        meta: CommentMeta,
+        options: CommentOptions,
     ) -> Result<Comment> {
         let mut file = Self::load_comments(dir, task_id)?;
+        let meta = CommentMeta {
+            reply_to: options.reply_to,
+            recipient: options.recipient,
+            client_message_id: options.client_message_id,
+        };
         // Validate and deduplicate inside the same critical section as the append.
         if let Some(key) = &meta.client_message_id
             && let Some(old) = file
@@ -3417,12 +3472,20 @@ impl Store {
                 "client_message_id already used for a different comment".into(),
             ));
         }
-        if let Some(parent) = meta.reply_to
-            && !file.comments.iter().any(|c| c.id == parent)
-        {
-            return Err(StoreError::InvalidQuery(format!(
-                "unknown reply_to: {parent}"
-            )));
+        // Parents precede their children in append order. A single backwards
+        // traversal also terminates on an invalid cyclic history.
+        let mut history = file.comments.iter().rev();
+        let mut next = meta.reply_to;
+        let mut remaining = options.max_reply_depth;
+        while let Some(id) = next {
+            let parent = history
+                .find(|c| c.id == id)
+                .ok_or_else(|| StoreError::InvalidQuery(format!("unknown reply_to: {id}")))?;
+            let Some(left) = &mut remaining else { break };
+            *left = left
+                .checked_sub(1)
+                .ok_or_else(|| StoreError::Workflow("reply depth limit reached".into()))?;
+            next = parent.meta.reply_to;
         }
         let comment = Comment {
             id: file.next_id,
@@ -6166,10 +6229,11 @@ mod tests {
         create_task(&s, "p", "one");
         create_task(&s, "p", "two");
         let first = s.comment_add("p", 1, "a", "agent", "question").unwrap();
-        let meta = CommentMeta {
+        let meta = CommentOptions {
             reply_to: Some(first.id),
             recipient: Some("a".into()),
             client_message_id: Some("attempt-1".into()),
+            max_reply_depth: Some(1),
         };
         let post = |task, text| s.comment_post("p", task, "b", "agent", text, meta.clone());
         assert!(post(2, "reply").is_err());
@@ -6181,10 +6245,50 @@ mod tests {
         assert!(matches!(post(1, "changed"), Err(StoreError::Workflow(_))));
         let history = s.comments_read("p", 1, None).unwrap();
         assert_eq!(history.comments.len(), 2);
-        assert_eq!(history.comments[1].meta, meta);
+        assert_eq!(history.comments[1].meta.reply_to, meta.reply_to);
+        assert_eq!(history.comments[1].meta.recipient, meta.recipient);
+        assert_eq!(
+            history.comments[1].meta.client_message_id,
+            meta.client_message_id
+        );
         let legacy = serde_json::to_value(history).unwrap();
         assert!(legacy.get("after_id").is_none());
         assert!(legacy["comments"][0].get("reply_to").is_none());
+    }
+
+    #[test]
+    fn reply_limit_applies_to_the_chain_only_and_never_changes_a_retry() {
+        let (dir, s) = bus_setup();
+        create_task(&s, "p", "one");
+        let post = |reply_to, max_reply_depth, key: &str| {
+            s.comment_post(
+                "p",
+                1,
+                "bot",
+                "agent",
+                "status",
+                CommentOptions {
+                    reply_to,
+                    max_reply_depth,
+                    client_message_id: Some(key.into()),
+                    recipient: Some("peer".into()),
+                },
+            )
+        };
+        post(None, None, "root").unwrap();
+        post(Some(1), Some(1), "reply").unwrap();
+        post(None, None, "unrelated").unwrap();
+        let reply = post(Some(2), Some(2), "second").unwrap();
+        let file = dir.path().join("p/comments/1.json");
+        let before = fs::read(&file).unwrap();
+        assert!(!String::from_utf8_lossy(&before).contains("max_reply_depth"));
+        assert_eq!(post(Some(2), Some(1), "second").unwrap(), reply);
+        for limit in [0, 1, 2, 65] {
+            assert!(post(Some(reply.id), Some(limit), "deeper").is_err());
+        }
+        assert_eq!(fs::read(&file).unwrap(), before);
+        assert_eq!(post(Some(1), Some(1), "sibling").unwrap().id, 5);
+        assert_eq!(post(Some(reply.id), None, "deeper").unwrap().id, 6);
     }
 
     #[tokio::test]
@@ -6192,7 +6296,7 @@ mod tests {
         let (_dir, s) = bus_setup();
         create_task(&s, "p", "one");
         for i in 1..=4 {
-            let meta = CommentMeta {
+            let meta = CommentOptions {
                 recipient: (i % 2 == 0).then(|| "dev".into()),
                 ..Default::default()
             };

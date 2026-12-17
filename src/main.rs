@@ -121,6 +121,26 @@ enum ProjectCmd {
 
 #[derive(Subcommand)]
 enum AgentCmd {
+    /// Read addressed comments across cards. Only explicitly acknowledged items are marked read.
+    Inbox {
+        project: Option<String>,
+        #[arg(long)]
+        agent: String,
+        #[arg(long, required_unless_present = "local")]
+        session: Option<String>,
+        /// Use the session registered by this local account.
+        #[arg(long, conflicts_with = "session")]
+        local: bool,
+        /// Acknowledge a processed TASK_ID:COMMENT_ID in order. Repeat for a batch.
+        #[arg(long)]
+        ack: Vec<store::team::Ack>,
+        /// Maximum previews (1..50, default 10).
+        #[arg(long)]
+        limit: Option<usize>,
+        /// Wait for new addressed messages (0..30000 ms).
+        #[arg(long, default_value_t = 0)]
+        wait_ms: u64,
+    },
     /// Per-agent time, verification outcomes, token usage and covered cost as JSON.
     Stats { project: Option<String> },
     /// Preview interrupted work or explicitly resume one locally registered attempt.
@@ -135,7 +155,7 @@ enum AgentCmd {
         #[arg(long, requires_all=["agent","id","attempt"])]
         apply: bool,
     },
-    /// Inspect project staffing, queues and blockers as JSON.
+    /// Inspect live plans, overlaps, staffing, suggestions and blockers as JSON.
     Team {
         project: Option<String>,
         /// Show this task's attempts, checkpoints and handoffs instead of the queue.
@@ -144,6 +164,9 @@ enum AgentCmd {
         /// Summarize recent results, ongoing work, next tasks and outstanding decisions.
         #[arg(long, conflicts_with = "id")]
         brief: bool,
+        /// List the last 100 observed attempts and totals across all attempts. Optional --id.
+        #[arg(long, conflicts_with = "brief")]
+        timeline: bool,
         /// Maximum characters in the project brief (500..24000, default 6000).
         #[arg(long, requires = "brief")]
         max_chars: Option<usize>,
@@ -151,7 +174,7 @@ enum AgentCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Session-bound atomic task pickup, progress, handoff and completion.
+    /// Session-bound atomic pickup, work intent, progress, handoff and completion.
     Work {
         project: Option<String>,
         #[arg(long)]
@@ -161,6 +184,9 @@ enum AgentCmd {
         /// Select the session registered by the CLI under this local account.
         #[arg(long, conflicts_with = "session")]
         local: bool,
+        /// Add up to three unread addressed messages to a non-null receipt.
+        #[arg(long)]
+        inbox: bool,
         #[command(subcommand)]
         action: store::team::WorkAction,
     },
@@ -248,6 +274,9 @@ enum AgentCmd {
         /// On success hand off to this work type instead of completing the task.
         #[arg(long)]
         handoff_to: Option<String>,
+        /// Skip cards with this many ordinary handoffs since completion (minimum 1).
+        #[arg(long)]
+        max_handoffs: Option<usize>,
         /// Submit successful development to an independent tester expecting this stdout.
         #[arg(long, conflicts_with = "handoff_to")]
         verify_output: Option<String>,
@@ -646,14 +675,8 @@ enum CommentCmd {
         /// Comment text (non-empty)
         #[arg(long)]
         text: String,
-        /// Comment id in this task.
-        #[arg(long)]
-        reply_to: Option<u64>,
-        #[arg(long)]
-        recipient: Option<String>,
-        /// Stable idempotency key for retries by this author on this task.
-        #[arg(long)]
-        client_message_id: Option<String>,
+        #[command(flatten)]
+        options: store::CommentOptions,
     },
     /// List comments ordered by created_at then id.
     List {
@@ -1165,6 +1188,7 @@ fn resolve_command_project(
         },
         Command::Agent { cmd } => match cmd {
             AgentCmd::Team { project, .. }
+            | AgentCmd::Inbox { project, .. }
             | AgentCmd::Stats { project }
             | AgentCmd::Resume { project, .. }
             | AgentCmd::Work { project, .. }
@@ -1941,9 +1965,7 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
                     author,
                     role,
                     text,
-                    reply_to,
-                    recipient,
-                    client_message_id,
+                    options,
                 } => {
                     let c = store.comment_post(
                         project
@@ -1953,11 +1975,7 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
                         &author,
                         &role,
                         &text,
-                        store::CommentMeta {
-                            reply_to,
-                            recipient,
-                            client_message_id,
-                        },
+                        options,
                     )?;
                     println!("added comment #{} at {}", c.id, c.created_at);
                 }
@@ -2022,14 +2040,16 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
                 project,
                 id,
                 brief,
+                timeline,
                 max_chars,
                 json,
             } => {
-                let view = store.team_view(
-                    &project.unwrap(),
-                    id,
-                    brief.then_some(max_chars.unwrap_or(6000)),
-                )?;
+                let project = project.unwrap();
+                let view = if timeline {
+                    store.team_timeline(&project, id)?
+                } else {
+                    store.team_view(&project, id, brief.then_some(max_chars.unwrap_or(6000)))?
+                };
                 if brief && !json {
                     println!("{}", view["text"].as_str().expect("project brief text"));
                 } else {
@@ -2051,6 +2071,7 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
                         id.unwrap(),
                         attempt.unwrap(),
                         None,
+                        None,
                     )?;
                     println!("{}", serde_json::to_string(&receipt)?);
                 } else {
@@ -2064,11 +2085,39 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
                     );
                 }
             }
+            AgentCmd::Inbox {
+                project,
+                agent,
+                session,
+                local,
+                ack,
+                limit,
+                wait_ms,
+            } => {
+                let project = project.unwrap();
+                let session = if local {
+                    store.local_registration(&project, &agent)?.session_id
+                } else {
+                    session.unwrap()
+                };
+                let page = store
+                    .agent_inbox(store::team::InboxRequest {
+                        project,
+                        agent,
+                        session,
+                        ack,
+                        limit,
+                        wait_ms,
+                    })
+                    .await?;
+                println!("{}", serde_json::to_string_pretty(&page)?);
+            }
             AgentCmd::Work {
                 project,
                 agent,
                 session,
                 local,
+                inbox,
                 action,
             } => {
                 let project = project.unwrap();
@@ -2077,7 +2126,7 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
                 } else {
                     session.unwrap()
                 };
-                let receipt = store.agent_work(&project, &agent, &session, action)?;
+                let receipt = store.work_with_inbox(&project, &agent, &session, action, inbox)?;
                 println!("{}", serde_json::to_string(&receipt)?);
             }
             AgentCmd::Register {
@@ -2171,6 +2220,7 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
                 require_owner,
                 any_owner,
                 handoff_to,
+                max_handoffs,
                 verify_output,
                 resume_attempt,
                 lease_ttl,
@@ -2194,6 +2244,7 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
                     dry_run,
                     require_owner: require_owner || !any_owner,
                     handoff_to,
+                    max_handoffs,
                     verify_output,
                     resume_attempt,
                     lease_ttl: lease_ttl.unwrap_or(runner::DEFAULT_LEASE_TTL_SECS),

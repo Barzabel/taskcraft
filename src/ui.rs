@@ -344,6 +344,7 @@ struct CommentPayload {
     reply_to: Option<u64>,
     recipient: Option<String>,
     client_message_id: Option<String>,
+    max_reply_depth: Option<u8>,
 }
 
 /// POST /api/tasks/{id}/review (#85): strictly {action, reason?, to?, author?, role?}.
@@ -742,10 +743,11 @@ fn handle_comment_post(req: &Request, store: &Store, id: u64) -> Vec<u8> {
         &payload.author,
         &payload.role,
         &payload.text,
-        crate::store::CommentMeta {
+        crate::store::CommentOptions {
             reply_to: payload.reply_to,
             recipient: payload.recipient,
             client_message_id: payload.client_message_id,
+            max_reply_depth: payload.max_reply_depth,
         },
     ) {
         Ok(c) => json_response(201, &serde_json::to_vec(&c).expect("serialize comment")),
@@ -993,7 +995,17 @@ fn route(req: &Request, store: &Store) -> Vec<u8> {
             return json_response(400, &error_body("invalid brief_chars"));
         };
         let stats = query_param(&req.query, "stats");
+        let timeline = query_param(&req.query, "timeline");
         return match query_param(&req.query, "project") {
+            Some(project)
+                if timeline.as_deref() == Some("1") && stats.is_none() && brief_chars.is_none() =>
+            {
+                process_json(store.team_timeline(&project, id))
+            }
+            Some(_) if timeline.is_some() => json_response(
+                400,
+                &error_body("use timeline=1 without stats or brief_chars"),
+            ),
             Some(project)
                 if stats.as_deref() == Some("1") && id.is_none() && brief_chars.is_none() =>
             {
@@ -1273,7 +1285,15 @@ mod tests {
         assert_eq!(summary.0, 200);
         assert_eq!(summary.2["ids"], serde_json::json!([1]));
         assert!(summary.2["text"].as_str().unwrap().contains("Metrics"));
+        let timeline = get("/api/team", "project=p&timeline=1&id=1");
+        assert_eq!(timeline.0, 200);
+        assert_eq!(timeline.2["entries"], serde_json::json!([]));
+        assert_eq!(timeline.2["id"], 1);
+        assert_eq!(get("/api/team", "project=p&timeline=1&id=999").0, 404);
         for invalid in [
+            "project=p&timeline=0",
+            "project=p&timeline=1&stats=1",
+            "project=p&timeline=1&brief_chars=500",
             "project=p&brief_chars=499",
             "project=p&brief_chars=oops",
             "project=p&brief_chars=24001",
@@ -1338,6 +1358,7 @@ mod tests {
                     lease_ttl: None,
                     any_owner: false,
                     context_chars: None,
+                    max_handoffs: None,
                 },
             )
             .unwrap()

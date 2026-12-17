@@ -35,6 +35,8 @@ pub struct Attempt {
     pub evidence: Option<workspace::Snapshot>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) usage: Vec<team::Usage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) intent: Option<team::Intent>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -193,6 +195,7 @@ impl Workflow {
             from_team: false,
             evidence: None,
             usage: vec![],
+            intent: None,
             checkpoints: Vec::new(),
         });
     }

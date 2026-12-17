@@ -55,6 +55,12 @@ def probe(exe, base):
     cli(*create, "Build and test", *development)
     dev = ["agent", "work", "lab", "--agent", "dev", "--session", "secret-dev"]
     cli(*dev, "take", "--id", "1")
+    cli("task", "comment", "add", "lab", "1", "--author", "qa", "--role", "tester",
+        "--recipient", "dev", "--text", "Check the expected output", "--client-message-id", "note")
+    mail = ["agent", "inbox", "lab", "--agent", "dev", "--local"]
+    cli(*mail, local=base / "other-machine", error="matching local registration")
+    assert json.loads(cli(*mail))["unread"] == 1
+    assert json.loads(cli(*mail, "--ack", "1:1"))["unread"] == 0
     usage = [*dev, "usage", "--id", "1", "--attempt", "1", "--event-id", "call-1",
              "--cost-microusd", "2100", "--input-tokens", "160", "--output-tokens", "25"]
     cli(*usage)
@@ -78,6 +84,9 @@ def probe(exe, base):
     assert result["revision"] == revision
     assert result["artifacts"][0]["sha256"] == hashlib.sha256(b"answer").hexdigest()
     cli(*submit)
+    context = json.loads(cli("task", "context", "lab", "1", "--max-chars", "500", "--json"))
+    assert revision in context["text"] and "Ожидается answer" in context["text"]
+    assert context["text"].count("Ready") == 1, context
     history = ["agent", "team", "lab", "--id", "1"]
     view = json.loads(cli(*history))["attempts"][0]
     assert view["start"]["revision"] == initial
@@ -103,6 +112,15 @@ def probe(exe, base):
     assert "secret-" not in cli("task", "get", "lab", "1")
     checked = json.loads(cli(*history))["checks"][0]
     assert checked["outcome"] == "passed" and checked["captured_by_cli"]
+    timeline = cli(*history, "--timeline")
+    assert "secret-" not in timeline and "call-1" not in timeline
+    report = json.loads(timeline)
+    assert [(e["agent"], e["state"], e["verified"]) for e in report["entries"]] == [
+        ("dev", "handoff", False), ("qa", "passed", True)]
+    assert report["totals"]["calls"] == 2 and report["totals"]["accepted"] == 1
+    assert report["totals"]["cost_microusd"] == 2100
+    assert report["totals"]["fully_reported"]["cost_microusd"] is None
+    assert {a["agent"]: a["reviewed"] for a in report["agents"]} == {"dev": 1, "qa": 0}
     brief = json.loads(cli("agent", "team", "lab", "--brief", "--json", "--max-chars", "500"))
     assert brief["build"] == result and revision[:12] in brief["text"] and brief["chars"] <= 500
     print("OK  clean Git revision, fresh build, independent tester, pre/post fingerprints")

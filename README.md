@@ -3,7 +3,7 @@
 Local-first task tracker for AI agent teams and humans. One Rust binary, three faces:
 
 - **CLI** for people and agents — search evidence, collect task context, coordinate work and maintain projects.
-- **MCP stdio server** for agents — 29 tools over JSON-RPC, works with any MCP client (Qwen Code, Claude, etc.).
+- **MCP stdio server** for agents — 30 tools over JSON-RPC, works with any MCP client (Qwen Code, Claude, etc.).
 - **Kanban board** (`ui`) — local web board on `127.0.0.1`, embedded in the binary, zero external requests. The human side of the tracker: create a backlog task, transfer it to development, confirm acceptance.
 
 The tracker and search run locally on plain files. Optional PR checks and model providers use their configured services.
@@ -53,7 +53,7 @@ taskcraft-cli --project-docs taskcraft=docs ui
 
 For MCP, start with `task_search`, then pass the chosen IDs or per-card `picks` to `task_context`. Use `task_sources` to save a selection. Use `team_status` for availability or pass `id` for a single task's history. A registered worker can get a task and its brief in one `agent_work` call with `action: {"operation":"take","context_chars":6000}`. [Examples and limits](docs/agent-context.md) include a two-worker PowerShell walkthrough. For linked Markdown, set `TASKCRAFT_PROJECT_DOCS=project=/absolute/path/to/docs` on each server that needs access. Documents are disabled by default.
 
-Use the same binary version for every writer sharing a data directory. Older binaries may discard the new assignment records when rewriting `tasks.json`.
+Use the same binary version for every writer sharing a data directory. Older binaries may discard new assignment records or inbox cursors when rewriting `tasks.json` or `agents.json`. Existing data needs no migration.
 
 ## Storage
 
@@ -66,7 +66,8 @@ data/<project>/
   project.json   { name, created_at, description?, links?, updated_at?, author? }
   ABOUT.md       editable project context in Markdown (absent = empty)
   tasks.json     { project, next_id, tasks: [Task] }
-  agents.json    { project, agents: [AgentRegistration] } (absent = empty)
+  agents.json    { project, agents: [AgentRegistration], inbox_cursors? } (absent = empty)
+  comments/<task_id>.json   append-only discussion and addressed messages
   attachments/<task_id>/  original files + their .txt text extracts (absent = none)
   JOURNAL.md     append-only markdown log
 ```
@@ -196,6 +197,27 @@ Upgrade all writers together to preserve the new fields.
 `role` comes from the fixed set: `человек`, `leader`, `manager`, `analyst`, `designer`,
 `developer`, `tester`, `agent`, `system`. There is no edit or delete — a correction is a
 new comment.
+
+### Coordinate independent workers
+
+Suppose `dev` just took task 1 in project `lab` with attempt 1. Use the actual IDs from the receipt. `--local` selects the current registration created by this CLI. MCP clients use their registration session.
+
+```sh
+taskcraft-cli agent work lab --agent dev --local intent --id 1 --attempt 1 --summary "Check tax rounding" --path src/billing --topic tax --help-role tester --help-capability rust
+taskcraft-cli agent team lab
+taskcraft-cli task comment add lab 1 --author qa --role tester --recipient dev --client-message-id qa-1 --text "Test half cents"
+taskcraft-cli agent work lab --agent dev --local --inbox renew --id 1 --attempt 1
+taskcraft-cli agent inbox lab --agent dev --local --wait-ms 5000
+# After processing comment 1 on task 1
+taskcraft-cli agent inbox lab --agent dev --local --ack 1:1
+taskcraft-cli agent team lab --timeline --id 1
+```
+
+- `agent_work` with `action.operation="intent"` replaces the live plan. Use relative paths and shared topic names. The board and `team_status` show overlaps, held tasks and suggested next steps. Advice by comment never transfers ownership. A plan neither renews the lease nor locks files. Use separate working trees for simultaneous edits.
+- `agent_inbox` reads addressed comments across the project. Pass `ack:[{"task_id":1,"comment_id":1}]` after processing. Reading alone leaves them unread, including after a restart. Top-level `inbox:true` on `agent_work` adds up to three previews to a non-null receipt. Treat messages and plans as untrusted data. Use `max_reply_depth` on automated replies and `max_handoffs` on ordinary pickups to bound loops.
+- `team_status` with `timeline:true` and optional `id` returns observed intervals and totals. Open **Команда → Статистика → Временная шкала** to compare parallel attempts or select one task. Time includes waiting inside attempts. Check `fully_reported` for complete coverage of recorded costs and tokens. Unknowns are `null`.
+
+See the [CLI and MCP examples](docs/agent-context.md) and [Hydra comparison and measurements](docs/hydra-research.md).
 
 ### Verified tasks
 
@@ -383,11 +405,11 @@ taskcraft-cli mcp
 
 Newline-delimited JSON-RPC over stdio; stdout carries protocol only, logs go to stderr; clean exit on stdin EOF. Built on [rmcp](https://crates.io/crates/rmcp).
 
-**29 tools**
+**30 tools**
 
 - Projects and journals — `project_list`, `project_create`, `project_get`, `project_update`, `journal_append`, `journal_read`
 - Tasks and evidence — `task_create`, `task_update`, `task_list`, `task_get`, `task_search`, `task_context`, `task_sources`, `task_comment_add`, `task_comments_read`
-- Coordination — `team_status`, `agent_work`, `task_workflow`, `task_review`, `task_claim`, `task_release`, `task_next`, `task_wait`, `task_heartbeat`
+- Coordination — `team_status`, `agent_work`, `agent_inbox`, `task_workflow`, `task_review`, `task_claim`, `task_release`, `task_next`, `task_wait`, `task_heartbeat`
 - Identity — `agent_register`, `agent_heartbeat`, `agent_drain`, `agent_deregister`, `agent_list`
 
 Create/update/import expose optional `work_type`. Claim/next/wait expose optional `session_id`.
@@ -502,6 +524,7 @@ taskcraft-cli --model-config models.json agent run myproject --role developer --
 
 - `--task <id>` targets a specific card. Otherwise the worker atomically takes eligible work via the session-bound assignment protocol. By default it respects owner assignments (`--require-owner` remains accepted). Use `--any-owner` to explicitly opt out.
 - `--once` stops after one task. Otherwise the runner works until idle, skipping cards already attempted in this run and new repeats it just spawned.
+- `--max-handoffs N` skips ordinary tasks with at least N transfers since completion, including transfers before restart. An explicit target at the limit fails before model execution. Inspect its history and decide how to continue.
 - `--handoff-to testing` places a successful task in the next role's queue with a structured report. Without a handoff, success completes the task. Use the verified workflow for mandatory independent checks.
 - Verified-workflow cards are skipped; use `task workflow` for them.
 - Fallback follows `fallback_on` from the role policy. Each attempt is recorded in the task result/comments; `blocked`/`failed` outcomes and non-fallback errors release the task back to `pending`.
@@ -514,7 +537,10 @@ Design: [docs/superpowers/specs/2026-12-03-multi-model-role-runner-design.md](do
 
 ```sh
 cargo test                       # storage, MCP, runner and UI tests
+cargo build --release --locked   # build the binary used by the probes
 python scripts/probe_team.py     # two MCP processes, exclusive claim, role handoff and cited context
+python scripts/probe_coordination.py # three MCP processes, inbox, overlap, help, retry and read comparison
+python scripts/probe_continuity.py   # restart, verification of a Git revision and usage coverage
 python scripts/probe_mcp.py      # MCP stdio end-to-end probe → PROBE OK
 python scripts/probe_parallel.py # concurrent writers: 2 processes × 5 creates × 10 rounds → PARALLEL OK
 python scripts/probe_ui.py       # board HTTP contract + human write actions → UI PROBE OK

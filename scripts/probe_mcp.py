@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """MCP stdio probe for taskcraft-cli (docs/storage-and-tools-spec.md §5, Р.2–Р.7).
 
-Scenario: initialize -> tools/list (exactly 24) -> project_create -> project page
+Scenario: initialize -> tools/list (exact set) -> project_create -> project page
 legacy read/manager update/role and strict refusals -> identity lifecycle
 -> work_type owner/session/claim/next/wait matrix -> task_create -> task_get -> task_list
 -> §11 human_accepted read-only checks
@@ -37,6 +37,7 @@ from pathlib import Path
 
 DEFAULT_EXE = str(Path(__file__).resolve().parent.parent / "target" / "release" / "taskcraft-cli.exe")
 EXPECTED_TOOLS = {
+    "agent_inbox",
     "agent_work",
     "team_status",
     "task_search",
@@ -924,13 +925,22 @@ def main() -> int:
         for tool_name, property_name in (
             ("task_create", "work_type"), ("task_update", "work_type"),
             ("task_claim", "session_id"), ("task_next", "session_id"),
-            ("task_wait", "session_id"),
+            ("task_wait", "session_id"), ("team_status", "timeline"),
+            ("agent_inbox", "ack"), ("agent_inbox", "wait_ms"), ("agent_work", "inbox"),
+            ("task_comment_add", "client_message_id"), ("task_comment_add", "max_reply_depth"),
         ):
             tool = next(t for t in tools if t["name"] == tool_name)
             check(
                 f"workflow schema: {tool_name}.{property_name}",
                 property_name in tool.get("inputSchema", {}).get("properties", {}),
             )
+
+        schema = next(t for t in tools if t["name"] == "agent_work")["inputSchema"]
+        actions = schema["$defs"]["WorkAction"]["oneOf"]
+        check("agent_work schema exposes intent and optional handoff limit",
+              any({"paths", "topics", "help_role", "help_capability"} <= set(a["properties"])
+                  and set(a["required"]) == {"operation", "id", "attempt", "summary"} for a in actions)
+              and any("max_handoffs" in a["properties"] and "max_handoffs" not in a["required"] for a in actions))
 
         # §10 result: create always "", extra key ignored, schema doc verbatim
         check('result: create defaults to ""', t.get("result") == "", str(t))

@@ -1006,6 +1006,11 @@ def main():
         check("HTTP retry returns same comment", st == repeated == 201 and sent == same and sent["id"] == 3)
         conflict, _, _ = post_json(port, path, dict(payload, text="other"))
         check("HTTP retry with changed text conflicts", conflict == 409)
+        before = cfile.read_bytes()
+        blocked, _, _ = post_json(port, path, dict(payload, client_message_id="qa-2", reply_to=3, max_reply_depth=1))
+        invalid, _, _ = post_json(port, path, dict(payload, max_reply_depth=65))
+        check("HTTP bounded replies reject excessive depth without writing",
+              blocked == 409 and invalid == 400 and cfile.read_bytes() == before, (blocked, invalid))
         st, _, body = http("GET", path + "&after_id=2", port)
         check("HTTP cursor returns one reply", st == 200 and json_body(body) == {
             "task_id": cid, "comments": [sent], "after_id": 3})

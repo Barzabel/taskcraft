@@ -505,6 +505,18 @@ textarea.input.comment-input { min-height: 72px; }
 .metric-row[open] summary b::before { content:"⌄ "; }
 .metric-row span small { font-size:12px; display:block; color:var(--text-2); }
 .metric-row summary:hover b { color:var(--accent-hover); }
+.metric-timeline { margin-top:18px; border-block:1px solid var(--border); padding-block:10px; }
+.metric-timeline summary { width:fit-content; cursor:pointer; color:var(--accent); font-weight:600; }
+.metric-timeline select { margin-top:12px; width:min(100%,480px); }
+.timeline-list { margin:8px 0 0; padding:0; list-style:none; }
+.timeline-list li { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,2fr) minmax(0,.8fr); align-items:center; gap:6px 18px; padding:10px 0; border-top:1px solid var(--border); font-size:13px; }
+.timeline-list small { display:block; color:var(--text-2); font-size:12px; }
+.timeline-range { font-size:12px; color:var(--text-2); }
+.timeline-end { text-align:right; }
+.timeline-track { margin-top:6px; position:relative; height:7px; border-radius:2px; background:var(--changed); overflow:hidden; }
+.timeline-track span { position:absolute; inset-block:0; max-width:100%; min-width:2px; border-radius:2px; background:var(--accent); }
+.timeline-list [data-outcome=passed] .timeline-track span,.timeline-list [data-outcome=completed] .timeline-track span { background:var(--ok); }
+.timeline-list [data-outcome=failed] .timeline-track span,.timeline-list [data-outcome=expired] .timeline-track span { background:var(--warn); }
 .team-evidence { margin:8px 0; overflow-wrap:anywhere; font-size:13px; }
 .team-evidence summary,.team-restart summary { color:var(--accent); cursor:pointer; }
 .team-evidence code,.team-restart code { display:block; overflow-wrap:anywhere; margin-top:5px; user-select:all; font-size:12px; }
@@ -512,12 +524,17 @@ textarea.input.comment-input { min-height: 72px; }
 @media (max-width:660px) {
   .metric-strip,.metric-row summary { grid-template-columns:repeat(2,minmax(0,1fr)); }
   .metric-row summary b { grid-column:1/-1; }
+  .timeline-list li { grid-template-columns:minmax(0,1fr) auto; }
+  .timeline-range { grid-row:2; grid-column:1/-1; }
 }
 .team-layout .find-note { margin:0 0 14px; }
 .team-layout .find-entry { padding:14px 18px; }
 .team-layout .hit-title { font-size:15px; }
 .team-layout .hit-meta { font-size:13px; }
 .team-reason { margin-top:5px; font-size:13px; color:var(--text-2); }
+.team-plan { margin-top:10px; max-width:80ch; }
+.team-link { color:var(--accent); font-size:13px; text-align:left; overflow-wrap:anywhere; }
+.team-link:hover { text-decoration:underline; }
 .team-issue { color:var(--warn); }
 .card-claim.is-expired { color:var(--warn); border-color:currentColor; }
 .team-live { color:var(--ok); }

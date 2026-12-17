@@ -130,7 +130,7 @@ impl Store {
             if id.is_some_and(|n| n != t.id) || agent.is_some_and(|a| a != old.agent) {
                 continue;
             }
-            let mut item = queue_entry(&data, &agents, t, &ts);
+            let mut item = queue_entry(&data, &agents, t, &ts, placement(&data, &agents, t, &ts));
             item["can_resume"] =
                 json!(warning.is_none() && self.can_resume(project, &data, &agents, t, &old)?);
             item["saved"] = json!(old.saved);
@@ -162,6 +162,7 @@ impl Store {
         id: u64,
         attempt: u64,
         runner_role: Option<&str>,
+        max_handoffs: Option<usize>,
     ) -> Result<Receipt> {
         validate_agent(agent)?;
         let dir = self.project_dir(project)?;
@@ -182,6 +183,11 @@ impl Store {
         if !self.can_resume(project, &data, &agents, t, &old)? {
             return Err(conflict(
                 "restart requires a matching local registration, role and resolved dependencies",
+            ));
+        }
+        if limit_reached(&data, id, max_handoffs) {
+            return Err(conflict(
+                "handoff limit reached; inspect team_status history before continuing",
             ));
         }
         let reg = agents
@@ -253,6 +259,7 @@ impl Store {
                 start: snapshot,
                 evidence: None,
                 usage: vec![],
+                intent: None,
             });
             (number, ttl)
         };

@@ -233,7 +233,7 @@ impl Store {
         warnings: &mut Vec<String>,
     ) -> Option<Evidence> {
         let filter = link.source.as_deref();
-        let mut fields = self.evidence(data, task, sources, filter, warnings);
+        let mut fields = self.evidence(data, task, sources, filter, false, warnings);
         if let Some(n) = link.comment_id {
             let Some(mut found) = fields.into_iter().find(|f| f.comment_id == Some(n)) else {
                 warnings.push(format!("#{}: комментарий №{n} недоступен", task.id));

@@ -153,6 +153,12 @@ pub(super) struct Focus {
     comment_id: Option<u64>,
 }
 
+impl Focus {
+    fn is_default(&self) -> bool {
+        self.source.is_none() && self.words.is_empty() && self.comment_id.is_none()
+    }
+}
+
 #[derive(Serialize, Debug)]
 pub struct Context {
     pub project: String,
@@ -428,6 +434,7 @@ impl Store {
         t: &Task,
         sources: &mut Sources,
         source: Option<&str>,
+        compact: bool,
         warnings: &mut Vec<String>,
     ) -> Vec<Evidence> {
         let mut fields = Vec::new();
@@ -466,15 +473,31 @@ impl Store {
         data.work.evidence(t.id, &mut add);
         team::evidence(&data.work.assignments, t.id, &mut add);
         if let Some(flow) = &t.workflow {
-            add("workflow", "Ожидается".into(), flow.expected.clone());
-            if let Some(candidate) = &flow.candidate {
+            if compact && let Some(candidate) = &flow.candidate {
                 add(
                     "workflow",
                     candidate.developer.clone(),
-                    format!("Ревизия {}", candidate.revision),
+                    format!(
+                        "Ревизия {}\nОжидается {}",
+                        candidate.revision, flow.expected
+                    ),
                 );
+            } else {
+                add("workflow", "Ожидается".into(), flow.expected.clone());
+                if let Some(candidate) = &flow.candidate {
+                    add(
+                        "workflow",
+                        candidate.developer.clone(),
+                        format!("Ревизия {}", candidate.revision),
+                    );
+                }
             }
             for a in flow.attempts.iter().rev() {
+                // A submission from agent_work mirrors all the ordinary notes.
+                // Preserve direct workflow lookups without repeating them in a brief.
+                if a.from_team && compact {
+                    continue;
+                }
                 let name = format!("№{} · {}", a.id, a.agent);
                 if let Some(r) = &a.report {
                     add(
@@ -639,7 +662,8 @@ impl Store {
                 None
             };
             let matches = if read_sources {
-                let mut fields = self.evidence(&data, t, &mut sources, source, &mut warnings);
+                let mut fields =
+                    self.evidence(&data, t, &mut sources, source, false, &mut warnings);
                 if source.is_none_or(|s| s == "reference") {
                     fields.extend(links::references_for_search(&data, t.id));
                 }
@@ -947,7 +971,14 @@ impl Store {
         let mut left = budget - (tasks.len() - 1) * 7;
         let mut truncated = false;
         for (index, (task, focus)) in tasks.iter().enumerate() {
-            let mut fields = self.evidence(data, task, &mut sources, None, &mut warnings);
+            let mut fields = self.evidence(
+                data,
+                task,
+                &mut sources,
+                None,
+                focus.is_default(),
+                &mut warnings,
+            );
             if let Some(n) = focus.comment_id {
                 fields.retain(|f| f.source != "comment" || f.comment_id == Some(n));
                 if !fields.iter().any(|f| f.comment_id == Some(n)) {
@@ -1005,7 +1036,16 @@ fn brief_card(
     let mut fragments = Vec::new();
     let mut mentioned = BTreeSet::new();
     let mut clipped = false;
+    let reviewing =
+        task.work_type == WorkType::Testing && task.workflow.is_some() && focus.is_default();
+    let result_in_handoff = focus.is_default()
+        && fields
+            .iter()
+            .any(|f| f.source == "handoff" && f.text == task.result);
     for f in fields {
+        if result_in_handoff && f.source == "result" {
+            continue;
+        }
         if f.source == "subject" {
             mentioned.extend(references(&f.text));
             continue;
@@ -1023,6 +1063,7 @@ fn brief_card(
             "reference" => 4,
             "decision" => 4,
             "result" => 6,
+            "workflow" if reviewing => 0,
             "workflow" => 7,
             "submission" => 8,
             "comment" => 9,
