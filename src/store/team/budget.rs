@@ -2,6 +2,11 @@
 //! survives an expired lease, a deleted task and a crashed model process.
 use super::*;
 
+pub(crate) struct ProviderReceipt {
+    pub cost_microusd: u64,
+    pub tokens: Option<(u64, u64)>,
+}
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub(crate) struct Budget {
     limit_microusd: Option<u64>,
@@ -255,10 +260,15 @@ impl Store {
         attempt: u64,
         verified: bool,
         event_id: &str,
-        cost_microusd: Option<u64>,
+        receipt: Option<ProviderReceipt>,
     ) -> Result<Value> {
         stats::validate_event_id(event_id)?;
-        if cost_microusd.is_some_and(|n| n > stats::MAX_USAGE) {
+        if receipt.as_ref().is_some_and(|r| {
+            r.cost_microusd > stats::MAX_USAGE
+                || r.tokens.is_some_and(|(input, output)| {
+                    input > stats::MAX_USAGE || output > stats::MAX_USAGE
+                })
+        }) {
             return Err(conflict("usage exceeds per-attempt limits"));
         }
         let dir = self.project_dir(project)?;
@@ -291,32 +301,29 @@ impl Store {
         }
         .ok_or_else(|| conflict("budget attempt not found"))?;
         let usage = records.iter_mut().find(|r| r.event_id == event_id);
-        match (usage, cost_microusd) {
-            (Some(r), Some(cost)) if r.cost_microusd == Some(cost) => {
-                return Ok(report(&data, true));
+        match (usage, receipt) {
+            (Some(r), Some(receipt)) => {
+                if !r.reconcile(receipt, false)? {
+                    return Ok(report(&data, true));
+                }
             }
-            (Some(r), Some(cost)) if r.cost_microusd.is_none() => r.cost_microusd = Some(cost),
-            (Some(_), _) => {
-                return Err(conflict(
-                    "cannot cancel recorded usage or change a confirmed cost",
-                ));
-            }
+            (Some(_), None) => return Err(conflict("cannot cancel recorded usage")),
             (None, None) if budget.cancelled.contains(&call) => return Ok(report(&data, true)),
             (None, _) if !budget.pending(&call) => return Err(conflict("no matching reservation")),
             (None, None) => budget.cancelled.push(call.clone()),
-            (None, Some(cost)) => {
-                stats::record(
-                    records,
-                    Usage {
-                        event_id: event_id.into(),
-                        model: None,
-                        cost_microusd: Some(cost),
-                        failed: true,
-                        input_tokens: None,
-                        output_tokens: None,
-                        duration_ms: None,
-                    },
-                )?;
+            (None, Some(receipt)) => {
+                let mut usage = Usage {
+                    event_id: event_id.into(),
+                    model: None,
+                    cost_microusd: None,
+                    failed: true,
+                    input_tokens: None,
+                    output_tokens: None,
+                    duration_ms: None,
+                    usage_before_reconcile: None,
+                };
+                usage.reconcile(receipt, true)?;
+                stats::record(records, usage)?;
             }
         }
         budget.remove(&call);
@@ -439,7 +446,152 @@ mod tests {
             failed: false,
             input_tokens: Some(32),
             output_tokens: None,
+            usage_before_reconcile: None,
         }
+    }
+
+    fn priced(cost_microusd: u64) -> Option<ProviderReceipt> {
+        Some(ProviderReceipt {
+            cost_microusd,
+            tokens: None,
+        })
+    }
+
+    fn pair(cost_microusd: u64, input: u64, output: u64) -> Option<ProviderReceipt> {
+        Some(ProviderReceipt {
+            cost_microusd,
+            tokens: Some((input, output)),
+        })
+    }
+
+    #[test]
+    fn failed_call_can_be_corrected_once_and_replayed_without_double_counting() {
+        let (root, s) = setup(Some(100));
+        let original = Usage {
+            failed: true,
+            input_tokens: Some(8405),
+            output_tokens: Some(121),
+            ..event("x", Some(40))
+        };
+        s.reserve("p", worker(1), 1, "x".into(), Some(50)).unwrap();
+        s.usage("p", worker(1), 1, original.clone()).unwrap();
+        let settle = |cost, i, o| s.reconcile_budget("p", 1, 1, false, "x", pair(cost, i, o));
+        let bytes = || fs::read(root.path().join("p/tasks.json")).unwrap();
+        let before = bytes();
+        for (cost, i, o) in [
+            (39, 24897, 11121),
+            (40, 8404, 11121),
+            (40, 24897, 120),
+            (40, stats::MAX_USAGE + 1, 121),
+            (40, 8405, stats::MAX_USAGE + 1),
+        ] {
+            assert!(settle(cost, i, o).is_err());
+        }
+        assert_eq!(before, bytes());
+        let v = settle(40, 24897, 11121).unwrap();
+        assert_eq!(v["known_microusd"], 40);
+        let after = bytes();
+        let data = s.load_tasks(&root.path().join("p"), "p").unwrap();
+        let usage = &data.work.assignments[&1][0].usage;
+        assert_eq!(usage.len(), 1);
+        assert_eq!(
+            json!(usage[0])["usage_before_reconcile"],
+            json!({"input_tokens":8405,"output_tokens":121,"cost_microusd":40,"pending":false})
+        );
+        let stats = &s.team_stats("p").unwrap()["totals"];
+        assert_eq!(stats["calls"], 1);
+        assert_eq!(stats["failed_calls"], 1);
+        assert_eq!(stats["fully_reported"]["input_tokens"], 24897);
+        assert_eq!(stats["fully_reported"]["output_tokens"], 11121);
+        assert_eq!(settle(40, 24897, 11121).unwrap(), v);
+        assert!(settle(40, 24898, 11121).is_err());
+        assert!(settle(41, 24897, 11121).is_err());
+        assert!(s.reconcile_budget("p", 1, 1, false, "x", None).is_err());
+        s.usage("p", worker(1), 1, original.clone()).unwrap();
+        assert!(
+            s.usage(
+                "p",
+                worker(1),
+                1,
+                Usage {
+                    output_tokens: Some(11121),
+                    ..original
+                }
+            )
+            .is_err()
+        );
+        assert_eq!(after, bytes());
+    }
+
+    #[test]
+    fn pending_receipt_with_zeros_is_final_and_cannot_be_cancelled() {
+        let (root, s) = setup(Some(100));
+        s.reserve("p", worker(1), 1, "pending".into(), Some(10))
+            .unwrap();
+        let settle = |receipt| s.reconcile_budget("p", 1, 1, false, "pending", receipt);
+        let v = settle(pair(0, 0, 0)).unwrap();
+        assert_eq!(v["reserved_microusd"], 0);
+        assert_eq!(v["priced_calls"], 1);
+        assert_eq!(settle(pair(0, 0, 0)).unwrap(), v);
+        assert_eq!(settle(priced(0)).unwrap(), v);
+        assert!(settle(pair(0, 1, 0)).is_err());
+        assert!(settle(None).is_err());
+        let data = s.load_tasks(&root.path().join("p"), "p").unwrap();
+        let usage = &data.work.assignments[&1][0].usage[0];
+        assert_eq!(json!(usage)["usage_before_reconcile"]["pending"], true);
+        assert_eq!(usage.input_tokens, Some(0));
+        assert_eq!(usage.output_tokens, Some(0));
+        s.reserve("p", worker(1), 1, "cancel".into(), Some(10))
+            .unwrap();
+        s.reconcile_budget("p", 1, 1, false, "cancel", None)
+            .unwrap();
+        assert!(
+            s.reconcile_budget("p", 1, 1, false, "cancel", pair(0, 0, 0))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn successful_call_can_only_fill_gaps_and_agents_cannot_forge_receipts() {
+        let (root, s) = setup(None);
+        let original = event("x", None);
+        s.usage("p", worker(1), 1, original.clone()).unwrap();
+        assert!(
+            s.reconcile_budget("p", 1, 1, false, "x", pair(10, 33, 1))
+                .is_err()
+        );
+        s.reconcile_budget("p", 1, 1, false, "x", pair(10, 32, stats::MAX_USAGE))
+            .unwrap();
+        s.usage("p", worker(1), 1, original.clone()).unwrap();
+        assert!(
+            s.usage(
+                "p",
+                worker(1),
+                1,
+                Usage {
+                    cost_microusd: Some(10),
+                    ..original
+                }
+            )
+            .is_err()
+        );
+        let path = root.path().join("p/tasks.json");
+        let before = fs::read(&path).unwrap();
+        let mut action = json!({"operation":"usage","id":1,"attempt":1,"event_id":"forged","usage_before_reconcile":{"pending":false,"input_tokens":0,"output_tokens":0,"cost_microusd":0}});
+        let forged: WorkAction = serde_json::from_value(action.clone()).unwrap();
+        assert!(s.agent_work("p", "dev", "private", forged).is_err());
+        action
+            .as_object_mut()
+            .unwrap()
+            .remove("usage_before_reconcile");
+        action["unknown_field"] = json!(true);
+        assert!(serde_json::from_value::<WorkAction>(action).is_err());
+        assert_eq!(before, fs::read(path).unwrap());
+        assert!(
+            !json!(schemars::schema_for!(WorkAction))
+                .to_string()
+                .contains("usage_before_reconcile")
+        );
     }
 
     #[test]
@@ -469,7 +621,7 @@ mod tests {
         assert_eq!(v["unresolved"][0]["event_id"], "free");
         assert!(v["unresolved"][0]["max_microusd"].is_null());
         let v = s
-            .reconcile_budget("p", 1, 1, false, "free", Some(0))
+            .reconcile_budget("p", 1, 1, false, "free", priced(0))
             .unwrap();
         assert_eq!(v["remaining_microusd"], 40);
         s.set_team_budget("p", None).unwrap();
@@ -494,7 +646,10 @@ mod tests {
             .unwrap();
         s.reserve("p", worker(1), 2, "x".into(), Some(80)).unwrap();
         s.usage("p", worker(1), 2, event("x", None)).unwrap();
-        assert!(s.reconcile_budget("p", 2, 1, false, "x", Some(12)).is_err());
+        assert!(
+            s.reconcile_budget("p", 2, 1, false, "x", priced(12))
+                .is_err()
+        );
         let dir = root.path().join("p");
         let mut data = s.load_tasks(&dir, "p").unwrap();
         // Even if a synthetic submission carries a copy, its price is already in assignments.
@@ -510,8 +665,21 @@ mod tests {
         assert_eq!(view["known_microusd"], 20);
         assert_eq!(view["unresolved"][0]["verified"], true);
         assert!(!view.to_string().contains("private"));
-        assert!(s.reconcile_budget("p", 1, 1, true, "x", Some(20)).is_err());
-        let v = s.reconcile_budget("p", 2, 1, true, "x", Some(12)).unwrap();
+        assert!(
+            s.reconcile_budget("p", 1, 1, true, "x", priced(20))
+                .is_err()
+        );
+        let v = s
+            .reconcile_budget("p", 2, 1, true, "x", pair(12, 32, 0))
+            .unwrap();
+        assert!(
+            s.reconcile_budget("p", 2, 1, true, "x", pair(12, 32, 1))
+                .is_err()
+        );
+        assert!(
+            s.reconcile_budget("p", 1, 1, true, "x", pair(20, 32, 0))
+                .is_err()
+        );
         assert_eq!(v["remaining_microusd"], 68);
         assert_eq!(v["known_microusd"], 32);
     }
@@ -586,7 +754,10 @@ mod tests {
             s.usage("p", worker(1), 1, event("x", Some(105))).unwrap();
         }
         assert!(s.usage("p", worker(1), 1, event("x", Some(0))).is_err());
-        assert!(s.reconcile_budget("p", 1, 1, false, "x", Some(0)).is_err());
+        assert!(
+            s.reconcile_budget("p", 1, 1, false, "x", priced(0))
+                .is_err()
+        );
         let v = s.team_budget("p").unwrap();
         assert_eq!(v["known_microusd"], 105);
         assert_eq!(v["overrun_microusd"], 5);
@@ -631,7 +802,9 @@ mod tests {
         assert!(s.reserve("p", worker(1), 1, "b".into(), Some(1)).is_err());
         assert!(s.reconcile_budget("p", 1, 1, false, "a", None).is_err());
         for _ in 0..2 {
-            let v = s.reconcile_budget("p", 1, 1, false, "a", Some(0)).unwrap();
+            let v = s
+                .reconcile_budget("p", 1, 1, false, "a", priced(0))
+                .unwrap();
             assert_eq!(v["remaining_microusd"], 100);
         }
         let stats = &s.team_stats("p").unwrap()["totals"];
@@ -664,9 +837,14 @@ mod tests {
                     .is_err()
             );
         }
-        assert!(s.reconcile_budget("p", 1, 2, false, "a", Some(1)).is_err());
+        assert!(
+            s.reconcile_budget("p", 1, 2, false, "a", priced(1))
+                .is_err()
+        );
         for _ in 0..2 {
-            let v = s.reconcile_budget("p", 1, 1, false, "a", Some(40)).unwrap();
+            let v = s
+                .reconcile_budget("p", 1, 1, false, "a", priced(40))
+                .unwrap();
             assert_eq!(v["remaining_microusd"], 60);
         }
         s.reserve("p", worker(2), 1, "a".into(), Some(60)).unwrap();

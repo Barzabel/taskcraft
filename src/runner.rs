@@ -727,6 +727,7 @@ fn usage_event(
             .map(|usd| (usd * 1_000_000.0).round() as u64),
         duration_ms: Some(duration_ms),
         failed,
+        usage_before_reconcile: None,
     }
 }
 

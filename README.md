@@ -240,6 +240,7 @@ taskcraft-cli agent stats lab
 ```
 
 - [Shared budget](docs/team-budget.md) applies across independent processes. Duplicate reservations fail. An interruption keeps the reservation. Omit unknown prices and use CLI reconciliation after checking the provider. The limit controls admission using declared bounds. A provider can still charge more.
+- If a provider receipt covers usage lost by an interrupted client, an operator can supply `--input-tokens I --output-tokens O` together with `--cost-microusd C` to `agent budget lab reconcile`. Use the totals for the original event. Replaying the receipt leaves both the bill and call count unchanged. The [Ergo experiment](docs/ergo-research.md) shows why the counts can differ.
 - [Critical path](docs/critical-path.md) follows the observed dependencies over time. `agent_work` with `operation:"wait"` records an explicit pause without renewing either lease. `team_status` accepts `critical_path:true` with optional `id`, or `budget:true` for read-only totals and unresolved calls.
 - [Evidence](docs/conflicts.md) from `task_conflicts` includes both quotes, sources and revision information. Review candidates in **Проверить расхождения** on the task. A match never changes a verdict or runs a command.
 - [Model comparison](docs/model-comparison.md) uses separate implementation, known-defect and blind review tests. In **Команда → Статистика**, `models` groups usage by alias and stage. `review_pairs` counts verified outcomes where a model can be attributed, with `null` for unknown or mixed authorship.

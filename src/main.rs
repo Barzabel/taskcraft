@@ -133,7 +133,7 @@ enum ProjectCmd {
 
 #[derive(Subcommand)]
 enum BudgetCmd {
-    /// Resolve a pending or unpriced call using the provider's receipt.
+    /// Confirm a call's price and optionally both token totals using the provider's receipt.
     Reconcile {
         #[arg(long)]
         id: u64,
@@ -146,8 +146,14 @@ enum BudgetCmd {
         event_id: String,
         #[arg(long, required_unless_present = "not_started")]
         cost_microusd: Option<u64>,
+        /// Absolute input count for this call, paired with --output-tokens.
+        #[arg(long, requires_all = ["cost_microusd", "output_tokens"])]
+        input_tokens: Option<u64>,
+        /// Absolute output count for this call, paired with --input-tokens.
+        #[arg(long, requires_all = ["cost_microusd", "input_tokens"])]
+        output_tokens: Option<u64>,
         /// Confirm that this pending call was never sent.
-        #[arg(long, conflicts_with = "cost_microusd")]
+        #[arg(long, conflicts_with_all = ["cost_microusd", "input_tokens", "output_tokens"])]
         not_started: bool,
     },
 }
@@ -2169,6 +2175,8 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
                         verified,
                         event_id,
                         cost_microusd,
+                        input_tokens,
+                        output_tokens,
                         ..
                     }) => {
                         if limit_microusd.is_some() || disable {
@@ -2180,7 +2188,12 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
                             attempt,
                             verified,
                             &event_id,
-                            cost_microusd,
+                            cost_microusd.map(|cost_microusd| {
+                                store::team::budget::ProviderReceipt {
+                                    cost_microusd,
+                                    tokens: input_tokens.zip(output_tokens),
+                                }
+                            }),
                         )?
                     }
                     None if limit_microusd.is_some() || disable => {
@@ -2498,6 +2511,32 @@ async fn main() -> ExitCode {
 mod tests {
     use super::*;
     use store::{Priority, Status, Task};
+
+    #[test]
+    fn budget_reconcile_requires_a_complete_priced_token_pair() {
+        let parse = |suffix: &str| {
+            let args = "taskcraft-cli agent budget p reconcile --id 1 --attempt 1 --event-id a";
+            Cli::try_parse_from(args.split_whitespace().chain(suffix.split_whitespace()))
+        };
+        for valid in [
+            "--not-started",
+            "--cost-microusd 0",
+            "--cost-microusd 0 --input-tokens 0 --output-tokens 0",
+        ] {
+            parse(valid).unwrap();
+        }
+        for invalid in [
+            "--input-tokens 0 --output-tokens 1",
+            "--cost-microusd 0 --input-tokens 1",
+            "--cost-microusd 0 --output-tokens 1",
+            "--not-started --input-tokens 0 --output-tokens 0",
+            "--not-started --input-tokens 1",
+            "--not-started --output-tokens 1",
+            "--not-started --cost-microusd 0 --input-tokens 0 --output-tokens 0",
+        ] {
+            assert!(parse(invalid).is_err(), "{invalid}");
+        }
+    }
 
     fn view(human_accepted: bool) -> TaskView {
         TaskView {

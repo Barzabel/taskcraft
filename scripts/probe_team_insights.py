@@ -13,6 +13,24 @@ from threading import Barrier
 from probe_coordination import DEFAULT_EXE, PROJECT, P, connected, create, register, work
 
 
+def race_receipts(exe, root, receipt):
+    """Only one of two different provider totals can settle the same partial meter."""
+    barrier = Barrier(2)
+
+    def submit(pair):
+        args = [exe, "--data-dir", root, "agent", "budget", PROJECT, *receipt,
+                "--input-tokens", str(pair[0]), "--output-tokens", str(pair[1])]
+        barrier.wait(timeout=10)
+        return subprocess.run(args, timeout=30, capture_output=True, encoding="utf-8")
+
+    options = [(24, 16), (26, 15)]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(submit, options))
+    assert sorted(r.returncode for r in results) == [0, 1], results
+    chosen, = [pair for pair, result in zip(options, results) if result.returncode == 0]
+    return chosen
+
+
 def probe(exe, root, port=None, real_expiry=False):
     def cli(*args, fail=False):
         run = subprocess.run([exe, "--data-dir", root, *args], capture_output=True,
@@ -97,7 +115,12 @@ def probe(exe, root, port=None, real_expiry=False):
             action(winner, "usage", **event)
         action(winner, "usage", **dict(event, cost_microusd=0), deny=True)
         action(other, "reserve", event_id="race", max_microusd=6000)
-        action(other, "usage", event_id="race", model="lab/reader", failed=True)
+        partial = dict(event_id="race", model="lab/reader", failed=True, input_tokens=8, output_tokens=1)
+        original = dict(input_tokens=8, output_tokens=1, pending=False, cost_microusd=1000)
+        schema = qa.request("tools/list", {})["tools"]
+        assert "usage_before_reconcile" not in json.dumps(schema)
+        action(other, "usage", **partial, usage_before_reconcile=original, deny=True)
+        action(other, "usage", **partial)
         unknown = budget()
         assert unknown["unknown_calls"] == 1 and unknown["pending_calls"] == 0
         assert unknown["blocked"] and unknown["remaining_microusd"] is None
@@ -106,12 +129,40 @@ def probe(exe, root, port=None, real_expiry=False):
         budget(*receipt, "--not-started", fail=True)
         for _ in range(2):
             assert budget(*receipt, "--cost-microusd", "1000")["remaining_microusd"] == 5000
-        assert status(stats=True)["totals"]["calls"] == 2
+        # A price can be known before the full token counts arrive. Neither
+        # duplicate delivery nor an operator race can create a second charge.
+        assert status(stats=True)["totals"]["input_tokens"] == 29
+        priced = (*receipt, "--cost-microusd", "1000")
+        budget(*priced, "--input-tokens", "24", fail=True)
+        budget(*priced, "--output-tokens", "16", fail=True)
+        budget(*priced, "--input-tokens", "7", "--output-tokens", "16", fail=True)
+        incoming, outgoing = race_receipts(exe, root, priced)
+        counts = ("--input-tokens", str(incoming), "--output-tokens", str(outgoing))
+        snapshot = root / PROJECT / "tasks.json"
+        settled = snapshot.read_bytes()
+        recorded, = json.loads(settled)["work"]["assignments"][str(ids[other])][0]["usage"]
+        assert recorded["usage_before_reconcile"] == original and recorded["failed"]
+        assert budget(*priced, *counts)["remaining_microusd"] == 5000
+        assert budget(*priced)["known_microusd"] == 5000
+        budget(*receipt, "--cost-microusd", "1001", *counts, fail=True)
+        budget(*priced, "--input-tokens", "31", "--output-tokens", "22", fail=True)
+        budget(*priced, "--verified", *counts, fail=True)
+        action(other, "usage", **dict(partial, cost_microusd=1000))
+        action(other, "usage", **dict(partial, input_tokens=31, cost_microusd=1000), deny=True)
+        assert snapshot.read_bytes() == settled
+        totals = status(stats=True)["totals"]
+        assert (totals["calls"], totals["failed_calls"], totals["cost_microusd"]) == (2, 1, 5000)
+        assert totals["input_tokens"] == 21 + incoming and totals["output_tokens"] == 9 + outgoing
+        assert totals["fully_reported"] == cli("agent", "stats", PROJECT)["totals"]["fully_reported"]
         assert len(status(stats=True)["models"]) == 2
+        print("OK  conflicting receipts raced, original meter retained, cost and call count unchanged")
         action("alpha", "reserve", event_id="cancel", max_microusd=1000)
         cancel = ("reconcile", "--id", "1", "--attempt", "1", "--event-id", "cancel")
         budget(*cancel, fail=True)
         budget(*cancel, "--cost-microusd", "1", "--not-started", fail=True)
+        for supplied in (counts, counts[:2], counts[2:]):
+            budget(*cancel, "--not-started", *supplied, fail=True)
+        assert budget()["pending_calls"] == 1
         budget(*cancel, "--not-started")
         action("alpha", "reserve", event_id="cancel", max_microusd=1, deny=True)
         print("OK  two processes raced, one reservation, no double charge after kill/restart")
@@ -121,7 +172,6 @@ def probe(exe, root, port=None, real_expiry=False):
             clients[who].call_tool("task_comment_add", dict(
                 P, id=1, author=who, role="tester" if who == "qa" else "developer",
                 text=text, client_message_id="test-" + who))
-        snapshot = root / PROJECT / "tasks.json"
         before = snapshot.read_bytes()
         conflicts = qa.call_tool("task_conflicts", dict(P, id=1))
         assert conflicts == cli("task", "conflicts", PROJECT, "1")
@@ -171,9 +221,12 @@ def probe(exe, root, port=None, real_expiry=False):
         assert action("alpha", "take", task=3)["attempt"] == 2
         action("alpha", "reserve", task=3, attempt=2, event_id="new", max_microusd=1, deny=True)
         final = budget("reconcile", "--id", "3", "--attempt", "1", "--event-id", "orphan",
-                       "--cost-microusd", "5500")
+                       "--cost-microusd", "5500", "--input-tokens", "33", "--output-tokens", "0")
         assert final["blocked"] and final["overrun_microusd"] == 500 and final["pending_calls"] == 0
         assert status(stats=True)["budget"]["known_microusd"] == 10500
+        expired = status(timeline=True, id=3)["totals"]
+        assert (expired["input_tokens"], expired["output_tokens"]) == (33, 0)
+        assert expired["fully_reported"]["input_tokens"] is None  # the new holder has no measurements
         print("OK  evidence, critical path, waits, independent handoff, lease expiry and overrun")
 
 

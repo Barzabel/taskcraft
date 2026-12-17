@@ -2,6 +2,14 @@
 //! Each provider call is counted once. Missing price/usage is not a zero bill.
 use super::*;
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct OriginalUsage {
+    input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+    cost_microusd: Option<u64>,
+    pending: bool,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, clap::Args, PartialEq, Eq)]
 #[group(skip)]
 pub struct Usage {
@@ -24,10 +32,69 @@ pub struct Usage {
     #[arg(long)]
     #[serde(default)]
     pub failed: bool,
+    // Written only by a manual reconciliation.
+    #[arg(skip)]
+    #[schemars(skip)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) usage_before_reconcile: Option<OriginalUsage>,
 }
 
 pub(super) const MAX_EVENTS: usize = 1024;
 pub(super) const MAX_USAGE: u64 = 1_000_000_000_000;
+
+impl Usage {
+    pub(super) fn reconcile(
+        &mut self,
+        receipt: budget::ProviderReceipt,
+        pending: bool,
+    ) -> Result<bool> {
+        let cost = receipt.cost_microusd;
+        if self.cost_microusd.is_some_and(|n| n != cost) {
+            return Err(conflict("cannot change a confirmed cost"));
+        }
+        if let Some((input, output)) = receipt.tokens {
+            if self.usage_before_reconcile.is_some() {
+                if self.input_tokens != Some(input) || self.output_tokens != Some(output) {
+                    return Err(conflict("cannot change confirmed token counts"));
+                }
+                return Ok(false);
+            }
+            for (previous, actual) in [(self.input_tokens, input), (self.output_tokens, output)] {
+                if previous.is_some_and(|n| n > actual || (!self.failed && n != actual)) {
+                    return Err(conflict("receipt conflicts with recorded token counts"));
+                }
+            }
+            self.usage_before_reconcile = Some(OriginalUsage {
+                input_tokens: self.input_tokens,
+                output_tokens: self.output_tokens,
+                cost_microusd: self.cost_microusd,
+                pending,
+            });
+            self.input_tokens = Some(input);
+            self.output_tokens = Some(output);
+        } else if self.cost_microusd.is_some() {
+            return Ok(false);
+        }
+        self.cost_microusd = Some(cost);
+        Ok(true)
+    }
+
+    fn matches_replay(&self, event: &Usage) -> bool {
+        let Some(original) = &self.usage_before_reconcile else {
+            return self == event;
+        };
+        if original.pending {
+            return false;
+        }
+        // A delayed retry of the original agent event cannot undo a receipt.
+        let mut before = self.clone();
+        before.usage_before_reconcile = None;
+        before.cost_microusd = original.cost_microusd;
+        before.input_tokens = original.input_tokens;
+        before.output_tokens = original.output_tokens;
+        &before == event
+    }
+}
 
 pub(super) fn validate_event_id(event_id: &str) -> Result<()> {
     if event_id.len() > 128
@@ -64,7 +131,7 @@ pub(super) fn record(records: &mut Vec<Usage>, entry: Usage) -> Result<bool> {
         return Err(conflict("invalid model alias"));
     }
     if let Some(old) = records.iter().find(|r| r.event_id == entry.event_id) {
-        return if old == &entry {
+        return if old.matches_replay(&entry) {
             Ok(false)
         } else {
             Err(conflict("conflicting usage for this event id"))
@@ -95,6 +162,11 @@ impl Store {
         id: u64,
         event: Usage,
     ) -> Result<Option<Receipt>> {
+        // MCP deserializes the same type as persisted history. Schema hiding
+        // alone cannot prevent a client from submitting the audit field.
+        if event.usage_before_reconcile.is_some() {
+            return Err(conflict("only budget reconcile may confirm token counts"));
+        }
         let dir = self.project_dir(project)?;
         let _lock = acquire_lock(&dir)?;
         let mut data = self.load_tasks(&dir, project)?;
@@ -586,6 +658,7 @@ mod tests {
                 cost_microusd: Some(0),
                 duration_ms: None,
                 failed: true,
+                usage_before_reconcile: None,
             }],
         );
         row.add(b, b, End::Active, &[]);
@@ -616,6 +689,7 @@ mod tests {
             cost_microusd: Some(0),
             duration_ms: None,
             failed: false,
+            usage_before_reconcile: None,
         };
         metrics.add(
             "2026-01-01T10:00:20Z",
