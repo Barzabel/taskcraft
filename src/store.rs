@@ -1143,7 +1143,7 @@ fn normalize_capabilities(mut capabilities: Vec<String>) -> Result<Vec<String>> 
     Ok(capabilities)
 }
 
-fn validate_registration_ttl(ttl: Option<u64>) -> Result<u64> {
+pub(crate) fn validate_registration_ttl(ttl: Option<u64>) -> Result<u64> {
     let ttl = ttl.unwrap_or(DEFAULT_REGISTRATION_TTL_SECS);
     if (1..=MAX_REGISTRATION_TTL_SECS).contains(&ttl) {
         Ok(ttl)

@@ -1484,6 +1484,10 @@ fn run_registered(run: &Run<'_>, totals: &mut RunTotals) -> anyhow::Result<()> {
         store, opts, trace, ..
     } = *run;
     if let Some(attempt) = opts.resume_attempt {
+        // Unlike a new pickup, resume bypasses register and take. Reject bad
+        // scheduling options before resume invalidates the previous attempt.
+        crate::store::validate_lease_ttl(opts.lease_ttl)?;
+        crate::store::validate_registration_ttl(Some(opts.registration_ttl))?;
         let task = store.resume_attempt(
             &opts.project,
             &opts.agent_id,
@@ -2239,6 +2243,43 @@ print(json.dumps([{"type": "result", "subtype": "success", "is_error": False,
                 "2"
             ])
         );
+    }
+
+    #[test]
+    fn invalid_resume_ttls_preserve_the_attempt_and_registration() {
+        let (dir, store) = test_store();
+        let id = create_task(&store, Some("development")).task.id;
+        make_config(dir.path(), &["m1"], Vec::new());
+        let reg = store
+            .agent_register("p", "dev", None, vec!["developer".into()], vec![], None)
+            .unwrap();
+        store.remember_local("p", &reg).unwrap();
+        let take = serde_json::from_value(serde_json::json!({"operation":"take","id":id})).unwrap();
+        store.agent_work("p", "dev", &reg.session_id, take).unwrap();
+        let snapshot = || {
+            ["tasks.json", "agents.json"]
+                .map(|name| std::fs::read(dir.path().join("p").join(name)).unwrap())
+        };
+        let before = snapshot();
+        let mut opts = make_opts(dir.path(), write_fake_qwen(dir.path()), id);
+        opts.resume_attempt = Some(1);
+        opts.heartbeat_interval = None;
+        for (lease, registration) in [(0, 600), (59, 600), (86401, 600), (60, 0), (60, 86401)] {
+            opts.lease_ttl = lease;
+            opts.registration_ttl = registration;
+            let err = run(store.clone(), dir.path(), opts.clone()).unwrap_err();
+            assert!(err.is::<crate::store::StoreError>());
+            assert_eq!(before, snapshot());
+            assert!(!dir.path().join("capture").exists());
+        }
+        opts.lease_ttl = 60;
+        opts.registration_ttl = 600;
+        run(store.clone(), dir.path(), opts).unwrap();
+        assert_eq!(
+            store.task_get("p", id).unwrap().task.status,
+            Status::Completed
+        );
+        assert_eq!(store.team_stats("p").unwrap()["totals"]["attempts"], 2);
     }
 
     #[test]
