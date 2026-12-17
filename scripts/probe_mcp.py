@@ -42,6 +42,7 @@ EXPECTED_TOOLS = {
     "team_status",
     "task_search",
     "task_context",
+    "task_conflicts",
     "task_sources",
     "task_workflow",
     "project_list",
@@ -926,6 +927,8 @@ def main() -> int:
             ("task_create", "work_type"), ("task_update", "work_type"),
             ("task_claim", "session_id"), ("task_next", "session_id"),
             ("task_wait", "session_id"), ("team_status", "timeline"),
+            ("team_status", "critical_path"), ("team_status", "budget"),
+            ("task_conflicts", "include"), ("task_conflicts", "limit"),
             ("agent_inbox", "ack"), ("agent_inbox", "wait_ms"), ("agent_work", "inbox"),
             ("task_comment_add", "client_message_id"), ("task_comment_add", "max_reply_depth"),
         ):

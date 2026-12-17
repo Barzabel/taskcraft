@@ -120,6 +120,27 @@ enum ProjectCmd {
 }
 
 #[derive(Subcommand)]
+enum BudgetCmd {
+    /// Resolve a pending or unpriced call using the provider's receipt.
+    Reconcile {
+        #[arg(long)]
+        id: u64,
+        #[arg(long)]
+        attempt: u64,
+        /// Select an attempt from the verified workflow.
+        #[arg(long)]
+        verified: bool,
+        #[arg(long)]
+        event_id: String,
+        #[arg(long, required_unless_present = "not_started")]
+        cost_microusd: Option<u64>,
+        /// Confirm that this pending call was never sent.
+        #[arg(long, conflicts_with = "cost_microusd")]
+        not_started: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum AgentCmd {
     /// Read addressed comments across cards. Only explicitly acknowledged items are marked read.
     Inbox {
@@ -143,6 +164,18 @@ enum AgentCmd {
     },
     /// Per-agent time, verification outcomes, token usage and covered cost as JSON.
     Stats { project: Option<String> },
+    /// Inspect the project's shared spending limit and unresolved calls.
+    Budget {
+        project: Option<String>,
+        /// Set a total spending limit in millionths of a US dollar.
+        #[arg(long, conflicts_with = "disable")]
+        limit_microusd: Option<u64>,
+        /// Disable after reconciling reservations. Keep usage history.
+        #[arg(long)]
+        disable: bool,
+        #[command(subcommand)]
+        action: Option<BudgetCmd>,
+    },
     /// Preview interrupted work or explicitly resume one locally registered attempt.
     Resume {
         project: Option<String>,
@@ -167,6 +200,9 @@ enum AgentCmd {
         /// List the last 100 observed attempts and totals across all attempts. Optional --id.
         #[arg(long, conflicts_with = "brief")]
         timeline: bool,
+        /// Trace observed dependencies and waits for the project or --id.
+        #[arg(long, conflicts_with_all = ["brief", "timeline"])]
+        critical_path: bool,
         /// Maximum characters in the project brief (500..24000, default 6000).
         #[arg(long, requires = "brief")]
         max_chars: Option<usize>,
@@ -256,6 +292,9 @@ enum AgentCmd {
         /// Qwen Code executable (default: qwen from PATH)
         #[arg(long)]
         qwen_bin: Option<PathBuf>,
+        /// Qwen Code tool approval. Use auto for the classifier on supported clients.
+        #[arg(long, value_enum, default_value = "yolo")]
+        approval_mode: runner::ApprovalMode,
         /// Directory where the agent edits code (default: current dir)
         #[arg(long)]
         workdir: Option<PathBuf>,
@@ -283,6 +322,9 @@ enum AgentCmd {
         /// Recover just this attempt and load its checkpoints before running the model.
         #[arg(long, requires_all=["agent_id","task"])]
         resume_attempt: Option<u64>,
+        /// Reserve this upper bound in micro-USD before each Qwen invocation, including retries.
+        #[arg(long)]
+        reserve_microusd: Option<u64>,
         /// Task lease in seconds (default 600)
         #[arg(long)]
         lease_ttl: Option<u64>,
@@ -356,6 +398,17 @@ enum TaskCmd {
         session: Option<String>,
         #[arg(long, requires = "agent")]
         attempt: Option<u64>,
+    },
+    /// Inspect possible contradictions and their original quotes. No status changes.
+    Conflicts {
+        project: Option<String>,
+        #[arg(required_unless_present = "project")]
+        id: Option<u64>,
+        /// Include other tasks from this project (up to 20).
+        #[arg(long, value_delimiter = ',')]
+        include: Vec<u64>,
+        #[arg(long)]
+        limit: Option<usize>,
     },
     /// Collect a bounded Markdown brief with dependency results and source references.
     Context {
@@ -1103,6 +1156,7 @@ fn normalize_omitted_project_args(command: &mut Command) -> anyhow::Result<()> {
                 project, subject, ..
             } => shift_project_value(project, subject, "SUBJECT", Ok),
             TaskCmd::Context { project, id, .. }
+            | TaskCmd::Conflicts { project, id, .. }
             | TaskCmd::Sources { project, id, .. }
             | TaskCmd::Update { project, id, .. }
             | TaskCmd::Get { project, id }
@@ -1161,6 +1215,7 @@ fn resolve_command_project(
         Command::Task { cmd } => match cmd {
             TaskCmd::Search { project, .. }
             | TaskCmd::Context { project, .. }
+            | TaskCmd::Conflicts { project, .. }
             | TaskCmd::Sources { project, .. }
             | TaskCmd::RunCheck { project, .. }
             | TaskCmd::Workflow { project, .. }
@@ -1188,6 +1243,7 @@ fn resolve_command_project(
         },
         Command::Agent { cmd } => match cmd {
             AgentCmd::Team { project, .. }
+            | AgentCmd::Budget { project, .. }
             | AgentCmd::Inbox { project, .. }
             | AgentCmd::Stats { project }
             | AgentCmd::Resume { project, .. }
@@ -1614,6 +1670,15 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
                 )?;
                 println!("{}", serde_json::to_string(&sources)?);
             }
+            TaskCmd::Conflicts {
+                project,
+                id,
+                include,
+                limit,
+            } => {
+                let view = store.task_conflicts(&project.unwrap(), id.unwrap(), &include, limit)?;
+                println!("{}", serde_json::to_string_pretty(&view)?);
+            }
             TaskCmd::Context {
                 project,
                 id,
@@ -2036,16 +2101,54 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
                     serde_json::to_string_pretty(&store.team_stats(&project.unwrap())?)?
                 );
             }
+            AgentCmd::Budget {
+                project,
+                limit_microusd,
+                disable,
+                action,
+            } => {
+                let project = project.unwrap();
+                let view = match action {
+                    Some(BudgetCmd::Reconcile {
+                        id,
+                        attempt,
+                        verified,
+                        event_id,
+                        cost_microusd,
+                        ..
+                    }) => {
+                        if limit_microusd.is_some() || disable {
+                            anyhow::bail!("change the limit and reconcile a call separately");
+                        }
+                        store.reconcile_budget(
+                            &project,
+                            id,
+                            attempt,
+                            verified,
+                            &event_id,
+                            cost_microusd,
+                        )?
+                    }
+                    None if limit_microusd.is_some() || disable => {
+                        store.set_team_budget(&project, limit_microusd)?
+                    }
+                    None => store.team_budget(&project)?,
+                };
+                println!("{}", serde_json::to_string_pretty(&view)?);
+            }
             AgentCmd::Team {
                 project,
                 id,
                 brief,
                 timeline,
+                critical_path,
                 max_chars,
                 json,
             } => {
                 let project = project.unwrap();
-                let view = if timeline {
+                let view = if critical_path {
+                    store.critical_path(&project, id)?
+                } else if timeline {
                     store.team_timeline(&project, id)?
                 } else {
                     store.team_view(&project, id, brief.then_some(max_chars.unwrap_or(6000)))?
@@ -2214,6 +2317,7 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
                 agent_id,
                 task,
                 qwen_bin,
+                approval_mode,
                 workdir,
                 once,
                 dry_run,
@@ -2223,6 +2327,7 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
                 max_handoffs,
                 verify_output,
                 resume_attempt,
+                reserve_microusd,
                 lease_ttl,
                 registration_ttl,
             } => {
@@ -2239,6 +2344,7 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
                     task_id: task,
                     model_config: model_config.clone(),
                     qwen_bin: qwen_bin.unwrap_or_else(|| PathBuf::from("qwen")),
+                    approval_mode,
                     workdir: workdir.unwrap_or_else(|| cwd.to_path_buf()),
                     once,
                     dry_run,
@@ -2247,6 +2353,7 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
                     max_handoffs,
                     verify_output,
                     resume_attempt,
+                    reserve_microusd,
                     lease_ttl: lease_ttl.unwrap_or(runner::DEFAULT_LEASE_TTL_SECS),
                     registration_ttl: registration_ttl
                         .unwrap_or(runner::DEFAULT_REGISTRATION_TTL_SECS),
@@ -2445,6 +2552,7 @@ mod tests {
                 } => (project.clone(), subject.clone()),
                 TaskCmd::Search { project, query, .. } => (project.clone(), query.clone()),
                 TaskCmd::Context { project, id, .. }
+                | TaskCmd::Conflicts { project, id, .. }
                 | TaskCmd::Sources { project, id, .. }
                 | TaskCmd::Update { project, id, .. }
                 | TaskCmd::Get { project, id }

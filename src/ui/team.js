@@ -23,6 +23,15 @@ window.TaskCraftTeam = function ({
     agent: 'Агент',
   };
   const names = { active: 'На связи', draining: 'Завершает работу', expired: 'Нет связи' };
+  const reasons = {
+    wait_external: 'Ожидание внешнего сервиса', wait_answer: 'Ожидание ответа',
+    wait_resource: 'Ожидание ресурса', wait_review: 'Ожидание проверки',
+    ready: 'В очереди', claimed: 'У исполнителя', expired: 'Срок захвата истёк',
+    question: 'Открыт вопрос', material: 'Материал на согласовании', dependency: 'Зависимости',
+    blocked: 'Заблокирована', review: 'На проверке', testing: 'Тестирование',
+    backlog: 'Бэклог', refinement: 'Уточнение', in_progress: 'В работе без захвата',
+    idle: 'Нет открытой работы', unknown: 'Нет данных',
+  };
   const queue = $('team-queue'),
     people = $('team-agents'),
     note = $('team-note');
@@ -137,21 +146,56 @@ window.TaskCraftTeam = function ({
       })),
     ];
   }
-  function timeline(previousTask) {
+  function criticalPath(report) {
+    const labels = { reported: 'Сообщил исполнитель', observed: 'По состоянию задачи', unknown: 'Нет наблюдений' };
+    const stamp = (s) => fmtDateTime(s * 1000) + ':' + String(new Date(s * 1000).getSeconds()).padStart(2, '0');
+    const list = h('ol', { class: 'timeline-list' });
+    const more = h('button', { type: 'button', class: 'team-link', text: 'Ещё интервалы' });
+    let start = 0;
+    function append() {
+      for (const item of report.path.slice(start, start + 100)) {
+        const bar = h('span');
+        bar.style.left = 'min(' + (100 * (item.from - report.from) / report.elapsed_seconds) + '%, calc(100% - 2px))';
+        bar.style.width = (100 * item.seconds / report.elapsed_seconds) + '%';
+        list.append(h('li', { 'data-source': item.source },
+          h('div', {}, h('b', { text: item.chain.map((n) => '#' + n).join(' → ') || 'Пауза' }),
+            h('small', { text: labels[item.source] })),
+          h('div', { class: 'timeline-range' }, stamp(item.from) + ' – ' + stamp(item.to),
+            h('div', { class: 'timeline-track', 'aria-hidden': 'true' }, bar)),
+          h('div', { class: 'timeline-end' }, reasons[item.reason] || item.reason, h('small', { text: time(item.seconds) }))));
+      }
+      start += 100;
+      more.hidden = start >= report.path.length;
+    }
+    more.onclick = append;
+    append();
+    const totals = Object.entries(report.by_reason).map(([name, s]) => (reasons[name] || name) + ' ' + time(s));
+    return [
+      hint('Всего ' + time(report.elapsed_seconds) +
+        (report.unknown_seconds ? ' · наблюдалось ' + time(report.observed_seconds) +
+          ' · нет данных за ' + time(report.unknown_seconds) : ' · все интервалы учтены')),
+      !report.complete ? hint('История неполная. Для старых карточек наблюдения начинаются с первого сохранения после обновления.') : null,
+      hint('Стрелка ведёт к задаче, которую ждали дольше всего. Захват включает паузы. Открытый вопрос сам по себе не доказывает простой.'),
+      hint(totals.join(' · ') || 'Пока нет интервалов длительностью от секунды.'),
+      list, more,
+    ];
+  }
+  function timeline(previousTask, critical = false) {
     const project = state.project;
-    const select = h('select', { class: 'input', 'aria-label': 'Задача на временной шкале' });
+    const select = h('select', { class: 'input', 'aria-label': critical ? 'Конечная задача пути' : 'Задача на временной шкале' });
     const output = h('div', { 'aria-live': 'polite' });
-    const panel = h('details', { class: 'metric-timeline' },
-      h('summary', { text: 'Временная шкала' }), select, output);
+    const panel = h('details', { class: critical ? 'metric-critical' : 'metric-timeline' },
+      h('summary', { text: critical ? 'Критический путь и ожидания' : 'Временная шкала' }), select, output);
     let seq = 0;
     async function load() {
       const n = ++seq;
       const live = () => n === seq && stats.open && panel.isConnected && project === state.project;
       const filter = select.value ? '&id=' + encodeURIComponent(select.value) : '';
-      output.replaceChildren(hint('Загружаем попытки…'));
+      output.replaceChildren(hint(critical ? 'Считаем интервалы…' : 'Загружаем попытки…'));
       try {
-        const data = await getJson('/api/team?project=' + encodeURIComponent(project) + '&timeline=1' + filter);
-        if (live()) output.replaceChildren(...intervals(data).filter(Boolean));
+        const view = critical ? '&critical_path=1' : '&timeline=1';
+        const data = await getJson('/api/team?project=' + encodeURIComponent(project) + view + filter);
+        if (live()) output.replaceChildren(...(critical ? criticalPath(data) : intervals(data)).filter(Boolean));
       } catch (e) {
         if (live()) output.replaceChildren(hint('Не удалось прочитать историю. ' + e.message));
       }
@@ -172,6 +216,34 @@ window.TaskCraftTeam = function ({
     panel.open = previousTask !== undefined;
     return panel;
   }
+  function budgetSummary(b) {
+    const usd = (n) => amount({ cost_microusd: n });
+    if (b.limit_microusd == null && !b.pending_calls && !b.unknown_calls) return [];
+    return [
+      h('h3', { text: 'Бюджет проекта' }),
+      hint((b.limit_microusd == null ? 'Лимит не задан' : 'Лимит ' + usd(b.limit_microusd) +
+        ' · доступно ' + usd(b.remaining_microusd)) + ' · в резерве ' + usd(b.reserved_microusd)),
+      hint('Известные расходы с учётом удалённых задач ' + usd(b.priced_calls ? b.known_microusd : null) +
+        ' · ждут результата ' + b.pending_calls + ' · без цены ' + b.unknown_calls),
+      ...(b.blocked ? [h('p', { class: 'team-issue', text: b.unknown_calls ?
+        'Новые резервы остановлены до сверки цены.' : 'Свободных средств для нового резерва нет.' })] : []),
+      ...(b.overrun_microusd ? [h('p', { class: 'team-issue', text: 'Лимит превышен на ' + usd(b.overrun_microusd) })] : []),
+    ];
+  }
+  function modelSummary(data) {
+    if (!data.models?.length && !data.review_pairs?.length) return [];
+    const name = (id) => id || 'Модель неизвестна';
+    return [
+      h('h3', { text: 'Модели по этапам' }),
+      ...data.models.map((m) => h('div', { class: 'model-usage' },
+        h('b', { text: name(m.model) + ' · ' + types[m.work_type] }),
+        hint('Вызовов ' + m.calls + ' · с ошибкой ' + m.failed_calls + ' · с ценой ' + m.priced_calls +
+          ' · полная стоимость ' + amount(m.fully_reported)))),
+      ...data.review_pairs.map((pair) => hint(name(pair.developer_model) + ' → ' + name(pair.tester_model) +
+        ' · прошли проверку ' + pair.passed + ' · на доработку ' + pair.failed)),
+      ...(data.review_pairs.length ? [hint('Пары отражают решения независимого тестировщика по конкретным версиям. Точность его решений требует отдельной проверки.')] : []),
+    ];
+  }
   async function loadStats() {
     const stamp = ++request;
     const project = state.project;
@@ -185,6 +257,7 @@ window.TaskCraftTeam = function ({
         h('div', {}, h('span', { text: name }), h('strong', { text: value }), h('small', { text: note }));
       const expanded = [...body.querySelectorAll('.metric-row[open] b')].map((n) => n.textContent);
       const selected = body.querySelector('.metric-timeline[open] select')?.value;
+      const target = body.querySelector('.metric-critical[open] select')?.value;
       body.replaceChildren(
         h('div', { class: 'metric-strip' },
           metric('Занятость', time(row.busy_seconds), time(row.effort_seconds) + ' в сумме'),
@@ -192,6 +265,8 @@ window.TaskCraftTeam = function ({
           metric('Прошли проверку', percent(row.acceptance_percent), row.accepted + ' из ' + row.reviewed + ' версий'),
           metric('Учтено расходов', amount(row), 'С ценой ' + row.priced_calls + ' из ' + row.calls + ' вызовов')),
         timeline(selected),
+        timeline(target, true),
+        ...budgetSummary(data.budget),
         h('h3', { text: 'Исполнители' }),
         ...(data.agents.length ? data.agents.map(statsRow) : [empty('Ещё нет попыток. Здесь появятся и отключившиеся исполнители.')]),
         hint('Успех этапов учитывает завершения и передачи. Возвраты, истёкшие сроки и проваленные проверки снижают долю. Активные и продолженные попытки исключены.'),
@@ -205,6 +280,7 @@ window.TaskCraftTeam = function ({
         hint('Входные токены ' + tokens(row.input_tokens) + ' · выходные ' + tokens(row.output_tokens) +
           ' · неуспешные вызовы ' + row.failed_calls),
         hint(coverage(row) + '. В сумме только известные цены.'),
+        ...modelSummary(data),
         h('h3', { text: 'Последние сборки' }),
         ...(data.builds.length ? data.builds.slice().reverse().map((b) => evidence(b)) :
           [hint('Сборок пока нет. Команда project build сохраняет версию Git и контрольные суммы файлов.')]),
@@ -319,6 +395,7 @@ window.TaskCraftTeam = function ({
       }),
       h('div', { class: 'hit-head' }, title, contextButton(t.id)),
       h('div', { class: 'team-reason ' + tone, text: reason }),
+      t.wait_reason ? h('div', { class: 'team-reason team-issue', text: reasons[t.wait_reason] + ' · сообщил исполнитель' }) : null,
       t.repeated_stage ? h('div', { class: 'team-reason team-issue',
         text: 'Повторный этап. Передач с начала цикла — ' + t.handoffs }) : null,
       plan ? h('div', { class: 'team-plan', text: plan.summary }) : null,
@@ -594,6 +671,53 @@ window.TaskCraftTeam = function ({
     return details;
   }
 
+  function conflicts(t) {
+    if (t.status === 'deleted') return null;
+    const project = state.project;
+    const content = h('div', { 'aria-live': 'polite' });
+    const panel = h('details', { class: 'team-conflicts', 'data-task': t.id },
+      h('summary', { text: 'Проверить расхождения' }), content);
+    function citation(source) {
+      const section = { expected: 'ожидание', observed: 'наблюдение', submission: 'решение',
+        workflow: 'проверка', handoff: 'передача', progress: 'заметка', result: 'результат',
+        comment: 'комментарий' }[source.source];
+      const reference = section ? source.reference.replace(' · ' + source.source, ' · ' + section) : source.reference;
+      const label = [reference, source.agent, source.revision?.slice(0, 12)].filter(Boolean).join(' · ');
+      const link = h('button', { type: 'button', class: 'team-link', text: label });
+      link.onclick = () => {
+        if (project !== state.project || !state.byId.has(source.id)) return;
+        openDrawer(source.id, link, source.comment_id);
+        if (source.attempt && !source.comment_id) {
+          const attempts = document.querySelector('.team-history[data-task="' + source.id + '"]');
+          if (attempts) attempts.open = true;
+        }
+      };
+      return h('div', { class: 'team-entry' }, link,
+        h('div', { class: 'hit-quote', text: source.quote || 'Пустой вывод' }));
+    }
+    let seq = 0;
+    panel.ontoggle = async () => {
+      const current = ++seq;
+      if (!panel.open) return;
+      const active = () => seq === current && panel.isConnected && project === state.project;
+      content.replaceChildren(hint('Сверяем цитаты…'));
+      try {
+        const report = await getJson('/api/conflicts?project=' + encodeURIComponent(project) + '&id=' + t.id);
+        if (!active()) return;
+        content.replaceChildren(
+          hint('Карточек ' + report.ids.length + ' · утверждений ' + report.claims +
+            ' · возможных расхождений ' + report.items.length + '. Сверьте первоисточники.'),
+          ...report.items.map((pair) => h('article', { class: 'team-attempt' },
+            h('strong', { text: pair.subject }), hint(pair.reason),
+            citation(pair.left), citation(pair.right))),
+          ...report.warnings.map(hint), hint(report.limitations[0]),
+        );
+      } catch (e) {
+        if (active()) content.replaceChildren(hint('Не удалось прочитать источники. ' + e.message));
+      }
+    };
+    return panel;
+  }
   function history(t) {
     const latest = t.activity?.latest;
     if (!latest) return null;
@@ -682,5 +806,5 @@ window.TaskCraftTeam = function ({
     openTeam();
     refresh();
   };
-  return { refresh, reset, publish, history, evidence };
+  return { refresh, reset, publish, history, conflicts, evidence };
 };

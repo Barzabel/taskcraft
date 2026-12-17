@@ -4,9 +4,15 @@ use chrono::{Datelike, Days, Local, TimeZone, Weekday};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
+pub(super) mod critical;
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub(super) struct ProjectWork {
+    #[serde(skip_serializing_if = "critical::History::is_empty")]
+    timing: critical::History,
+    #[serde(skip_serializing_if = "team::budget::Budget::is_empty")]
+    pub(super) budget: team::budget::Budget,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(super) builds: Vec<workspace::Build>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -330,6 +336,7 @@ pub(super) fn save(dir: &Path, data: &mut TasksFile) -> Result<()> {
             });
         }
     }
+    critical::observe(data, at);
     write_json_atomic(dir, "tasks.json", data)
 }
 

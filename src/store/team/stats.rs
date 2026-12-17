@@ -8,6 +8,10 @@ pub struct Usage {
     /// A stable per-attempt request ID. Replaying the same event is a no-op.
     #[arg(long)]
     pub event_id: String,
+    /// Public model alias, optionally provider/model. Omit when attribution is unknown.
+    #[arg(long)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     #[arg(long)]
     pub input_tokens: Option<u64>,
     #[arg(long)]
@@ -22,15 +26,42 @@ pub struct Usage {
     pub failed: bool,
 }
 
-fn record(records: &mut Vec<Usage>, entry: Usage) -> Result<bool> {
-    if entry.event_id.len() > 128
-        || entry.event_id.is_empty()
-        || !entry
-            .event_id
+pub(super) const MAX_EVENTS: usize = 1024;
+pub(super) const MAX_USAGE: u64 = 1_000_000_000_000;
+
+pub(super) fn validate_event_id(event_id: &str) -> Result<()> {
+    if event_id.len() > 128
+        || event_id.is_empty()
+        || !event_id
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || b"-_.:".contains(&c))
     {
         return Err(conflict("invalid usage event id"));
+    }
+    Ok(())
+}
+
+pub(crate) fn valid_model(name: &str) -> bool {
+    name.len() <= 128
+        && name.split('/').all(|part| {
+            part.as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_alphanumeric)
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b))
+        })
+        && !name.contains(":/")
+}
+
+pub(super) fn record(records: &mut Vec<Usage>, entry: Usage) -> Result<bool> {
+    validate_event_id(&entry.event_id)?;
+    if entry
+        .model
+        .as_deref()
+        .is_some_and(|name| !valid_model(name))
+    {
+        return Err(conflict("invalid model alias"));
     }
     if let Some(old) = records.iter().find(|r| r.event_id == entry.event_id) {
         return if old == &entry {
@@ -39,7 +70,7 @@ fn record(records: &mut Vec<Usage>, entry: Usage) -> Result<bool> {
             Err(conflict("conflicting usage for this event id"))
         };
     }
-    if records.len() >= 1024
+    if records.len() >= MAX_EVENTS
         || [
             entry.input_tokens,
             entry.output_tokens,
@@ -48,7 +79,7 @@ fn record(records: &mut Vec<Usage>, entry: Usage) -> Result<bool> {
         ]
         .into_iter()
         .flatten()
-        .any(|n| n > 1_000_000_000_000)
+        .any(|n| n > MAX_USAGE)
     {
         return Err(conflict("usage exceeds per-attempt limits"));
     }
@@ -73,7 +104,8 @@ impl Store {
             .iter_mut()
             .find(|t| t.id == id)
             .ok_or_else(|| StoreError::TaskNotFound(id, project.into()))?;
-        let records = if task.workflow.is_some() {
+        let verified = task.workflow.is_some();
+        let records = if verified {
             self.validate_workflow_worker(&dir, project, task, &worker, &ts)?;
             &mut task
                 .workflow
@@ -97,6 +129,14 @@ impl Store {
                 .ok_or_else(|| conflict("stale or expired work attempt"))?
                 .usage
         };
+        budget::settle(
+            &mut data.work.budget,
+            id,
+            verified,
+            &worker,
+            records,
+            &event,
+        )?;
         let changed = record(records, event)?;
         let response = receipt(task, worker.attempt);
         if changed {
@@ -119,6 +159,15 @@ impl Store {
         let ts = now();
         let mut totals = Metrics::default();
         let mut rows = BTreeMap::<&str, Metrics>::new();
+        let mut models = BTreeMap::<_, CallTotals>::new();
+        let mut reviews = BTreeMap::<_, (u64, u64)>::new();
+        let mut pending = BTreeMap::<_, HashSet<_>>::new();
+        for (id, verified, attempt, event) in data.work.budget.reservations() {
+            pending
+                .entry((id, verified, attempt))
+                .or_default()
+                .insert(event);
+        }
         let mut entries = Vec::new();
         let mut found = false;
         for t in data
@@ -128,10 +177,26 @@ impl Store {
         {
             found = true;
             for span in attempts(&data, t, &ts) {
+                let mut outstanding = pending
+                    .remove(&(span.id, span.verified, span.attempt))
+                    .unwrap_or_default();
+                for event in span.events {
+                    outstanding.remove(event.event_id.as_str());
+                    models
+                        .entry((event.model.as_deref(), span.work_type.as_str()))
+                        .or_default()
+                        .add(event);
+                }
                 for row in [&mut totals, rows.entry(span.agent).or_default()] {
+                    row.pending_calls += outstanding.len() as u64;
                     row.add(span.started_at, span.until, span.state, span.events);
                 }
                 if let Some(dev) = span.reviewed_developer {
+                    let pair = reviews
+                        .entry((span.reviewed_model, span.model))
+                        .or_default();
+                    pair.0 += u64::from(matches!(span.state, End::Passed));
+                    pair.1 += u64::from(matches!(span.state, End::Failed));
                     for row in [&mut totals, rows.entry(dev).or_default()] {
                         row.reviewed += 1;
                         row.accepted += u64::from(matches!(span.state, End::Passed));
@@ -157,6 +222,29 @@ impl Store {
             .collect::<Vec<_>>();
         let mut result =
             json!({"project":project,"as_of":ts,"agents":agents,"totals":totals.report()});
+        result["models"] = Value::Array(
+            models
+                .into_iter()
+                .map(|((model, work_type), calls)| {
+                    let mut row = json!(calls);
+                    row["model"] = json!(model);
+                    row["work_type"] = json!(work_type);
+                    row["fully_reported"] = calls.coverage(true);
+                    row
+                })
+                .collect(),
+        );
+        result["review_pairs"] = Value::Array(
+            reviews
+                .into_iter()
+                .map(|((developer, tester), (passed, failed))| {
+                    json!({
+                        "developer_model": developer, "tester_model": tester,
+                        "passed": passed, "failed": failed
+                    })
+                })
+                .collect(),
+        );
         if timeline {
             // Stable ties retain attempt order inside a task, including the
             // ordinary -> verified boundary in the same timestamp second.
@@ -167,6 +255,7 @@ impl Store {
             result["entries"] = json!(&entries[omitted..]);
         } else {
             result["builds"] = json!(data.work.builds);
+            result["budget"] = budget::summary(&data);
         }
         Ok(result)
     }
@@ -195,10 +284,22 @@ struct Span<'a> {
     started_at: &'a str,
     until: &'a str,
     state: End,
+    model: Option<&'a str>,
+    reviewed_model: Option<&'a str>,
     #[serde(skip)]
     events: &'a [Usage],
     #[serde(skip)]
     reviewed_developer: Option<&'a str>,
+}
+
+// Failed fallbacks still have a cost, but never identify the model that produced a result.
+// A mixed or partially attributed success cannot be assigned to a single model.
+fn producing_model(events: &[Usage]) -> Option<&str> {
+    let mut successes = events.iter().filter(|event| !event.failed);
+    let model = successes.next()?.model.as_deref()?;
+    successes
+        .all(|event| event.model.as_deref() == Some(model))
+        .then_some(model)
 }
 
 fn attempts<'a>(data: &'a TasksFile, t: &'a Task, ts: &'a str) -> impl Iterator<Item = Span<'a>> {
@@ -230,6 +331,8 @@ fn attempts<'a>(data: &'a TasksFile, t: &'a Task, ts: &'a str) -> impl Iterator<
                 until: a.ended_at.as_deref().unwrap_or(current),
                 state,
                 events: &a.usage,
+                model: producing_model(&a.usage),
+                reviewed_model: None,
                 reviewed_developer: None,
             }
         });
@@ -244,7 +347,17 @@ fn attempts<'a>(data: &'a TasksFile, t: &'a Task, ts: &'a str) -> impl Iterator<
                 Some(Outcome::Expired) => End::Expired,
                 Some(Outcome::Resumed) => End::Resumed,
                 Some(Outcome::Submitted) => {
-                    developer = Some(a.agent.as_str());
+                    let model = if a.from_team {
+                        data.work
+                            .assignments
+                            .get(&t.id)
+                            .and_then(|history| history.last())
+                            .filter(|h| h.agent == a.agent && h.started_at == a.started_at)
+                            .and_then(|h| producing_model(&h.usage))
+                    } else {
+                        producing_model(&a.usage)
+                    };
+                    developer = Some((a.agent.as_str(), model));
                     End::Handoff
                 }
                 Some(Outcome::Passed) => End::Passed,
@@ -258,10 +371,14 @@ fn attempts<'a>(data: &'a TasksFile, t: &'a Task, ts: &'a str) -> impl Iterator<
             if a.from_team {
                 return None;
             }
-            let reviewed_developer = if matches!(state, End::Passed | End::Failed) {
-                developer.take()
+            let (reviewed_developer, reviewed_model) = if matches!(state, End::Passed | End::Failed)
+            {
+                developer
+                    .take()
+                    .map(|(agent, model)| (Some(agent), model))
+                    .unwrap_or_default()
             } else {
-                None
+                (None, None)
             };
             Some(Span {
                 id: t.id,
@@ -273,6 +390,8 @@ fn attempts<'a>(data: &'a TasksFile, t: &'a Task, ts: &'a str) -> impl Iterator<
                 until: a.ended_at.as_deref().unwrap_or(current),
                 state,
                 events: &a.usage,
+                model: producing_model(&a.usage),
+                reviewed_model,
                 reviewed_developer,
             })
         });
@@ -292,15 +411,10 @@ struct Metrics {
     failed: u64,
     reviewed: u64,
     accepted: u64,
-    calls: u64,
-    failed_calls: u64,
+    #[serde(flatten)]
+    usage: CallTotals,
     unmetered_attempts: u64,
-    priced_calls: u64,
-    token_calls: u64,
-    cost_microusd: Option<u64>,
-    input_tokens: Option<u64>,
-    output_tokens: Option<u64>,
-    duration_ms: Option<u64>,
+    pending_calls: u64,
     effort_seconds: u64,
     busy_seconds: u64,
     span_seconds: Option<u64>,
@@ -310,6 +424,41 @@ struct Metrics {
     acceptance_percent: Option<f64>,
     #[serde(skip)]
     intervals: Vec<(i64, i64)>,
+}
+
+#[derive(Default, Serialize)]
+struct CallTotals {
+    calls: u64,
+    failed_calls: u64,
+    priced_calls: u64,
+    token_calls: u64,
+    cost_microusd: Option<u64>,
+    input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+    duration_ms: Option<u64>,
+}
+
+impl CallTotals {
+    fn add(&mut self, e: &Usage) {
+        self.calls += 1;
+        self.failed_calls += u64::from(e.failed);
+        self.priced_calls += u64::from(e.cost_microusd.is_some());
+        self.token_calls += u64::from(e.input_tokens.is_some() && e.output_tokens.is_some());
+        accrue(&mut self.cost_microusd, e.cost_microusd);
+        accrue(&mut self.input_tokens, e.input_tokens);
+        accrue(&mut self.output_tokens, e.output_tokens);
+        accrue(&mut self.duration_ms, e.duration_ms);
+    }
+
+    fn coverage(&self, all_attempts: bool) -> Value {
+        let metered = all_attempts && self.calls > 0;
+        let tokens = metered && self.calls == self.token_calls;
+        json!({
+            "cost_microusd": self.cost_microusd.filter(|_| metered && self.priced_calls == self.calls),
+            "input_tokens": self.input_tokens.filter(|_| tokens),
+            "output_tokens": self.output_tokens.filter(|_| tokens),
+        })
+    }
 }
 
 fn accrue(total: &mut Option<u64>, next: Option<u64>) {
@@ -353,14 +502,7 @@ impl Metrics {
             self.unmetered_attempts += 1;
         }
         for e in events {
-            self.calls += 1;
-            self.failed_calls += u64::from(e.failed);
-            self.priced_calls += u64::from(e.cost_microusd.is_some());
-            self.token_calls += u64::from(e.input_tokens.is_some() && e.output_tokens.is_some());
-            accrue(&mut self.cost_microusd, e.cost_microusd);
-            accrue(&mut self.input_tokens, e.input_tokens);
-            accrue(&mut self.output_tokens, e.output_tokens);
-            accrue(&mut self.duration_ms, e.duration_ms);
+            self.usage.add(e);
         }
     }
 
@@ -388,14 +530,10 @@ impl Metrics {
         self.acceptance_percent = percent(self.accepted, self.reviewed);
         // Preserve the existing partial sums, and explicitly distinguish
         // totals for which every known attempt and call supplied a value.
-        let metered = self.unmetered_attempts == 0 && self.calls > 0;
-        let tokens = metered && self.calls == self.token_calls;
         let mut result = json!(self);
-        result["fully_reported"] = json!({
-            "cost_microusd": self.cost_microusd.filter(|_| metered && self.priced_calls == self.calls),
-            "input_tokens": self.input_tokens.filter(|_| tokens),
-            "output_tokens": self.output_tokens.filter(|_| tokens),
-        });
+        result["fully_reported"] = self
+            .usage
+            .coverage(self.unmetered_attempts == 0 && self.pending_calls == 0);
         result
     }
 }
@@ -403,6 +541,33 @@ impl Metrics {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn successful_model_is_unknown_for_mixed_and_legacy_calls() {
+        let legacy: Usage = serde_json::from_value(json!({"event_id":"old"})).unwrap();
+        assert!(legacy.model.is_none());
+        assert!(valid_model("provider/flash:1.2"));
+        for invalid in [
+            "", "..", "a/../b", "a\\b", "bad key", "<script>", "://", "/root",
+        ] {
+            assert!(!valid_model(invalid));
+        }
+        let mut events = vec![Usage {
+            model: Some("first".into()),
+            failed: true,
+            ..legacy.clone()
+        }];
+        assert!(producing_model(&events).is_none());
+        events.push(Usage {
+            model: Some("second".into()),
+            ..legacy.clone()
+        });
+        assert_eq!(producing_model(&events), Some("second"));
+        events.push(legacy);
+        assert!(producing_model(&events).is_none());
+        events[2].model = Some("third".into());
+        assert!(producing_model(&events).is_none());
+    }
     #[test]
     fn coverage_parallel_work_and_zero_prices_are_distinct() {
         let mut row = Metrics::default();
@@ -415,6 +580,7 @@ mod tests {
             End::Failed,
             &[Usage {
                 event_id: "1".into(),
+                model: None,
                 input_tokens: Some(20),
                 output_tokens: None,
                 cost_microusd: Some(0),
@@ -444,6 +610,7 @@ mod tests {
         let mut metrics = Metrics::default();
         let usage = Usage {
             event_id: "req".into(),
+            model: None,
             input_tokens: Some(1),
             output_tokens: Some(0),
             cost_microusd: Some(0),

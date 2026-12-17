@@ -4,6 +4,7 @@ use super::*;
 use schemars::JsonSchema;
 use std::collections::{BTreeMap, BTreeSet};
 
+mod conflicts;
 mod links;
 pub(super) use links::SourceBook;
 pub use links::{SourceEdit, SourceInput};

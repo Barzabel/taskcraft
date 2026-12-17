@@ -195,6 +195,7 @@ def probe(exe, root):
         flow = ["task", "workflow", "--project", "lab", "4"]
         cli(*flow, "start", "--expected", "ok")
         cli("task", "claim", "lab", "4", "--agent", "worker-0", "--session-id", "s-0")
+        first.call_tool("agent_work", work(0, "usage", id=4, attempt=1, event_id="dev", model="provider/coder"))
         cli(*flow, "submit", "--agent", "worker-0", "--session", "s-0", "--attempt", "1",
             "--revision", "rev", "--summary", "Ready")
         self_check = subprocess.run([
@@ -203,6 +204,7 @@ def probe(exe, root):
         ], capture_output=True)
         assert self_check.returncode and b"independent tester" in self_check.stderr, self_check.stderr
         cli("task", "claim", "lab", "4", "--agent", "worker-1", "--session-id", "s-1")
+        second.call_tool("agent_work", work(1, "usage", id=4, attempt=2, event_id="qa", model="critic"))
         cli("task", "run-check", "--project", "lab", "4", "--agent", "worker-1", "--session", "s-1",
             "--attempt", "2", "--revision", "rev", "--", sys.executable, "-c", "print('ok')")
         tasks = json.loads((Path(root) / "lab/tasks.json").read_text(encoding="utf-8"))["tasks"]
@@ -210,6 +212,10 @@ def probe(exe, root):
         last = verified["workflow"]["attempts"][-1]
         assert verified["status"] == "completed" and last["captured_by_cli"]
         assert last["report"]["observed"].strip() == "ok" and last["report"]["exit_code"] == 0
+        report = first.call_tool("team_status", {"project": "lab", "stats": True})
+        assert report["review_pairs"] == [
+            {"developer_model": "provider/coder", "tester_model": "critic", "passed": 1, "failed": 0}]
+        assert any(m["model"] == "critic" and m["work_type"] == "testing" for m in report["models"])
         print("TEAM PROBE OK: retrieval, claim race, handoff, stale writes, context, dependency, run-check")
     finally:
         for client in clients:

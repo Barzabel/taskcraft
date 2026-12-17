@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
 
 mod brief;
+pub(crate) mod budget;
 mod coordination;
 mod inbox;
 mod resume;
@@ -13,10 +14,33 @@ mod stats;
 pub use coordination::Intent;
 pub use inbox::{Ack, InboxRequest};
 pub use stats::Usage;
+pub(crate) use stats::valid_model;
 
 #[derive(Debug, Clone, Deserialize, JsonSchema, Subcommand)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 pub enum WorkAction {
+    /// Mark an observed wait inside an attempt, or end it. Neither lease is renewed.
+    Wait {
+        #[arg(long)]
+        id: u64,
+        #[arg(long)]
+        attempt: u64,
+        /// answer, review, external, resource or resume.
+        #[arg(long)]
+        reason: String,
+    },
+    /// Reserve a spending ceiling before a provider call. Send usage with the same event_id.
+    Reserve {
+        #[arg(long)]
+        id: u64,
+        #[arg(long)]
+        attempt: u64,
+        #[arg(long)]
+        event_id: String,
+        /// Maximum cost of this call in millionths of a US dollar.
+        #[arg(long)]
+        max_microusd: u64,
+    },
     /// Publish or replace this attempt's plan. Advisory only, including on verified tasks.
     Intent {
         #[arg(long)]
@@ -116,19 +140,19 @@ pub enum WorkAction {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub(super) struct Assignment {
-    number: u64,
-    agent: String,
+    pub(super) number: u64,
+    pub(super) agent: String,
     session: String,
     work_type: WorkType,
     started_at: String,
     ttl: u64,
-    notes: Vec<String>,
-    outcome: Option<String>,
+    pub(super) notes: Vec<String>,
+    pub(super) outcome: Option<String>,
     ended_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     start: Option<workspace::Snapshot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    evidence: Option<workspace::Snapshot>,
+    pub(super) evidence: Option<workspace::Snapshot>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     usage: Vec<Usage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -559,31 +583,52 @@ impl Store {
     ) -> Result<Option<Receipt>> {
         validate_agent(agent)?;
         validate_session_id(session)?;
+        let worker = |attempt| Worker {
+            agent: agent.into(),
+            session: session.into(),
+            attempt,
+        };
+        if let WorkAction::Reserve {
+            id,
+            attempt,
+            event_id,
+            max_microusd,
+        } = action
+        {
+            return self.reserve(project, worker(attempt), id, event_id, Some(max_microusd));
+        }
+        if let WorkAction::Wait {
+            id,
+            attempt,
+            reason,
+        } = action
+        {
+            let dir = self.project_dir(project)?;
+            let _lock = acquire_lock(&dir)?;
+            let mut data = self.load_tasks(&dir, project)?;
+            let task = data
+                .tasks
+                .iter()
+                .find(|t| t.id == id)
+                .ok_or_else(|| StoreError::TaskNotFound(id, project.into()))?;
+            let worker = worker(attempt);
+            if task.workflow.is_some() {
+                self.validate_workflow_worker(&dir, project, task, &worker, &now())?;
+            } else {
+                self.check_source_writer(&dir, &data, task, Some(&worker))?;
+            }
+            let response = receipt(task, attempt);
+            project_work::critical::set_wait(&mut data, id, &reason)?;
+            project_work::save(&dir, &mut data)?;
+            return Ok(Some(response));
+        }
         if let WorkAction::Intent { id, attempt, plan } = action {
             return self
-                .publish_intent(
-                    project,
-                    id,
-                    Worker {
-                        agent: agent.into(),
-                        session: session.into(),
-                        attempt,
-                    },
-                    plan,
-                )
+                .publish_intent(project, id, worker(attempt), plan)
                 .map(Some);
         }
         if let WorkAction::Usage { id, attempt, event } = action {
-            return self.usage(
-                project,
-                Worker {
-                    agent: agent.into(),
-                    session: session.into(),
-                    attempt,
-                },
-                id,
-                event,
-            );
+            return self.usage(project, worker(attempt), id, event);
         }
         let dir = self.project_dir(project)?;
         let snapshot = match &action {
@@ -710,7 +755,10 @@ impl Store {
                     *context_chars,
                 )));
             }
-            WorkAction::Usage { .. } | WorkAction::Intent { .. } => unreachable!(),
+            WorkAction::Usage { .. }
+            | WorkAction::Intent { .. }
+            | WorkAction::Wait { .. }
+            | WorkAction::Reserve { .. } => unreachable!(),
             WorkAction::Checkpoint { id, attempt, .. }
             | WorkAction::Renew { id, attempt }
             | WorkAction::Handoff { id, attempt, .. }
@@ -746,7 +794,11 @@ impl Store {
             a.evidence = snapshot;
         }
         match action {
-            WorkAction::Take { .. } | WorkAction::Usage { .. } | WorkAction::Intent { .. } => {
+            WorkAction::Take { .. }
+            | WorkAction::Usage { .. }
+            | WorkAction::Intent { .. }
+            | WorkAction::Wait { .. }
+            | WorkAction::Reserve { .. } => {
                 unreachable!()
             }
             WorkAction::Checkpoint { note, .. } => {
@@ -1018,6 +1070,9 @@ fn queue_entry(
         "attempt":active_attempt.map(|a|a.id).or_else(||last.map(|a|a.number)), "last_note":note
     });
     coordination::describe(&mut entry, data, t, ts);
+    if let Some(wait) = project_work::critical::current_wait(data, t, ts) {
+        entry["wait_reason"] = json!(wait);
+    }
     if t.workflow.is_none() {
         let (count, repeated) = handoffs(data, t.id).fold((0usize, false), |(n, seen), a| {
             (n + 1, seen || a.work_type == t.work_type)

@@ -62,7 +62,7 @@ def probe(exe, base):
     assert json.loads(cli(*mail))["unread"] == 1
     assert json.loads(cli(*mail, "--ack", "1:1"))["unread"] == 0
     usage = [*dev, "usage", "--id", "1", "--attempt", "1", "--event-id", "call-1",
-             "--cost-microusd", "2100", "--input-tokens", "160", "--output-tokens", "25"]
+             "--cost-microusd", "2100", "--input-tokens", "160", "--output-tokens", "25", "--model", "author"]
     cli(*usage)
     cli(*usage)
     cli(*usage[:-1], "60", error="conflicting usage")
@@ -97,7 +97,7 @@ def probe(exe, base):
         cli(*claim, who, "--session-id", "secret-dev", error="independent tester")
     assert "secret-" not in cli(*claim, "qa", "--session-id", "secret-qa")
     cli("agent", "work", "lab", "--agent", "qa", "--local", "usage", "--id", "1", "--attempt", "2",
-        "--event-id", "failed", "--failed", "--duration-ms", "120")
+        "--event-id", "failed", "--failed", "--duration-ms", "120", "--model", "interrupted")
     worker = ["--agent", "qa", "--session", "secret-qa", "--attempt", "2"]
     check = ["task", "run-check", "--project", "lab", "1", *worker, "--revision", revision,
              "--", sys.executable, "-c"]
@@ -120,6 +120,9 @@ def probe(exe, base):
     assert report["totals"]["calls"] == 2 and report["totals"]["accepted"] == 1
     assert report["totals"]["cost_microusd"] == 2100
     assert report["totals"]["fully_reported"]["cost_microusd"] is None
+    assert report["review_pairs"] == [
+        {"developer_model": "author", "tester_model": None, "passed": 1, "failed": 0}]
+    assert len(report["models"]) == 2 and sum(m["calls"] for m in report["models"]) == 2
     assert {a["agent"]: a["reviewed"] for a in report["agents"]} == {"dev": 1, "qa": 0}
     brief = json.loads(cli("agent", "team", "lab", "--brief", "--json", "--max-chars", "500"))
     assert brief["build"] == result and revision[:12] in brief["text"] and brief["chars"] <= 500

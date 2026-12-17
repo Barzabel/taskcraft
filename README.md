@@ -3,7 +3,7 @@
 Local-first task tracker for AI agent teams and humans. One Rust binary, three faces:
 
 - **CLI** for people and agents — search evidence, collect task context, coordinate work and maintain projects.
-- **MCP stdio server** for agents — 30 tools over JSON-RPC, works with any MCP client (Qwen Code, Claude, etc.).
+- **MCP stdio server** for agents — 31 tools over JSON-RPC, works with any MCP client (Qwen Code, Claude, etc.).
 - **Kanban board** (`ui`) — local web board on `127.0.0.1`, embedded in the binary, zero external requests. The human side of the tracker: create a backlog task, transfer it to development, confirm acceptance.
 
 The tracker and search run locally on plain files. Optional PR checks and model providers use their configured services.
@@ -219,6 +219,31 @@ taskcraft-cli agent team lab --timeline --id 1
 
 See the [CLI and MCP examples](docs/agent-context.md) and [Hydra comparison and measurements](docs/hydra-research.md).
 
+### Shared spending, waits and independent checks
+
+Set a project limit **before workers claim their tasks**. With a limit, each client must reserve an upper bound before a provider call. Use a unique event ID per attempt and report the actual charge under the same ID. One USD equals 1,000,000 micro-USD.
+
+```sh
+taskcraft-cli agent budget lab --limit-microusd 100000
+# After dev has taken task 1, attempt 1
+taskcraft-cli agent work lab --agent dev --local reserve --id 1 --attempt 1 --event-id call-1 --max-microusd 5000
+# Only launch on a successful reservation. The figures below illustrate a provider receipt.
+taskcraft-cli agent work lab --agent dev --local usage --id 1 --attempt 1 --event-id call-1 --model lab/coder --input-tokens 120 --output-tokens 32 --cost-microusd 2100
+taskcraft-cli agent budget lab
+taskcraft-cli agent work lab --agent dev --local wait --id 1 --attempt 1 --reason external
+taskcraft-cli agent work lab --agent dev --local wait --id 1 --attempt 1 --reason resume
+taskcraft-cli agent team lab --critical-path --id 1
+taskcraft-cli task conflicts lab 1 --include 2
+taskcraft-cli agent stats lab
+```
+
+- [Shared budget](docs/team-budget.md) applies across independent processes. Duplicate reservations fail. An interruption keeps the reservation. Omit unknown prices and use CLI reconciliation after checking the provider. The limit controls admission using declared bounds. A provider can still charge more.
+- [Critical path](docs/critical-path.md) follows the observed dependencies over time. `agent_work` with `operation:"wait"` records an explicit pause without renewing either lease. `team_status` accepts `critical_path:true` with optional `id`, or `budget:true` for read-only totals and unresolved calls.
+- [Evidence](docs/conflicts.md) from `task_conflicts` includes both quotes, sources and revision information. Review candidates in **Проверить расхождения** on the task. A match never changes a verdict or runs a command.
+- [Model comparison](docs/model-comparison.md) uses separate implementation, known-defect and blind review tests. In **Команда → Статистика**, `models` groups usage by alias and stage. `review_pairs` counts verified outcomes where a model can be attributed, with `null` for unknown or mixed authorship.
+
+Run `python scripts/probe_team_insights.py` after building release for an offline multi-process exercise. Add `--real-expiry` to wait for the full lease. Upgrade all writers together before enabling the budget. Older binary versions may drop fields they do not recognize.
+
 ### Verified tasks
 
 Open an unclaimed backlog or pending card and choose **Добавить проверку тестировщиком**.
@@ -405,10 +430,10 @@ taskcraft-cli mcp
 
 Newline-delimited JSON-RPC over stdio; stdout carries protocol only, logs go to stderr; clean exit on stdin EOF. Built on [rmcp](https://crates.io/crates/rmcp).
 
-**30 tools**
+**31 tools**
 
 - Projects and journals — `project_list`, `project_create`, `project_get`, `project_update`, `journal_append`, `journal_read`
-- Tasks and evidence — `task_create`, `task_update`, `task_list`, `task_get`, `task_search`, `task_context`, `task_sources`, `task_comment_add`, `task_comments_read`
+- Tasks and evidence — `task_create`, `task_update`, `task_list`, `task_get`, `task_search`, `task_context`, `task_sources`, `task_conflicts`, `task_comment_add`, `task_comments_read`
 - Coordination — `team_status`, `agent_work`, `agent_inbox`, `task_workflow`, `task_review`, `task_claim`, `task_release`, `task_next`, `task_wait`, `task_heartbeat`
 - Identity — `agent_register`, `agent_heartbeat`, `agent_drain`, `agent_deregister`, `agent_list`
 
@@ -519,11 +544,13 @@ Config path: `--model-config <path>` (global flag), then env `TASKCRAFT_MODELS`,
 taskcraft-cli --model-config models.json agent run myproject --role developer --task 12 --dry-run
 
 # run one task (Qwen Code must be on PATH; --qwen-bin overrides it)
-taskcraft-cli --model-config models.json agent run myproject --role developer --task 12 --once --workdir /path/to/repo
+taskcraft-cli --model-config models.json agent run myproject --role developer --task 12 --once --workdir . --approval-mode auto --reserve-microusd 25000
 ```
 
 - `--task <id>` targets a specific card. Otherwise the worker atomically takes eligible work via the session-bound assignment protocol. By default it respects owner assignments (`--require-owner` remains accepted). Use `--any-owner` to explicitly opt out.
 - `--once` stops after one task. Otherwise the runner works until idle, skipping cards already attempted in this run and new repeats it just spawned.
+- `--approval-mode auto` opts into the [Qwen Code classifier](https://qwenlm.github.io/qwen-code-docs/en/users/features/approval-mode/). The existing default is `yolo`, which automatically approves tools. Use an isolated working directory. The runner sends the multiline brief over stdin.
+- `--reserve-microusd N` covers **one Qwen Code invocation**, including its internal tool loop and any classifier requests. Each fallback needs a new reservation. Set a realistic upper bound and provider-side limits. An unknown bill blocks further launches in a limited project until reconciliation.
 - `--max-handoffs N` skips ordinary tasks with at least N transfers since completion, including transfers before restart. An explicit target at the limit fails before model execution. Inspect its history and decide how to continue.
 - `--handoff-to testing` places a successful task in the next role's queue with a structured report. Without a handoff, success completes the task. Use the verified workflow for mandatory independent checks.
 - Verified-workflow cards are skipped; use `task workflow` for them.

@@ -1,0 +1,684 @@
+//! Admission and settlement share the tasks.json transaction. A reservation
+//! survives an expired lease, a deleted task and a crashed model process.
+use super::*;
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub(crate) struct Budget {
+    limit_microusd: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    holds: Vec<Hold>,
+    // Releasing a never-started request must not let a delayed retry start it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    cancelled: Vec<Call>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+struct Call {
+    id: u64,
+    attempt: u64,
+    verified: bool,
+    event_id: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Hold {
+    #[serde(flatten)]
+    call: Call,
+    max_microusd: u64,
+}
+
+impl Budget {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.limit_microusd.is_none() && self.holds.is_empty() && self.cancelled.is_empty()
+    }
+
+    pub(super) fn reservations(&self) -> impl Iterator<Item = (u64, bool, u64, &str)> {
+        self.holds.iter().map(|h| {
+            (
+                h.call.id,
+                h.call.verified,
+                h.call.attempt,
+                h.call.event_id.as_str(),
+            )
+        })
+    }
+
+    fn pending(&self, call: &Call) -> bool {
+        self.holds.iter().any(|h| h.call == *call)
+    }
+
+    fn remove(&mut self, call: &Call) {
+        self.holds.retain(|h| h.call != *call);
+    }
+
+    // Explicit reservations also work without a limit. A concurrent direct
+    // Usage must leave room for each of their future receipts.
+    fn require_slot(&self, call: &Call, records: &[Usage]) -> Result<()> {
+        let outstanding = self
+            .holds
+            .iter()
+            .filter(|h| {
+                h.call.id == call.id
+                    && h.call.verified == call.verified
+                    && h.call.attempt == call.attempt
+                    && !records.iter().any(|r| r.event_id == h.call.event_id)
+            })
+            .count();
+        if records.len() + outstanding >= stats::MAX_EVENTS {
+            return Err(conflict("usage exceeds per-attempt limits"));
+        }
+        Ok(())
+    }
+}
+
+// Only Usage is money already spent. Never count the synthetic submission
+// that connects an ordinary attempt to an independent verified review.
+#[derive(Default)]
+struct Totals {
+    known: u64,
+    priced: usize,
+    reserved: u64,
+    unknown: usize,
+    pending: usize,
+    unresolved: Vec<Value>,
+}
+
+impl Totals {
+    fn read(data: &TasksFile, details: bool) -> Self {
+        let mut totals = Self::default();
+        let mut pending = BTreeMap::new();
+        for hold in &data.work.budget.holds {
+            totals.reserved = totals.reserved.saturating_add(hold.max_microusd);
+            pending.insert(&hold.call, hold.max_microusd);
+        }
+        let mut count = |id, attempt, verified, records: &[Usage]| {
+            for event in records {
+                if let Some(cost) = event.cost_microusd {
+                    totals.priced += 1;
+                    totals.known = totals.known.saturating_add(cost);
+                } else {
+                    totals.unknown += 1;
+                    if !details && pending.is_empty() {
+                        continue;
+                    }
+                    let call = Call {
+                        id,
+                        attempt,
+                        verified,
+                        event_id: event.event_id.clone(),
+                    };
+                    let max = pending.remove(&call);
+                    if details {
+                        totals.unresolved.push(json!({
+                            "id": id, "attempt": attempt, "verified": verified, "event_id": event.event_id,
+                            "state": "unpriced", "max_microusd": max
+                        }));
+                    }
+                }
+            }
+        };
+        for (&id, history) in &data.work.assignments {
+            for a in history {
+                count(id, a.number, false, &a.usage);
+            }
+        }
+        for task in &data.tasks {
+            if let Some(flow) = &task.workflow {
+                for a in flow.attempts.iter().filter(|a| !a.from_team) {
+                    count(task.id, a.id, true, &a.usage);
+                }
+            }
+        }
+        totals.pending = pending.len();
+        if details {
+            for (call, max) in pending {
+                totals.unresolved.push(json!({
+                    "id": call.id, "attempt": call.attempt, "verified": call.verified,
+                    "event_id": call.event_id, "state": "pending", "max_microusd": max
+                }));
+            }
+        }
+        totals
+    }
+
+    fn remaining(&self, limit: u64) -> Option<u64> {
+        (self.unknown == 0).then(|| {
+            limit
+                .saturating_sub(self.known)
+                .saturating_sub(self.reserved)
+        })
+    }
+}
+
+fn report(data: &TasksFile, details: bool) -> Value {
+    let limit = data.work.budget.limit_microusd;
+    let totals = Totals::read(data, details);
+    let remaining = limit.and_then(|n| totals.remaining(n));
+    let mut view = json!({
+        "limit_microusd": limit,
+        "known_microusd": totals.known,
+        "priced_calls": totals.priced,
+        "reserved_microusd": totals.reserved,
+        "remaining_microusd": remaining,
+        "overrun_microusd": limit.map(|n| totals.known.saturating_sub(n)),
+        "unknown_calls": totals.unknown,
+        "pending_calls": totals.pending,
+        "blocked": limit.is_some() && remaining.unwrap_or_default() == 0,
+    });
+    if details {
+        view["unresolved"] = Value::Array(totals.unresolved);
+    }
+    view
+}
+
+pub(super) fn summary(data: &TasksFile) -> Value {
+    report(data, false)
+}
+
+// Called only after checking the current claim. A conflicting duplicate is
+// rejected by stats::record and the caller discards this transaction on error.
+pub(super) fn settle(
+    budget: &mut Budget,
+    id: u64,
+    verified: bool,
+    worker: &Worker,
+    records: &[Usage],
+    event: &Usage,
+) -> Result<()> {
+    if budget.is_empty() || records.iter().any(|r| r.event_id == event.event_id) {
+        return Ok(());
+    }
+    let call = Call {
+        id,
+        attempt: worker.attempt,
+        verified,
+        event_id: event.event_id.clone(),
+    };
+    if budget.cancelled.contains(&call) {
+        return Err(conflict("this call was cancelled before launch"));
+    }
+    if !budget.pending(&call) {
+        if budget.limit_microusd.is_some() {
+            return Err(conflict(
+                "project budget requires a reservation before usage",
+            ));
+        }
+        return budget.require_slot(&call, records);
+    }
+    if event.cost_microusd.is_some() {
+        budget.remove(&call);
+    }
+    Ok(())
+}
+
+impl Store {
+    pub fn team_budget(&self, project: &str) -> Result<Value> {
+        let data = self.load_tasks(&self.project_dir(project)?, project)?;
+        Ok(report(&data, true))
+    }
+
+    pub fn set_team_budget(&self, project: &str, limit_microusd: Option<u64>) -> Result<Value> {
+        let dir = self.project_dir(project)?;
+        let _lock = acquire_lock(&dir)?;
+        let mut data = self.load_tasks(&dir, project)?;
+        let budget = &mut data.work.budget;
+        if budget.limit_microusd != limit_microusd {
+            // Without a limit a running process may have no hold. Enabling
+            // mid-call would make its ordinary usage impossible to commit.
+            if budget.limit_microusd.is_none()
+                && data
+                    .tasks
+                    .iter()
+                    .any(|t| t.status == Status::InProgress && t.claimed_by.is_some())
+            {
+                return Err(conflict(
+                    "enable the project budget after active claims are released",
+                ));
+            }
+            if limit_microusd.is_none() && !budget.holds.is_empty() {
+                return Err(conflict(
+                    "reconcile outstanding reservations before disabling the budget",
+                ));
+            }
+            budget.limit_microusd = limit_microusd;
+            project_work::save(&dir, &mut data)?;
+        }
+        Ok(report(&data, true))
+    }
+
+    /// Human-only correction after consulting the provider. None is a positive
+    /// assertion that no process started. Never infer it from a timeout.
+    pub fn reconcile_budget(
+        &self,
+        project: &str,
+        id: u64,
+        attempt: u64,
+        verified: bool,
+        event_id: &str,
+        cost_microusd: Option<u64>,
+    ) -> Result<Value> {
+        stats::validate_event_id(event_id)?;
+        if cost_microusd.is_some_and(|n| n > stats::MAX_USAGE) {
+            return Err(conflict("usage exceeds per-attempt limits"));
+        }
+        let dir = self.project_dir(project)?;
+        let _lock = acquire_lock(&dir)?;
+        let mut data = self.load_tasks(&dir, project)?;
+        let call = Call {
+            id,
+            attempt,
+            verified,
+            event_id: event_id.into(),
+        };
+        let budget = &mut data.work.budget;
+        let records = if verified {
+            data.tasks
+                .iter_mut()
+                .find(|t| t.id == id)
+                .and_then(|t| t.workflow.as_mut())
+                .and_then(|flow| {
+                    flow.attempts
+                        .iter_mut()
+                        .find(|a| a.id == attempt && !a.from_team)
+                })
+                .map(|a| &mut a.usage)
+        } else {
+            data.work
+                .assignments
+                .get_mut(&id)
+                .and_then(|h| h.iter_mut().find(|a| a.number == attempt))
+                .map(|a| &mut a.usage)
+        }
+        .ok_or_else(|| conflict("budget attempt not found"))?;
+        let usage = records.iter_mut().find(|r| r.event_id == event_id);
+        match (usage, cost_microusd) {
+            (Some(r), Some(cost)) if r.cost_microusd == Some(cost) => {
+                return Ok(report(&data, true));
+            }
+            (Some(r), Some(cost)) if r.cost_microusd.is_none() => r.cost_microusd = Some(cost),
+            (Some(_), _) => {
+                return Err(conflict(
+                    "cannot cancel recorded usage or change a confirmed cost",
+                ));
+            }
+            (None, None) if budget.cancelled.contains(&call) => return Ok(report(&data, true)),
+            (None, _) if !budget.pending(&call) => return Err(conflict("no matching reservation")),
+            (None, None) => budget.cancelled.push(call.clone()),
+            (None, Some(cost)) => {
+                stats::record(
+                    records,
+                    Usage {
+                        event_id: event_id.into(),
+                        model: None,
+                        cost_microusd: Some(cost),
+                        failed: true,
+                        input_tokens: None,
+                        output_tokens: None,
+                        duration_ms: None,
+                    },
+                )?;
+            }
+        }
+        budget.remove(&call);
+        project_work::save(&dir, &mut data)?;
+        Ok(report(&data, true))
+    }
+
+    pub(crate) fn reserve(
+        &self,
+        project: &str,
+        worker: Worker,
+        id: u64,
+        event_id: String,
+        max_microusd: Option<u64>,
+    ) -> Result<Option<Receipt>> {
+        let dir = self.project_dir(project)?;
+        let _lock = acquire_lock(&dir)?;
+        let mut data = self.load_tasks(&dir, project)?;
+        let task = data
+            .tasks
+            .iter()
+            .find(|t| t.id == id)
+            .ok_or_else(|| StoreError::TaskNotFound(id, project.into()))?;
+        let verified = task.workflow.is_some();
+        let records = if let Some(flow) = &task.workflow {
+            self.validate_workflow_worker(&dir, project, task, &worker, &now())?;
+            &flow.attempts.last().expect("validated attempt").usage
+        } else {
+            self.check_source_writer(&dir, &data, task, Some(&worker))?;
+            &data.work.assignments[&id]
+                .last()
+                .expect("validated attempt")
+                .usage
+        };
+        stats::validate_event_id(&event_id)?;
+        let response = Some(receipt(task, worker.attempt));
+        let budget = &data.work.budget;
+        let call = Call {
+            id,
+            attempt: worker.attempt,
+            verified,
+            event_id,
+        };
+        if records.iter().any(|r| r.event_id == call.event_id)
+            || budget.pending(&call)
+            || budget.cancelled.contains(&call)
+        {
+            return Err(conflict("event id already used, reserved or cancelled"));
+        }
+        budget.require_slot(&call, records)?;
+        if budget.limit_microusd.is_none() && max_microusd.is_none() {
+            return Ok(response);
+        }
+        let max_microusd = max_microusd
+            .filter(|n| (1..=stats::MAX_USAGE).contains(n))
+            .ok_or_else(|| conflict("budget requires a positive, bounded max_microusd"))?;
+        if let Some(limit) = budget.limit_microusd {
+            let remaining = Totals::read(&data, false).remaining(limit).ok_or_else(|| {
+                conflict("project budget blocked by unpriced usage, reconcile first")
+            })?;
+            if max_microusd > remaining {
+                return Err(conflict("insufficient remaining project budget"));
+            }
+        }
+        data.work.budget.holds.push(Hold { call, max_microusd });
+        project_work::save(&dir, &mut data)?;
+        Ok(response)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn setup(limit: Option<u64>) -> (tempfile::TempDir, Store) {
+        let root = tempfile::tempdir().unwrap();
+        let s = Store::new(root.path());
+        s.project_create("p").unwrap();
+        s.agent_register(
+            "p",
+            "dev",
+            Some("private"),
+            vec!["developer".into()],
+            vec![],
+            None,
+        )
+        .unwrap();
+        for subject in ["one", "two"] {
+            s.task_create("p", subject, "", Some("pending"), None, None, None)
+                .unwrap();
+        }
+        if limit.is_some() {
+            s.set_team_budget("p", limit).unwrap();
+        }
+        take(&s, 1);
+        (root, s)
+    }
+
+    fn take(s: &Store, id: u64) {
+        let action = serde_json::from_value(json!({"operation":"take","id":id})).unwrap();
+        s.agent_work("p", "dev", "private", action)
+            .unwrap()
+            .unwrap();
+    }
+
+    fn worker(attempt: u64) -> Worker {
+        Worker {
+            agent: "dev".into(),
+            session: "private".into(),
+            attempt,
+        }
+    }
+
+    fn event(id: &str, cost: Option<u64>) -> Usage {
+        Usage {
+            event_id: id.into(),
+            model: None,
+            cost_microusd: cost,
+            duration_ms: Some(45),
+            failed: false,
+            input_tokens: Some(32),
+            output_tokens: None,
+        }
+    }
+
+    #[test]
+    fn turning_on_a_budget_respects_old_usage_and_does_not_cut_off_an_inflight_call() {
+        let (root, s) = setup(None);
+        s.reserve("p", worker(1), 1, "legacy".into(), None).unwrap();
+        assert!(s.set_team_budget("p", Some(90)).is_err());
+        s.usage("p", worker(1), 1, event("legacy", Some(50)))
+            .unwrap();
+        s.usage("p", worker(1), 1, event("free", None)).unwrap();
+        let dir = root.path().join("p");
+        let old = s.load_tasks(&dir, "p").unwrap();
+        assert!(json!(old.work).get("budget").is_none());
+        s.agent_work(
+            "p",
+            "dev",
+            "private",
+            WorkAction::Release {
+                id: 1,
+                attempt: 1,
+                reason: "done".into(),
+            },
+        )
+        .unwrap();
+        let v = s.set_team_budget("p", Some(90)).unwrap();
+        assert_eq!(v["blocked"], true);
+        assert_eq!(v["unresolved"][0]["event_id"], "free");
+        assert!(v["unresolved"][0]["max_microusd"].is_null());
+        let v = s
+            .reconcile_budget("p", 1, 1, false, "free", Some(0))
+            .unwrap();
+        assert_eq!(v["remaining_microusd"], 40);
+        s.set_team_budget("p", None).unwrap();
+        take(&s, 1);
+        s.usage("p", worker(2), 1, event("legacy", None)).unwrap();
+    }
+
+    #[test]
+    fn verified_and_ordinary_history_survive_deletion_without_double_counting() {
+        let (root, s) = setup(Some(100));
+        s.reserve("p", worker(1), 1, "x".into(), Some(20)).unwrap();
+        s.usage("p", worker(1), 1, event("x", Some(20))).unwrap();
+        s.task_workflow(
+            "p",
+            2,
+            WorkflowAction::Start {
+                expected: "ok".into(),
+            },
+        )
+        .unwrap();
+        s.task_claim_with_session("p", 2, "dev", false, None, Some("private"))
+            .unwrap();
+        s.reserve("p", worker(1), 2, "x".into(), Some(80)).unwrap();
+        s.usage("p", worker(1), 2, event("x", None)).unwrap();
+        assert!(s.reconcile_budget("p", 2, 1, false, "x", Some(12)).is_err());
+        let dir = root.path().join("p");
+        let mut data = s.load_tasks(&dir, "p").unwrap();
+        // Even if a synthetic submission carries a copy, its price is already in assignments.
+        let mut submitted = data.tasks[1].workflow.clone().unwrap();
+        submitted.attempts[0].from_team = true;
+        submitted.attempts[0].usage = vec![event("x", Some(20))];
+        data.tasks[0].workflow = Some(submitted);
+        for t in &mut data.tasks {
+            t.status = Status::Deleted;
+        }
+        project_work::save(&dir, &mut data).unwrap();
+        let view = s.team_budget("p").unwrap();
+        assert_eq!(view["known_microusd"], 20);
+        assert_eq!(view["unresolved"][0]["verified"], true);
+        assert!(!view.to_string().contains("private"));
+        assert!(s.reconcile_budget("p", 1, 1, true, "x", Some(20)).is_err());
+        let v = s.reconcile_budget("p", 2, 1, true, "x", Some(12)).unwrap();
+        assert_eq!(v["remaining_microusd"], 68);
+        assert_eq!(v["known_microusd"], 32);
+    }
+
+    #[test]
+    fn last_slot_is_reserved_even_if_direct_usage_is_allowed() {
+        let (root, s) = setup(None);
+        let dir = root.path().join("p");
+        let mut data = s.load_tasks(&dir, "p").unwrap();
+        data.work.assignments.get_mut(&1).unwrap()[0].usage = (1..stats::MAX_EVENTS)
+            .map(|i| event(&i.to_string(), Some(1)))
+            .collect();
+        project_work::save(&dir, &mut data).unwrap();
+        s.reserve("p", worker(1), 1, "x".into(), Some(70)).unwrap();
+        assert!(s.reserve("p", worker(1), 1, "y".into(), Some(1)).is_err());
+        assert!(s.usage("p", worker(1), 1, event("y", Some(1))).is_err());
+        s.usage("p", worker(1), 1, event("x", Some(42))).unwrap();
+        assert_eq!(s.team_budget("p").unwrap()["reserved_microusd"], 0);
+    }
+
+    #[test]
+    fn concurrent_writers_cannot_spend_the_same_remainder() {
+        let (root, s) = setup(Some(100));
+        take(&s, 2);
+        let gate = std::sync::Barrier::new(2);
+        let winner = std::thread::scope(|scope| {
+            let run = |id| {
+                let other = Store::new(root.path());
+                gate.wait();
+                other
+                    .reserve("p", worker(1), id, "same".into(), Some(70))
+                    .is_ok()
+            };
+            let first = scope.spawn(move || run(1));
+            let second = run(2);
+            let first = first.join().unwrap();
+            assert_ne!(first, second);
+            if first { 1 } else { 2 }
+        });
+        assert_eq!(s.team_budget("p").unwrap()["remaining_microusd"], 30);
+        assert!(
+            s.usage("p", worker(1), 3 - winner, event("same", Some(1)))
+                .is_err()
+        );
+        s.usage("p", worker(1), winner, event("same", Some(40)))
+            .unwrap();
+        s.reserve("p", worker(1), 3 - winner, "same".into(), Some(60))
+            .unwrap();
+        assert_eq!(s.team_budget("p").unwrap()["remaining_microusd"], 0);
+    }
+
+    #[test]
+    fn retries_do_not_relaunch_or_double_charge_even_on_overrun() {
+        let (_root, s) = setup(Some(100));
+        for bad in [None, Some(0), Some(101), Some(u64::MAX)] {
+            assert!(s.reserve("p", worker(1), 1, "x".into(), bad).is_err());
+        }
+        assert!(
+            s.reserve("p", worker(1), 1, "invalid id".into(), Some(10))
+                .is_err()
+        );
+        let reserve = || s.reserve("p", worker(1), 1, "x".into(), Some(20));
+        reserve().unwrap();
+        assert!(reserve().is_err());
+        assert!(s.set_team_budget("p", None).is_err());
+        assert!(
+            s.usage("p", worker(1), 1, event("x", Some(u64::MAX)))
+                .is_err()
+        );
+        assert_eq!(s.team_budget("p").unwrap()["reserved_microusd"], 20);
+        for _ in 0..2 {
+            s.usage("p", worker(1), 1, event("x", Some(105))).unwrap();
+        }
+        assert!(s.usage("p", worker(1), 1, event("x", Some(0))).is_err());
+        assert!(s.reconcile_budget("p", 1, 1, false, "x", Some(0)).is_err());
+        let v = s.team_budget("p").unwrap();
+        assert_eq!(v["known_microusd"], 105);
+        assert_eq!(v["overrun_microusd"], 5);
+        assert_eq!(v["blocked"], true);
+        assert_eq!(v["reserved_microusd"], 0);
+        s.set_team_budget("p", Some(200)).unwrap();
+        assert!(reserve().is_err());
+    }
+
+    #[test]
+    fn pending_second_call_is_not_a_complete_cost_or_token_total() {
+        let (_root, s) = setup(Some(100));
+        s.reserve("p", worker(1), 1, "a".into(), Some(30)).unwrap();
+        s.usage("p", worker(1), 1, event("a", Some(10))).unwrap();
+        s.reserve("p", worker(1), 1, "b".into(), Some(40)).unwrap();
+        let timeline = s.team_timeline("p", Some(1)).unwrap();
+        assert_eq!(timeline["totals"]["pending_calls"], 1);
+        assert_eq!(timeline["totals"]["cost_microusd"], 10);
+        assert!(timeline["totals"]["fully_reported"]["cost_microusd"].is_null());
+        assert!(timeline["agents"][0]["fully_reported"]["input_tokens"].is_null());
+        s.usage("p", worker(1), 1, event("b", Some(0))).unwrap();
+        let report = s.team_stats("p").unwrap();
+        assert_eq!(report["totals"]["pending_calls"], 0);
+        assert_eq!(report["budget"]["priced_calls"], 2);
+        assert_eq!(report["totals"]["fully_reported"]["cost_microusd"], 10);
+    }
+
+    #[test]
+    fn unpriced_usage_blocks_admission_until_reconciled_without_erasing_tokens() {
+        let (_root, s) = setup(Some(100));
+        s.reserve("p", worker(1), 1, "a".into(), Some(30)).unwrap();
+        s.usage("p", worker(1), 1, event("a", None)).unwrap();
+        let view = s.team_budget("p").unwrap();
+        assert_eq!(view["unknown_calls"], 1);
+        assert!(view["remaining_microusd"].is_null());
+        assert_eq!(view["reserved_microusd"], 30);
+        assert_eq!(
+            view["unresolved"],
+            json!([{"id":1,"attempt":1,"verified":false,
+            "event_id":"a","state":"unpriced","max_microusd":30}])
+        );
+        assert!(s.reserve("p", worker(1), 1, "b".into(), Some(1)).is_err());
+        assert!(s.reconcile_budget("p", 1, 1, false, "a", None).is_err());
+        for _ in 0..2 {
+            let v = s.reconcile_budget("p", 1, 1, false, "a", Some(0)).unwrap();
+            assert_eq!(v["remaining_microusd"], 100);
+        }
+        let stats = &s.team_stats("p").unwrap()["totals"];
+        assert_eq!(stats["input_tokens"], 32);
+        assert_eq!(stats["cost_microusd"], 0);
+    }
+
+    #[test]
+    fn lost_attempt_stays_reserved_and_recovery_is_scoped_to_the_old_call() {
+        let (root, s) = setup(Some(100));
+        let bad = Worker {
+            session: "other".into(),
+            ..worker(1)
+        };
+        assert!(s.reserve("p", bad, 1, "a".into(), Some(100)).is_err());
+        s.reserve("p", worker(1), 1, "a".into(), Some(100)).unwrap();
+        let dir = root.path().join("p");
+        let mut data = s.load_tasks(&dir, "p").unwrap();
+        data.tasks[0].lease_until = Some("2001-01-01T00:00:00Z".into());
+        project_work::save(&dir, &mut data).unwrap();
+        let s = Store::new(root.path());
+        take(&s, 1);
+        for attempt in [1, 2] {
+            assert!(
+                s.usage("p", worker(attempt), 1, event("a", Some(1)))
+                    .is_err()
+            );
+            assert!(
+                s.reserve("p", worker(attempt), 1, "b".into(), Some(1))
+                    .is_err()
+            );
+        }
+        assert!(s.reconcile_budget("p", 1, 2, false, "a", Some(1)).is_err());
+        for _ in 0..2 {
+            let v = s.reconcile_budget("p", 1, 1, false, "a", Some(40)).unwrap();
+            assert_eq!(v["remaining_microusd"], 60);
+        }
+        s.reserve("p", worker(2), 1, "a".into(), Some(60)).unwrap();
+        for _ in 0..2 {
+            let v = s.reconcile_budget("p", 1, 2, false, "a", None).unwrap();
+            assert_eq!(v["remaining_microusd"], 60);
+        }
+        assert!(s.reserve("p", worker(2), 1, "a".into(), Some(60)).is_err());
+        assert!(s.usage("p", worker(2), 1, event("a", Some(60))).is_err());
+        assert!(
+            s.reserve("p", worker(1), 1, "fresh".into(), Some(1))
+                .is_err()
+        );
+    }
+}

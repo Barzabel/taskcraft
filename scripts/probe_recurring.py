@@ -33,7 +33,7 @@ from pathlib import Path
 DEFAULT_EXE = str(
     Path(__file__).resolve().parent.parent / "target" / "release" / "taskcraft-cli.exe"
 )
-EXPECTED_TOOLS = 30
+EXPECTED_TOOLS = 31
 WEEKLY = {"interval_days": 7, "anchor": "completion"}
 
 results: list[tuple[bool, str]] = []

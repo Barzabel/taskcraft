@@ -37,7 +37,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_EXE = str(ROOT / "target" / "release" / "taskcraft-cli.exe")
-EXPECTED_TOOLS = 30
+EXPECTED_TOOLS = 31
 REVIEW_ERROR = "task #1 must be in review (current status: in_progress)"
 REQUEST_ERROR = "task #1 must be in progress (current status: pending)"
 

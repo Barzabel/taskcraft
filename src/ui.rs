@@ -994,33 +994,33 @@ fn route(req: &Request, store: &Store) -> Vec<u8> {
         else {
             return json_response(400, &error_body("invalid brief_chars"));
         };
-        let stats = query_param(&req.query, "stats");
-        let timeline = query_param(&req.query, "timeline");
-        return match query_param(&req.query, "project") {
-            Some(project)
-                if timeline.as_deref() == Some("1") && stats.is_none() && brief_chars.is_none() =>
-            {
-                process_json(store.team_timeline(&project, id))
+        let Some(project) = query_param(&req.query, "project") else {
+            return json_response(400, &error_body("missing query parameter: project"));
+        };
+        let mut mode = None;
+        for field in ["stats", "timeline", "critical_path", "budget"] {
+            if let Some(flag) = query_param(&req.query, field) {
+                if flag != "1"
+                    || mode.is_some()
+                    || brief_chars.is_some()
+                    || (id.is_some() && matches!(field, "stats" | "budget"))
+                {
+                    return json_response(400, &error_body("invalid combination of team views"));
+                }
+                mode = Some(field);
             }
-            Some(_) if timeline.is_some() => json_response(
-                400,
-                &error_body("use timeline=1 without stats or brief_chars"),
-            ),
-            Some(project)
-                if stats.as_deref() == Some("1") && id.is_none() && brief_chars.is_none() =>
-            {
-                process_json(store.team_stats(&project))
-            }
-            Some(_) if stats.is_some() => {
-                json_response(400, &error_body("use stats=1 without id or brief_chars"))
-            }
-            Some(project) => process_json(store.team_view(&project, id, brief_chars)),
-            None => json_response(400, &error_body("missing query parameter: project")),
+        }
+        return match mode {
+            Some("timeline") => process_json(store.team_timeline(&project, id)),
+            Some("critical_path") => process_json(store.critical_path(&project, id)),
+            Some("stats") => process_json(store.team_stats(&project)),
+            Some("budget") => process_json(store.team_budget(&project)),
+            _ => process_json(store.team_view(&project, id, brief_chars)),
         };
     }
     if matches!(
         req.path.as_str(),
-        "/api/search" | "/api/context" | "/api/sources" | "/api/source-preview"
+        "/api/search" | "/api/context" | "/api/sources" | "/api/source-preview" | "/api/conflicts"
     ) {
         return knowledge_response(req, store);
     }
@@ -1130,7 +1130,7 @@ fn knowledge_response(req: &Request, store: &Store) -> Vec<u8> {
     process_json((|| {
         if matches!(
             req.path.as_str(),
-            "/api/context" | "/api/sources" | "/api/source-preview"
+            "/api/context" | "/api/sources" | "/api/source-preview" | "/api/conflicts"
         ) {
             let id = param("id")
                 .and_then(|n| n.parse().ok())
@@ -1163,6 +1163,9 @@ fn knowledge_response(req: &Request, store: &Store) -> Vec<u8> {
                 .transpose()
                 .map_err(|_| StoreError::InvalidQuery("invalid include".into()))?
                 .unwrap_or_default();
+            if req.path == "/api/conflicts" {
+                return store.task_conflicts(&project, id, &include, number("limit")?);
+            }
             let brief = store.focused_context(
                 &project,
                 id,
@@ -1290,7 +1293,22 @@ mod tests {
         assert_eq!(timeline.2["entries"], serde_json::json!([]));
         assert_eq!(timeline.2["id"], 1);
         assert_eq!(get("/api/team", "project=p&timeline=1&id=999").0, 404);
+        assert_eq!(
+            get("/api/team", "project=p&critical_path=1&id=1").2["id"],
+            1
+        );
+        assert_eq!(get("/api/team", "project=p&critical_path=1&id=999").0, 404);
+        assert_eq!(get("/api/team", "project=p&budget=1").2["pending_calls"], 0);
+        assert_eq!(
+            get("/api/conflicts", "project=p&id=1").2["human_review"],
+            true
+        );
+        assert_eq!(get("/api/conflicts", "project=p&id=1&limit=0").0, 400);
+        assert_eq!(get("/api/conflicts", "project=p&id=1&include=bad").0, 400);
         for invalid in [
+            "project=p&critical_path=1&budget=1",
+            "project=p&critical_path=1&timeline=1",
+            "project=p&budget=1&id=1",
             "project=p&timeline=0",
             "project=p&timeline=1&stats=1",
             "project=p&timeline=1&brief_chars=500",
