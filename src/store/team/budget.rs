@@ -358,6 +358,11 @@ impl Store {
                 .expect("validated attempt")
                 .usage
         };
+        // Admission also gates runner launches without a ceiling. Settlement
+        // for a call already in flight must remain available after a reopen.
+        if !blockers_done(&data.tasks, task) {
+            return Err(conflict("task dependencies have reopened"));
+        }
         stats::validate_event_id(&event_id)?;
         let response = Some(receipt(task, worker.attempt));
         let budget = &data.work.budget;
@@ -462,6 +467,72 @@ mod tests {
             cost_microusd,
             tokens: Some((input, output)),
         })
+    }
+
+    #[test]
+    fn reopened_dependencies_gate_new_calls_but_allow_settlement() {
+        for (verified, limit) in [(false, Some(100)), (true, Some(100)), (false, None)] {
+            let (root, s) = setup(limit);
+            let dependency = |status| {
+                s.task_update("p", 2, None, None, None, Some(status), None, None, None)
+                    .unwrap();
+            };
+            dependency("completed");
+            let id = s
+                .task_create(
+                    "p",
+                    "dependent",
+                    "",
+                    Some("pending"),
+                    None,
+                    None,
+                    Some(vec![2]),
+                )
+                .unwrap()
+                .task
+                .id;
+            if verified {
+                s.task_workflow(
+                    "p",
+                    id,
+                    WorkflowAction::Start {
+                        expected: "ok".into(),
+                    },
+                )
+                .unwrap();
+                s.task_claim_with_session("p", id, "dev", false, None, Some("private"))
+                    .unwrap();
+            } else {
+                take(&s, id);
+            }
+            s.reserve("p", worker(1), id, "prior".into(), Some(20))
+                .unwrap();
+            dependency("pending");
+            let next = |worker| s.reserve("p", worker, id, "next".into(), limit.map(|_| 10));
+            let bytes = || fs::read(root.path().join("p/tasks.json")).unwrap();
+            let before = bytes();
+            let reason = "task dependencies have reopened";
+            assert!(next(worker(1)).unwrap_err().to_string().contains(reason));
+            let stale = Worker {
+                session: "wrong".into(),
+                ..worker(1)
+            };
+            assert!(!next(stale).unwrap_err().to_string().contains(reason));
+            assert_eq!(before, bytes());
+
+            s.usage("p", worker(1), id, event("prior", None)).unwrap();
+            let budget = s
+                .reconcile_budget("p", id, 1, verified, "prior", pair(7, 32, 8))
+                .unwrap();
+            assert_eq!(budget["known_microusd"], 7);
+            assert_eq!(budget["reserved_microusd"], 0);
+            dependency("completed");
+            next(worker(1)).unwrap();
+            assert_eq!(
+                s.team_budget("p").unwrap()["reserved_microusd"],
+                if limit.is_some() { 10 } else { 0 }
+            );
+        }
     }
 
     #[test]

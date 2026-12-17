@@ -1071,6 +1071,68 @@ impl RunTotals {
     }
 }
 
+fn deliver_report(
+    run: &Run<'_>,
+    session_id: &str,
+    task: &Receipt,
+    result: &str,
+) -> anyhow::Result<()> {
+    let Run {
+        store, opts, trace, ..
+    } = *run;
+    let (id, attempt) = (task.id, task.attempt);
+    let action = if let Some(expected) = &opts.verify_output {
+        WorkAction::Submit {
+            id,
+            attempt,
+            summary: result.to_owned(),
+            expected: expected.clone(),
+        }
+    } else if let Some(to) = &opts.handoff_to {
+        WorkAction::Handoff {
+            id,
+            attempt,
+            to: to.clone(),
+            summary: result.to_owned(),
+        }
+    } else {
+        WorkAction::Finish {
+            id,
+            attempt,
+            result: result.to_owned(),
+        }
+    };
+    let write = |action| store.agent_work(&opts.project, &opts.agent_id, session_id, action);
+    if let Err(error) = write(action) {
+        // A valid response can arrive after a dependency reopens, or before
+        // the developer has a clean checkout. Keep the existing claim for
+        // recovery. Never retry an ambiguous I/O failure or bypass fencing.
+        if matches!(error, crate::store::StoreError::Workflow(_)) {
+            let saved = write(WorkAction::Checkpoint {
+                id,
+                attempt,
+                note: format!("Unaccepted model report. Review before submitting.\n{result}"),
+            })
+            .is_ok();
+            let event = if saved {
+                eprintln!("task #{id} attempt {attempt}: unaccepted report saved as a checkpoint");
+                "report_checkpointed"
+            } else {
+                eprintln!(
+                    "warning: task #{id} attempt {attempt} could not save the unaccepted report"
+                );
+                "report_checkpoint_failed"
+            };
+            trace.emit(
+                event,
+                serde_json::json!({"task_id": id, "work_attempt": attempt}),
+            );
+        }
+        return Err(error.into());
+    }
+    Ok(())
+}
+
 fn process_task(
     run: &Run<'_>,
     session_id: &str,
@@ -1219,29 +1281,8 @@ fn process_task(
                     }),
                 );
                 let result = format_result(&report, model, &attempts);
-                let action = if let Some(expected) = &opts.verify_output {
-                    WorkAction::Submit {
-                        id: task_id,
-                        attempt: task.attempt,
-                        summary: result,
-                        expected: expected.clone(),
-                    }
-                } else if let Some(to) = &opts.handoff_to {
-                    WorkAction::Handoff {
-                        id: task_id,
-                        attempt: task.attempt,
-                        to: to.clone(),
-                        summary: result,
-                    }
-                } else {
-                    WorkAction::Finish {
-                        id: task_id,
-                        attempt: task.attempt,
-                        result,
-                    }
-                };
                 heartbeat.stop();
-                store.agent_work(&opts.project, &opts.agent_id, session_id, action)?;
+                deliver_report(run, session_id, task, &result)?;
                 let (event, verb) = if opts.handoff_to.is_some() || opts.verify_output.is_some() {
                     totals.handed_off += 1;
                     ("task_handed_off", "handed off")
@@ -2005,6 +2046,65 @@ print(json.dumps([{"type": "result", "subtype": "success", "is_error": False,
             Status::Pending
         );
         assert!(!dir.path().join("p").join("agents.json").exists());
+    }
+
+    #[test]
+    fn refused_submission_checkpoints_the_report_only_for_the_current_attempt() {
+        let (dir, store) = test_store();
+        let id = create_task(&store, Some("development")).task.id;
+        let config = make_config(dir.path(), &["m1"], vec![]);
+        let plan = ModelConfig::load(&config)
+            .unwrap()
+            .plan("developer")
+            .unwrap();
+        let mut opts = make_opts(dir.path(), "unused".into(), id);
+        opts.verify_output = Some("OK".into());
+        let trace = Trace::create(&dir.path().join("trace"), "test").unwrap();
+        let run = Run {
+            store: &store,
+            data_dir: dir.path(),
+            opts: &opts,
+            plan: &plan,
+            trace: &trace,
+        };
+        let reg = store
+            .agent_register("p", "dev", None, vec!["developer".into()], vec![], None)
+            .unwrap();
+        store.remember_local("p", &reg).unwrap();
+        let worker = &reg.session_id;
+        let claimed = store
+            .agent_work(
+                "p",
+                "dev",
+                worker,
+                WorkAction::Take {
+                    id: Some(id),
+                    any_owner: false,
+                    lease_ttl: None,
+                    context_chars: None,
+                    max_handoffs: None,
+                },
+            )
+            .unwrap()
+            .unwrap();
+        // The expected checkout is no longer bound when the answer arrives.
+        let error = deliver_report(&run, worker, &claimed, "unique draft").unwrap_err();
+        assert!(error.to_string().contains("clean checkout"));
+        let task = store.task_get("p", id).unwrap().task;
+        assert_eq!(task.status, Status::InProgress);
+        assert!(task.workflow.is_none() && task.result.is_empty() && !task.human_accepted);
+        let resumed = store
+            .resume_attempt("p", "dev", id, claimed.attempt, Some("developer"), None)
+            .unwrap();
+        assert!(resumed.context.unwrap().text.contains("unique draft"));
+        let bytes = || std::fs::read(dir.path().join("p/tasks.json")).unwrap();
+        let before = bytes();
+        assert!(deliver_report(&run, worker, &claimed, "stale draft").is_err());
+        assert_eq!(bytes(), before);
+        let log = trace_text(dir.path());
+        assert_eq!(log.matches("report_checkpointed").count(), 1);
+        assert_eq!(log.matches("report_checkpoint_failed").count(), 1);
+        assert!(!log.contains("draft"));
     }
 
     #[test]

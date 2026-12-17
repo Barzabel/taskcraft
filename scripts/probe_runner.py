@@ -95,6 +95,14 @@ def fake_qwen(root):
         "sys.stdin.buffer.read()\n"
         "cfg = Path(sys.argv[sys.argv.index('--mcp-config') + 1])\n"
         "Path('capture').write_bytes(cfg.read_bytes())\n"
+        "if Path('reopen').exists():\n"
+        "    import json, subprocess\n"
+        "    with Path('launches').open('a') as log: print(os.environ['TASKCRAFT_ATTEMPT'], file=log)\n"
+        "    if os.environ['TASKCRAFT_ATTEMPT'] == '1':\n"
+        "        subprocess.run(json.loads(Path('reopen').read_text()), check=True, stdout=subprocess.DEVNULL)\n"
+        "        if Path('priced-error').exists():\n"
+        "            print(Path('priced-error').read_text())\n"
+        "            sys.exit(0)\n"
         "if Path('no-receipt').exists(): sys.exit('client stopped before receipt')\n"
         "if Path('deny-comment').exists():\n"
         "    Path(Path('deny-comment').read_text(encoding='utf8')).mkdir(parents=True, exist_ok=True)\n"
@@ -301,6 +309,83 @@ def probe_handoff_notification(exe, root):
         print("BOUNDARY OK: fallback and handoff despite two failed notifications")
 
 
+def probe_reopened(exe, root, mode):
+    """A concurrent writer reopens A after the first paid call for B starts."""
+    root.mkdir()
+    data = root / "data"
+    cmd = [str(exe), "--data-dir", str(data)]
+    update = [*cmd, "task", "update", PROJECT, "1", "--status"]
+    (root / "reopen").write_text(json.dumps([*update, "pending"]))
+    report = dict(outcome="done", summary="Unique offline result", checks=["Checked totals"], risks=["Rounding risk"])
+    reply = dict(type="result", total_cost_usd=0.000007)
+    (root / "reply").write_text(json.dumps(dict(reply, structured_result=report)))
+    if mode == "fallback":
+        (root / "priced-error").write_text(json.dumps(dict(reply, is_error=True, result="HTTP 429 rate limit")))
+
+    def cli(*args):
+        return subprocess.check_output(args, timeout=15)
+
+    with connected(exe, data) as admin:
+        admin.call_tool("project_create", {"name": PROJECT})
+        create(admin, "A")
+        cli(*update, "completed")
+        admin.call_tool("task_create", dict(P, subject="B", status="pending", work_type="development", blocked_by=[1]))
+        cli(*cmd, "agent", "budget", PROJECT, "--limit-microusd", "200")
+        args = [*cmd, "--model-config", offline_config(root, ["first", "second"]),
+                "agent", "run", PROJECT, "--role", "developer", "--agent-id", "runner", "--once",
+                "--task", "2", "--workdir", root, "--qwen-bin", fake_qwen(root),
+                "--strict-report", "--reserve-microusd", "100"]
+        if mode == "handoff":
+            args.extend(["--handoff-to", "testing"])
+        proc = subprocess.run(args, capture_output=True, timeout=30)
+        trace, = (data / PROJECT / "runs").glob("*.jsonl")
+        raw = trace.read_text(encoding="utf8")
+        events = [json.loads(row) for row in raw.splitlines()]
+        card = dict(P, id=2)
+        task = admin.call_tool("task_get", card)
+        budget = admin.call_tool("team_status", dict(P, budget=True))
+        history = admin.call_tool("team_status", card)["attempts"]
+        resume = [*cmd, "agent", "resume", PROJECT, "--agent", "runner", "--id", "2"]
+        assert proc.returncode == 1 and b"task dependencies have reopened" in proc.stderr, proc.stderr
+        assert admin.call_tool("task_get", dict(P, id=1))["status"] == "pending"
+        assert (root / "launches").read_text().splitlines() == ["1"], mode
+        assert len(history) == 1 and history[0]["calls"] == 1
+        assert budget["priced_calls"] == 1 and budget["known_microusd"] == 7
+        assert budget["remaining_microusd"] == 193 and not budget["unresolved"]
+        assert budget["reserved_microusd"] == budget["pending_calls"] == budget["unknown_calls"] == 0
+        assert events[-1]["event"] == "run_finished" and not events[-1]["ok"]
+        assert not events[-1]["completed"] and not events[-1]["handed_off"]
+        checkpoints = [e for e in events if e["event"] == "report_checkpointed"]
+        if mode == "fallback":
+            assert task["status"] == "pending" and not task.get("claimed_by")
+            assert history[0]["state"] == "released" and events[-1]["released"] == 1
+            assert not admin.call_tool("agent_list", P) and not checkpoints
+            assert [e["outcome"] for e in events if e["event"] == "attempt_finished"] == ["error"]
+        else:
+            assert task["status"] == "in_progress" and task["claimed_by"] == "runner"
+            assert task["work_type"] == "development" and history[0]["state"] == "working"
+            assert len(checkpoints) == 1 and checkpoints[0]["task_id"] == 2, mode
+            note, = history[0]["notes"]
+            assert note.startswith("Unaccepted model report")
+            for value in (report["summary"], *report["checks"], *report["risks"]):
+                assert value in note and value not in raw
+            preview = json.loads(cli(*resume))["work"][0]
+            assert not preview["can_resume"] and report["summary"] in preview["last_note"]
+            cli(*update, "completed")
+            assert json.loads(cli(*resume))["work"][0]["can_resume"]
+            work = [*cmd, "agent", "work", PROJECT, "--agent", "runner", "--local"]
+            action = ["handoff", "--to", "testing", "--summary"] if mode == "handoff" else ["finish", "--result"]
+            cli(*work, *action, "Reviewed: " + note, "--id", "2", "--attempt", "1")
+            final = admin.call_tool("task_get", card)
+            assert not final.get("claimed_by")
+            assert final["status"] == ("completed" if mode == "done" else "pending")
+            if mode == "handoff":
+                assert final["work_type"] == "testing"
+            assert admin.call_tool("team_status", dict(P, budget=True)) == budget
+            assert (root / "launches").read_text().splitlines() == ["1"]
+        print(f"REOPEN OK: {mode}, one invocation, 7 micro-USD")
+
+
 def probe_resume(exe, root, data, admin):
     """A new runner resumes a short assignment with longer CLI defaults."""
     task = create(admin, "Resume through fallback")["id"]
@@ -374,5 +459,7 @@ if __name__ == "__main__":
             for case in ("missing", "unpriced", "done", "blocked"):
                 probe_boundary(exe, root / case, case)
             probe_handoff_notification(exe, root / "handoff")
+            for mode in ("done", "handoff", "fallback"):
+                probe_reopened(exe, root / ("reopen-" + mode), mode)
             if args.real_expiry:
                 probe_resume(exe, root, data, admin)
