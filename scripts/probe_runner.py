@@ -95,6 +95,11 @@ def fake_qwen(root):
         "sys.stdin.buffer.read()\n"
         "cfg = Path(sys.argv[sys.argv.index('--mcp-config') + 1])\n"
         "Path('capture').write_bytes(cfg.read_bytes())\n"
+        "if Path('no-receipt').exists(): sys.exit('client stopped before receipt')\n"
+        "if Path('deny-comment').exists():\n"
+        "    Path(Path('deny-comment').read_text(encoding='utf8')).mkdir(parents=True, exist_ok=True)\n"
+        "if Path('busy').exists() and os.environ['TASKCRAFT_ATTEMPT'] == '1':\n"
+        "    sys.exit('HTTP 429 rate limit')\n"
         "if Path('slow').exists():\n"
         "    if os.environ['TASKCRAFT_ATTEMPT'] == '1':\n"
         "        Path('started').touch()\n"
@@ -179,6 +184,123 @@ def probe_exit(exe, root, data, admin):
     print(f"PROBE OK: {len(cases)} offline reports + failed registration, exit codes, traces and cleanup")
 
 
+def probe_boundary(exe, root, case):
+    """Isolate each budget and corrupt only the disposable task's comment path."""
+    root.mkdir()
+    data = root / "data"
+    runs = data / PROJECT / "runs"
+    launcher = fake_qwen(root)
+    cfg = offline_config(root, ["offline"])
+    cmd = [exe, "--data-dir", data, "--model-config", cfg, "agent"]
+    capture = root / "capture"
+
+    def run(binary, outcome, calls, number=1):
+        capture.unlink(missing_ok=True)
+        before = set(runs.glob("*.jsonl"))
+        proc = subprocess.run([*cmd, "run", PROJECT, "--role", "developer", "--agent-id", "runner",
+                               "--once", "--task", "1", "--workdir", root, "--qwen-bin", binary,
+                               "--strict-report", "--reserve-microusd", "100"],
+                              capture_output=True, timeout=30)
+        trace, = set(runs.glob("*.jsonl")) - before
+        events = [json.loads(row) for row in trace.read_text(encoding="utf8").splitlines()]
+        card = admin.call_tool("task_get", dict(P, id=1))
+        attempts = admin.call_tool("team_status", dict(P, id=1))["attempts"]
+        budget = admin.call_tool("team_status", dict(P, budget=True))
+        agents = admin.call_tool("agent_list", P)
+        last = events[-1]
+        done = outcome == "done"
+        denied_budget = outcome is None
+        assert proc.returncode == (0 if done else 1), (case, proc.returncode, proc.stderr)
+        assert capture.exists() == bool(calls), (case, number)
+        assert card["status"] == ("completed" if done else "pending") and not card.get("claimed_by")
+        assert not agents, case
+        assert len(attempts) == number and attempts[0]["attempt"] == number
+        assert attempts[0]["state"] == ("completed" if done else "released")
+        assert attempts[0]["calls"] == calls and attempts[0]["ended_at"], (case, attempts)
+        assert last["event"] == "run_finished" and last["strict_report"]
+        assert last["ok"] == done and last["loop_ok"] == (not denied_budget), last
+        assert last["completed"] == int(done) and last["released"] == int(not done)
+        assert last["blocked"] == int(outcome == "blocked")
+        final = [e for e in events if e["event"] in ("task_completed", "task_released")]
+        assert len(final) == 1 and final[0]["task_id"] == 1
+        assert final[0]["event"] == ("task_completed" if done else "task_released")
+        outcomes = [e["outcome"] for e in events if e["event"] == "attempt_finished"]
+        assert outcomes == ([] if denied_budget else [outcome]), (case, outcomes)
+        warnings = [e for e in events if e["event"] == "comment_failed"]
+        assert len(warnings) == int(comment)
+        if comment:
+            assert warnings[0]["task_id"] == 1
+            assert warnings[0]["action"] == ("task_completed" if done else "blocked")
+            assert set(warnings[0]) <= {"event", "ts", "run_id", "task_id", "action"}
+            assert b"could not append runner comment" in proc.stderr
+        assert budget["pending_calls"] == 0
+        if outcome in ("done", "blocked"):
+            assert budget["priced_calls"] == 1 and budget["known_microusd"] == 7
+            assert budget["remaining_microusd"] == 93 and not budget["blocked"]
+            assert not budget["unresolved"] and budget["reserved_microusd"] == 0
+        return attempts, budget
+
+    with connected(exe, data) as admin:
+        admin.call_tool("project_create", {"name": PROJECT})
+        create(admin, "Check runner boundary")
+        subprocess.run([*cmd, "budget", PROJECT, "--limit-microusd", "100"],
+                       check=True, capture_output=True, timeout=15)
+        comment = case in ("done", "blocked")
+        if comment:
+            (root / "deny-comment").write_text(str(data / PROJECT / "comments" / "1.json"), encoding="utf8")
+        if case == "unpriced":
+            (root / "no-receipt").touch()
+        report = {"outcome": case if comment else "done", "summary": "Offline report", "checks": [], "risks": []}
+        (root / "reply").write_text(json.dumps({"type": "result", "structured_result": report,
+                                               "total_cost_usd": 0.000007}))
+        if comment:
+            run(launcher, case, 1)
+        elif case == "missing":
+            attempts, budget = run(root / "missing.exe", "error", 0)
+            assert not budget["blocked"] and not budget["unresolved"]
+            assert budget["reserved_microusd"] == budget["unknown_calls"] == budget["priced_calls"] == 0
+            assert budget["remaining_microusd"] == 100
+            retry, _ = run(launcher, "done", 1, number=2)
+            assert retry[1:] == attempts
+        else:
+            attempts, budget = run(launcher, "error", 1)
+            assert budget["blocked"] and budget["unknown_calls"] == 1
+            assert budget["reserved_microusd"] == 100 and budget["remaining_microusd"] is None
+            (root / "no-receipt").unlink(missing_ok=True)
+            retry, unchanged = run(launcher, None, 0, number=2)
+            assert retry[1:] == attempts and unchanged == budget
+        print(f"BOUNDARY OK: {case}")
+
+
+def probe_handoff_notification(exe, root):
+    """A broken notification channel cannot strand the claim between two models."""
+    root.mkdir()
+    data = root / "data"
+    (root / "busy").touch()
+    (root / "deny-comment").write_text(str(data / PROJECT / "comments" / "1.json"), encoding="utf8")
+    (root / "reply").write_text(json.dumps({
+        "type": "result", "structured_result": {"outcome": "done", "summary": "Ready for QA"},
+    }))
+    with connected(exe, data) as admin:
+        admin.call_tool("project_create", {"name": PROJECT})
+        create(admin, "Fallback and handoff")
+        args = [exe, "--data-dir", data, "--model-config", offline_config(root, ["busy", "offline"]),
+                "agent", "run", PROJECT, "--role", "developer", "--agent-id", "runner",
+                "--task", "1", "--workdir", root, "--qwen-bin", fake_qwen(root),
+                "--strict-report", "--handoff-to", "testing"]
+        proc = subprocess.run(args, capture_output=True, timeout=30)
+        assert proc.returncode == 0, proc.stderr
+        task = admin.call_tool("task_get", dict(P, id=1))
+        assert task["work_type"] == "testing" and not task.get("claimed_by"), task
+        assert not admin.call_tool("agent_list", P)
+        trace, = (data / PROJECT / "runs").glob("*.jsonl")
+        events = [json.loads(row) for row in trace.read_text(encoding="utf8").splitlines()]
+        assert [e["outcome"] for e in events if e["event"] == "attempt_finished"] == ["error", "done"]
+        assert [e["action"] for e in events if e["event"] == "comment_failed"] == ["fallback", "task_handed_off"]
+        assert events[-1]["handed_off"] == 1 and events[-1]["released"] == 0 and events[-1]["ok"]
+        print("BOUNDARY OK: fallback and handoff despite two failed notifications")
+
+
 def probe_resume(exe, root, data, admin):
     """A new runner resumes a short assignment with longer CLI defaults."""
     task = create(admin, "Resume through fallback")["id"]
@@ -249,5 +371,8 @@ if __name__ == "__main__":
             admin.call_tool("project_create", {"name": PROJECT})
             probe_scope(exe, data, admin)
             probe_exit(exe, root, data, admin)
+            for case in ("missing", "unpriced", "done", "blocked"):
+                probe_boundary(exe, root / case, case)
+            probe_handoff_notification(exe, root / "handoff")
             if args.real_expiry:
                 probe_resume(exe, root, data, admin)

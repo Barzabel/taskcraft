@@ -147,6 +147,7 @@ enum AttemptOutcome {
         usage: Option<serde_json::Value>,
     },
     Failure {
+        started: bool,
         class: ErrorClass,
         message: String,
         usage: Option<serde_json::Value>,
@@ -698,6 +699,10 @@ fn provider_usage(result: &serde_json::Value) -> Option<serde_json::Value> {
     (!usage.is_empty()).then_some(serde_json::Value::Object(usage))
 }
 
+fn runner_event_id(index: usize) -> String {
+    format!("runner-{}", index + 1)
+}
+
 fn usage_event(
     index: usize,
     model: &str,
@@ -718,7 +723,7 @@ fn usage_event(
             .filter(|n| (0.0..=1_000_000.0).contains(n))
     };
     crate::store::team::Usage {
-        event_id: format!("runner-{}", index + 1),
+        event_id: runner_event_id(index),
         model: crate::store::team::valid_model(model).then(|| model.to_owned()),
         input_tokens: tokens("input_tokens").or_else(|| tokens("prompt_tokens")),
         output_tokens: tokens("output_tokens").or_else(|| tokens("completion_tokens")),
@@ -895,6 +900,7 @@ fn run_attempt(
     let mut command = build_qwen_command(opts, model, plan, temp.path(), attempt_index)?;
     // Admission, including retries, is serialized with other processes on the project lock.
     // An interrupted launch keeps its hold until the provider's outcome is reconciled.
+    let event_id = runner_event_id(attempt_index);
     store.reserve(
         &opts.project,
         crate::store::Worker {
@@ -903,15 +909,37 @@ fn run_attempt(
             attempt: task.attempt,
         },
         task.id,
-        format!("runner-{}", attempt_index + 1),
+        event_id.clone(),
         opts.reserve_microusd,
     )?;
     let output = match qwen_output(&mut command, &prompt) {
         Ok(output) => output,
-        Err(error) => {
+        Err(QwenIoError::Spawn(error)) => {
+            // A successful reserve without a requested ceiling creates no hold.
+            // The runner takes ordinary assignments only. Reconciliation checks
+            // the exact key under lock and never cancels recorded usage.
+            if opts.reserve_microusd.is_some() {
+                store.reconcile_budget(
+                    &opts.project,
+                    task.id,
+                    task.attempt,
+                    false,
+                    &event_id,
+                    None,
+                )?;
+            }
             return Ok(AttemptOutcome::Failure {
+                started: false,
                 class: ErrorClass::Transport,
                 message: format!("failed to start '{}': {error}", opts.qwen_bin.display()),
+                usage: None,
+            });
+        }
+        Err(QwenIoError::Started(error)) => {
+            return Ok(AttemptOutcome::Failure {
+                started: true,
+                class: ErrorClass::Transport,
+                message: format!("qwen I/O error after launch: {error}"),
                 usage: None,
             });
         }
@@ -942,6 +970,7 @@ fn run_attempt(
                 let class =
                     models::classify(output.status.code(), None, &format!("{message}\n{stderr}"));
                 return Ok(AttemptOutcome::Failure {
+                    started: true,
                     class,
                     message,
                     usage,
@@ -965,6 +994,7 @@ fn run_attempt(
             truncate(stdout.trim(), 2000)
         );
         return Ok(AttemptOutcome::Failure {
+            started: true,
             class,
             message,
             usage: None,
@@ -976,24 +1006,31 @@ fn run_attempt(
     })
 }
 
+#[derive(Debug)]
+enum QwenIoError {
+    Spawn(std::io::Error),
+    Started(std::io::Error),
+}
+
 // A Windows npm .cmd launcher can discard everything after the first newline.
 // Keep untrusted task text out of shell arguments on all platforms. Drain both
 // output streams while writing the brief, even when a prompt exceeds pipe capacity.
-fn qwen_output(command: &mut Command, prompt: &str) -> std::io::Result<std::process::Output> {
+fn qwen_output(command: &mut Command, prompt: &str) -> Result<std::process::Output, QwenIoError> {
     let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()?;
+        .spawn()
+        .map_err(QwenIoError::Spawn)?;
     let mut stdin = child.stdin.take().expect("piped stdin");
     std::thread::scope(|scope| {
         let writer = scope.spawn(move || stdin.write_all(prompt.as_bytes()));
-        let output = child.wait_with_output()?;
+        let output = child.wait_with_output().map_err(QwenIoError::Started)?;
         // Early argument/transport failures can close stdin before reading it.
         // Prefer the client's actual failure and any reported usage in that case.
         let sent = writer.join().expect("prompt writer");
         if output.status.success() {
-            sent?;
+            sent.map_err(QwenIoError::Started)?;
         }
         Ok(output)
     })
@@ -1049,6 +1086,20 @@ fn process_task(
         ..
     } = *run;
     let task_id = task.id;
+    // The assignment and its usage are authoritative. A separate notification
+    // must never undo a transition, mask a real error, or interrupt fallback.
+    let notify = |action: &str, text: &str| {
+        if store
+            .comment_add(&opts.project, task_id, &opts.agent_id, &opts.role, text)
+            .is_err()
+        {
+            eprintln!("warning: task #{task_id} could not append runner comment ({action})");
+            trace.emit(
+                "comment_failed",
+                serde_json::json!({"task_id": task_id, "action": action}),
+            );
+        }
+    };
     // A fallback changes the model but keeps the assignment. Renew through
     // setup, usage recording and retries, then stop before closing the claim.
     anyhow::ensure!(!interval.is_zero(), "no time left to renew this assignment");
@@ -1088,7 +1139,7 @@ fn process_task(
             Err(error) => {
                 let message = format!("runner error: {error}");
                 release(message.clone())?;
-                store.comment_add(&opts.project, task_id, &opts.agent_id, &opts.role, &message)?;
+                notify("runner_error", &message);
                 trace.emit(
                     "task_released",
                     serde_json::json!({"task_id": task_id, "reason": "runner_error"}),
@@ -1103,22 +1154,25 @@ fn process_task(
             }
         };
         let duration_ms = started.elapsed().as_millis() as u64;
-        let (usage, failed) = match &outcome {
-            AttemptOutcome::Success { usage, .. } => (usage, false),
+        let call = match &outcome {
+            AttemptOutcome::Failure { started: false, .. } => None,
+            AttemptOutcome::Success { usage, .. } => Some((usage, false)),
             AttemptOutcome::ProtocolError { usage, .. }
             | AttemptOutcome::Rejected { usage, .. }
-            | AttemptOutcome::Failure { usage, .. } => (usage, true),
+            | AttemptOutcome::Failure { usage, .. } => Some((usage, true)),
         };
-        store.agent_work(
-            &opts.project,
-            &opts.agent_id,
-            session_id,
-            WorkAction::Usage {
-                id: task_id,
-                attempt: task.attempt,
-                event: usage_event(index, &model.alias, usage.as_ref(), duration_ms, failed),
-            },
-        )?;
+        if let Some((usage, failed)) = call {
+            store.agent_work(
+                &opts.project,
+                &opts.agent_id,
+                session_id,
+                WorkAction::Usage {
+                    id: task_id,
+                    attempt: task.attempt,
+                    event: usage_event(index, &model.alias, usage.as_ref(), duration_ms, failed),
+                },
+            )?;
+        }
         match outcome {
             AttemptOutcome::ProtocolError { diagnostic, usage } => {
                 trace.emit(
@@ -1139,7 +1193,7 @@ fn process_task(
                     }),
                 );
                 eprintln!("task #{task_id} released: protocol_error ({diagnostic})");
-                store.comment_add(&opts.project, task_id, &opts.agent_id, &opts.role, &reason)?;
+                notify("protocol_error", &reason);
                 return Ok(());
             }
             AttemptOutcome::Success { report, usage } => {
@@ -1195,13 +1249,7 @@ fn process_task(
                     totals.completed += 1;
                     ("task_completed", "completed")
                 };
-                store.comment_add(
-                    &opts.project,
-                    task_id,
-                    &opts.agent_id,
-                    &opts.role,
-                    &format!("model '{}' {verb} the task", model.alias),
-                )?;
+                notify(event, &format!("model '{}' {verb} the task", model.alias));
                 trace.emit(
                     event,
                     serde_json::json!({
@@ -1245,7 +1293,7 @@ fn process_task(
                     RunOutcome::Failed => totals.failed += 1,
                     RunOutcome::Done => unreachable!("success cannot be rejected"),
                 }
-                store.comment_add(&opts.project, task_id, &opts.agent_id, &opts.role, &reason)?;
+                notify(&outcome, &reason);
                 trace.emit(
                     "task_released",
                     serde_json::json!({"task_id": task_id, "reason": outcome}),
@@ -1253,6 +1301,7 @@ fn process_task(
                 return Ok(());
             }
             AttemptOutcome::Failure {
+                started,
                 class,
                 message,
                 usage,
@@ -1275,6 +1324,7 @@ fn process_task(
                         "attempt": index + 1,
                         "alias": model.alias,
                         "outcome": "error",
+                        "started": started,
                         "error_class": class,
                         "duration_ms": duration_ms,
                         "usage": usage,
@@ -1282,16 +1332,13 @@ fn process_task(
                 );
                 if can_fallback {
                     let next = &plan.chain[index + 1];
-                    store.comment_add(
-                        &opts.project,
-                        task_id,
-                        &opts.agent_id,
-                        &opts.role,
+                    notify(
+                        "fallback",
                         &format!(
                             "model '{}' failed ({class}); falling back to '{}'",
                             model.alias, next.alias
                         ),
-                    )?;
+                    );
                     trace.emit(
                         "fallback",
                         serde_json::json!({
@@ -1309,7 +1356,7 @@ fn process_task(
                     truncate(&message, 800)
                 );
                 release(reason.clone())?;
-                store.comment_add(&opts.project, task_id, &opts.agent_id, &opts.role, &reason)?;
+                notify("model_error", &reason);
                 trace.emit(
                     "task_released",
                     serde_json::json!({"task_id": task_id, "reason": class}),
@@ -2112,6 +2159,79 @@ print(json.dumps([{"type": "result", "subtype": "success", "is_error": False,
             std::fs::read_to_string(dir.path().join("capture/brief-1.txt")).unwrap(),
             prompt
         );
+    }
+
+    #[test]
+    fn spawn_refusal_cancels_only_real_holds_for_each_fallback_without_usage() {
+        for (limit, reserve, strict) in [
+            (Some(10), Some(10), true),
+            (None, Some(10), false),
+            (None, None, true),
+        ] {
+            let (dir, store) = test_store();
+            let id = create_task(&store, None).task.id;
+            make_config(dir.path(), &["m1", "m2"], vec![ErrorClass::Transport]);
+            // A missing .cmd can still start a shell on Windows. Use a direct executable.
+            let mut opts = make_opts(dir.path(), dir.path().join("absent.exe"), id);
+            opts.strict_report = strict;
+            opts.reserve_microusd = reserve;
+            store.set_team_budget("p", limit).unwrap();
+            let result = run(store.clone(), dir.path(), opts);
+            assert_eq!(result.is_err(), strict, "{result:?}");
+            let summary = finished(dir.path());
+            assert_eq!(summary["loop_ok"], true);
+            assert_eq!(summary["released"], 1);
+            assert_eq!(summary["protocol_errors"], 0);
+            let trace = trace_text(dir.path());
+            assert_eq!(trace.matches("\"started\":false").count(), 2);
+            assert_eq!(trace.matches("\"event\":\"fallback\"").count(), 1);
+            let budget = store.team_budget("p").unwrap();
+            for field in [
+                "reserved_microusd",
+                "pending_calls",
+                "unknown_calls",
+                "priced_calls",
+            ] {
+                assert_eq!(budget[field], 0, "{field}");
+            }
+            assert_eq!(budget["blocked"], false);
+            assert_eq!(store.team_stats("p").unwrap()["totals"]["calls"], 0);
+            let task = store.task_get("p", id).unwrap().task;
+            assert!(task.claimed_by.is_none() && task.status == Status::Pending);
+            // A racing cancellation can replay only the exact cancelled keys.
+            for event_id in ["runner-1", "runner-2"] {
+                let replay = store.reconcile_budget("p", id, 1, false, event_id, None);
+                assert_eq!(replay.is_ok(), reserve.is_some());
+            }
+            assert!(
+                store
+                    .reconcile_budget("p", id, 1, false, "runner-3", None)
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn a_started_client_without_price_keeps_its_reservation() {
+        let (dir, store) = test_store();
+        let id = create_task(&store, None).task.id;
+        make_config(dir.path(), &["m1"], vec![]);
+        let mut opts = make_opts(dir.path(), write_fake_qwen(dir.path()), id);
+        opts.reserve_microusd = Some(10);
+        store.set_team_budget("p", Some(10)).unwrap();
+        write_mode(dir.path(), "fail-400");
+        run(store.clone(), dir.path(), opts).unwrap();
+        assert!(trace_text(dir.path()).contains("\"started\":true"));
+        let budget = store.team_budget("p").unwrap();
+        assert_eq!(budget["blocked"], true);
+        assert_eq!(budget["unknown_calls"], 1);
+        assert_eq!(budget["reserved_microusd"], 10);
+        assert!(
+            store
+                .reconcile_budget("p", id, 1, false, "runner-1", None)
+                .is_err()
+        );
+        assert_eq!(store.team_budget("p").unwrap(), budget);
     }
 
     #[test]
