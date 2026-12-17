@@ -87,6 +87,46 @@ def seed(dev, other, qa):
     return status
 
 
+def delivery_retry(exe, data):
+    """The sender tightens its reply depth limit after losing the original response."""
+    with connected(exe, data) as bob, connected(exe, data) as alice:
+        alice.call_tool("project_create", {"name": PROJECT})
+        for client, agent in ((alice, "alice"), (bob, "bob")):
+            register(client, agent, ["developer"])
+        create(alice, "Retry after losing the acknowledgement")
+        card = dict(P, id=1)
+        root = dict(card, author="alice", role="developer", recipient="bob",
+                    client_message_id="a1", text="Start")
+        assert alice.call_tool("task_comment_add", root)["id"] == 1
+        response = dict(card, author="bob", role="developer", recipient="alice",
+                        client_message_id="b1", reply_to=1, text="Received")
+        assert bob.call_tool("task_comment_add", response)["id"] == 2
+        final = dict(root, client_message_id="a2", reply_to=2, text="Ready", max_reply_depth=2)
+        alice.call_tool("task_comment_add", final)  # Discard the response.
+        first = bob.call_tool("task_comments_read", card)["comments"]
+        assert [m["id"] for m in first] == [1, 2, 3]
+        alice.proc.kill()
+        alice.proc.wait(timeout=5)
+        with connected(exe, data) as restarted:
+            retry = dict(final, max_reply_depth=1)
+            assert restarted.call_tool("task_comment_add", retry) == first[-1]
+            for change, error in [(dict(client_message_id="a3"), "reply depth limit"),
+                                  (dict(reply_to=1), "different comment")]:
+                result = restarted.call_tool_raw("task_comment_add", dict(retry, **change))
+                assert result["isError"] and error in result["content"][0]["text"], result
+        mail = worker("bob")
+        messages = bob.call_tool("agent_inbox", mail)
+        assert [m["comment_id"] for m in messages["items"]] == [1, 3]
+        acks = [dict(task_id=1, comment_id=n) for n in (1, 3)]
+        assert bob.call_tool_raw("agent_inbox", dict(mail, ack=acks[1:]))["isError"]
+        assert bob.call_tool("agent_inbox", mail) == messages
+        assert bob.call_tool("agent_inbox", dict(mail, ack=acks))["unread"] == 0
+        assert not bob.call_tool("agent_inbox", mail)["items"]
+        assert bob.call_tool("task_comments_read", card)["comments"] == first
+        print("DELIVERY OK: same key -> 3, new key over depth rejected, changed parent rejected, "
+              "inbox [1, 3] -> [1, 3] -> [], history unchanged")
+
+
 def probe(exe, root, board=None):
     def cli(*args):
         return json.loads(subprocess.check_output([exe, "--data-dir", root, *args]))
@@ -249,4 +289,5 @@ if __name__ == "__main__":
         os.environ["TASKCRAFT_LOCAL_DIR"] = str(base / "local")
         probe(args.exe.resolve(), base / "team", args.board)
         if args.board is None:
+            delivery_retry(args.exe.resolve(), base / "delivery")
             compare(args.exe.resolve(), (args.baseline or args.exe).resolve(), base)
