@@ -1930,9 +1930,9 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
                 if worker.session == "@local" {
                     worker.session = store.local_registration(project, &worker.agent)?.session_id;
                 }
-                store.check_candidate(project, id, &worker, &revision)?;
+                let candidate = store.check_candidate(project, id, &worker, &revision)?;
                 let mut check = std::process::Command::new(&command[0]);
-                if let Some(root) = store.checkout_root(project)? {
+                if let Some(root) = candidate.root() {
                     check.current_dir(root);
                 }
                 let output = check
@@ -1945,7 +1945,7 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
                     observed: String::from_utf8(output.stdout)?,
                     exit_code: output.status.code().unwrap_or(-1),
                 };
-                let view = store.record_local_check(project, id, worker, report)?;
+                let view = store.record_local_check(project, id, worker, report, candidate)?;
                 print_task_full(&view);
                 anyhow::ensure!(
                     view.task.status == store::Status::Completed,

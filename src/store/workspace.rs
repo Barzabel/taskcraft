@@ -278,6 +278,13 @@ impl Store {
     }
 
     pub fn snapshot(&self, project: &str) -> Result<Option<Snapshot>> {
+        Ok(self
+            .checkout_snapshot(project)?
+            .map(|(_, snapshot)| snapshot))
+    }
+
+    /// Resolve the directory and its evidence from the same local binding.
+    pub(super) fn checkout_snapshot(&self, project: &str) -> Result<Option<(PathBuf, Snapshot)>> {
         let Some(binding) = self.binding(project)? else {
             return Ok(None);
         };
@@ -292,7 +299,7 @@ impl Store {
                 .find(|b| b.revision == snapshot.revision && b.artifacts == snapshot.artifacts)
                 .map(|b| b.at.clone());
         }
-        Ok(Some(snapshot))
+        Ok(Some((binding.root, snapshot)))
     }
 
     pub fn checkout_root(&self, project: &str) -> Result<Option<PathBuf>> {

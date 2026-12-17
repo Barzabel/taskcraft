@@ -291,6 +291,13 @@ tester agent ID is required. A failed check queues development again, keeping th
 A passing check completes the card and the human can confirm it on the board. To start
 another development cycle use `task workflow --project p 1 reopen`.
 
+A submission made with `task workflow` can name an external revision when no checkout
+is bound. If the tester later binds Git, both an MCP report and `run-check` require a
+clean checkout of that exact revision. The CLI checks the directory, revision and
+configured outputs again after the command. A dependency reopened before `run-check`
+prevents launch. A dependency still open when the command finishes prevents recording
+the report. Resolve the blocker and retry while the same claim remains valid.
+
 ### Agent identity: sessions / registration lease (#73)
 
 `agent register` creates a per-project `agent_id + session_id` registration. Omit `--session-id`

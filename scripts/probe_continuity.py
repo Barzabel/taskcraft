@@ -7,14 +7,140 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from unittest.mock import patch
+
+from probe_coordination import connected
+
+
+def verify(client, project, task, revision):
+    action = dict(operation="verify", agent="qa", session="secret-qa", attempt=2,
+                  revision=revision, check="external", observed="answer", exit_code=0)
+    return client.call_tool_raw("task_workflow", dict(project=project, id=task, action=action))
+
+
+def reopened_dependency(exe, root, cli):
+    """Avoid work on a known blocker, but revalidate after the command too."""
+    project = "dependencies"
+    cli("project", "create", project)
+    for who, role in (("dev", "developer"), ("qa", "tester")):
+        cli("agent", "register", project, "--agent-id", who, "--session-id", "secret-" + who, "--role", role)
+    cli("task", "create", project, "Input", "--status", "completed")
+    cli("task", "create", project, "Output", "--status", "pending", "--blocked-by", "1")
+    workflow = ["task", "workflow", "--project", project, "2"]
+    cli(*workflow, "start", "--expected", "answer")
+    cli("task", "claim", project, "2", "--agent", "dev", "--session-id", "secret-dev")
+    cli(*workflow, "submit", "--agent", "dev", "--session", "secret-dev", "--attempt", "1",
+        "--revision", "external", "--summary", "Ready")
+    cli("task", "claim", project, "2", "--agent", "qa", "--session-id", "secret-qa")
+    check = ["task", "run-check", "--project", project, "2", "--agent", "qa", "--session",
+             "secret-qa", "--attempt", "2", "--revision", "external", "--", sys.executable, "-c"]
+    update = ["task", "update", project, "1", "--status"]
+    reopen = [str(exe), "--data-dir", str(root), *update, "pending"]
+    marker = root.parent / "checked"
+    script = f"from pathlib import Path; Path({str(marker)!r}).touch(); print('answer')"
+    with connected(exe, root) as observer:
+        card = dict(project=project, id=2)
+        before = observer.call_tool("task_get", card)
+        cli(*update, "pending")
+        cli(*check, script, error="dependencies have reopened")
+        ran_before = marker.exists()
+        assert observer.call_tool("task_get", card) == before
+        marker.unlink(missing_ok=True)
+        cli(*update, "completed")
+        cli(*check, script + f"; import subprocess; subprocess.run({reopen!r}, capture_output=True, "
+            "check=True, timeout=10)", error="dependencies have reopened")
+        assert marker.exists() and observer.call_tool("task_get", card) == before
+        marker.unlink()
+        cli(*update, "completed")
+        cli(*check, script)
+        passed = observer.call_tool("task_get", card)
+        assert marker.exists() and passed["status"] == "completed" and not passed.get("human_accepted")
+        assert not ran_before, "known blocker: command launched, report refused"
+    print("OK  reopened dependency before/during/after recovery: 0/1/1 commands, 0/0/1 reports")
+
+
+def late_binding(exe, root, repo, cli, git, initial, revision):
+    """Submit without Git, then verify through independent CLI and MCP processes."""
+    project = "late"
+    cli("project", "create", project)
+    for who, role in (("dev", "developer"), ("qa", "tester")):
+        cli("agent", "register", project, "--agent-id", who, "--session-id", "secret-" + who, "--role", role)
+    cases = ("unbound", "manual-head", "manual-dirty", "before-head", "before-dirty",
+             "after-head", "after-dirty", "clean-manual", "clean-cli", "after-artifact", "after-unbind")
+    for i, title in enumerate(cases, 1):
+        task = str(i)
+        workflow = ["task", "workflow", "--project", project, task]
+        cli("task", "create", project, title, "--status", "pending")
+        cli(*workflow, "start", "--expected", "answer")
+        cli("task", "claim", project, task, "--agent", "dev", "--session-id", "secret-dev")
+        cli(*workflow, "submit", "--agent", "dev", "--session", "secret-dev", "--attempt", "1",
+            "--revision", revision, "--summary", "External submission")
+        cli("task", "claim", project, task, "--agent", "qa", "--session-id", "secret-qa")
+
+    changed = "revision or artifacts changed"
+    marker = root.parent / "started"
+    dirty = repo / "extra.txt"
+    failures = []
+    with connected(exe, root) as qa, connected(exe, root) as observer:
+        for i, case in enumerate(cases, 1):
+            if case == "manual-head":
+                cli("project", "bind", project, "--repo", repo, "--artifact", "output.bin")
+            manual = case == "unbound" or "manual" in case
+            valid = case in ("unbound", "clean-manual", "clean-cli")
+            card = dict(project=project, id=i)
+            before = observer.call_tool("task_get", card)
+            assert before["claimed_by"] == "qa" and before["status"] == "in_progress"
+            marker.unlink(missing_ok=True)
+            script = (f"from pathlib import Path; assert Path.cwd().samefile({str(repo)!r}); "
+                      f"Path({str(marker)!r}).touch(); print('answer')")
+            if case.startswith("after"):
+                if case.endswith("head"):
+                    checkout = ["git", "-C", str(repo), "checkout", "-q", "--detach", initial]
+                    script += f"; import subprocess; subprocess.check_call({checkout!r})"
+                elif case == "after-artifact":
+                    script += "; Path('output.bin').write_bytes(b'new output')"
+                elif case == "after-unbind":
+                    unbind = [str(exe), "--data-dir", str(root), "project", "unbind", project]
+                    script += f"; import subprocess; subprocess.run({unbind!r}, check=True, capture_output=True)"
+                else:
+                    script += f"; Path({str(dirty)!r}).touch()"
+            elif case.endswith("head"):
+                git("checkout", "-q", "--detach", initial)
+            elif case.endswith("dirty"):
+                dirty.touch()
+            try:
+                if manual:
+                    result = verify(qa, project, i, revision)
+                    assert bool(result.get("isError")) == (not valid), case
+                    if not valid:
+                        assert changed in result["content"][0]["text"], case
+                else:
+                    cli("task", "run-check", "--project", project, str(i), "--agent", "qa",
+                        "--session", "secret-qa", "--attempt", "2", "--revision", revision,
+                        "--", sys.executable, "-c", script, error=None if valid else changed)
+                    assert marker.exists() == (valid or case.startswith("after")), case
+                after = observer.call_tool("task_get", card)
+                if valid:
+                    assert after["status"] == "completed" and not after.get("human_accepted")
+                    check = observer.call_tool("team_status", card)["checks"][0]
+                    assert check["outcome"] == "passed" and check["captured_by_cli"] == (not manual)
+                else:
+                    assert after == before, case
+            except AssertionError as exc:
+                status = observer.call_tool("task_get", card)["status"]
+                failures.append(dict(case=case, launched=marker.exists(), status=status, failure=str(exc)[-140:]))
+            finally:
+                dirty.unlink(missing_ok=True)
+                if case.endswith("head"):
+                    git("checkout", "-q", "--detach", revision)
+    assert not failures, failures
+    print("OK  late Git binding, revision and cleanliness before/after launch, external and local reports")
 
 
 def probe(exe, base):
     root, repo = base / "projects", base / "sample"
     repo.mkdir()
     env = dict(os.environ, TASKCRAFT_LOCAL_DIR=str(base / "local"))
-    for name in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"):
-        env.pop(name, None)
 
     def cli(*args, error=None, local=None):
         result = subprocess.run(
@@ -99,6 +225,9 @@ def probe(exe, base):
     cli("agent", "work", "lab", "--agent", "qa", "--local", "usage", "--id", "1", "--attempt", "2",
         "--event-id", "failed", "--failed", "--duration-ms", "120", "--model", "interrupted")
     worker = ["--agent", "qa", "--session", "secret-qa", "--attempt", "2"]
+    with connected(exe, root) as qa:
+        rejected = verify(qa, "lab", 1, revision)
+        assert rejected.get("isError") and "requires task run-check" in rejected["content"][0]["text"]
     check = ["task", "run-check", "--project", "lab", "1", *worker, "--revision", revision,
              "--", sys.executable, "-c"]
     actual = "from pathlib import Path;print(Path('output.bin').read_text())"
@@ -195,10 +324,16 @@ def probe(exe, base):
     assert by_agent["qa"]["cost_microusd"] is None
     assert total["busy_seconds"] <= total["effort_seconds"]
     print("OK  no double-counted handoffs or usage, partial price coverage, developer review rate")
+    reopened_dependency(exe, root, cli)
+    late_binding(exe, root, repo, cli, git, initial, revision)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--exe", type=Path, default=Path("target/release/taskcraft-cli.exe"))
     with tempfile.TemporaryDirectory(prefix="taskcraft-continuity-") as directory:
-        probe(parser.parse_args().exe.resolve(), Path(directory))
+        base = Path(directory)
+        with patch.dict(os.environ, TASKCRAFT_LOCAL_DIR=str(base / "local"), TASKCRAFT_DATA_DIR=str(base / "projects")):
+            for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"):
+                os.environ.pop(key, None)
+            probe(parser.parse_args().exe.resolve(), base)

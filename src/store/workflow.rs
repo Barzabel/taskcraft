@@ -149,14 +149,26 @@ fn required(text: &str, name: &str) -> Result<()> {
 
 impl Workflow {
     fn check_checkout(&self, current: Option<&workspace::Snapshot>) -> Result<()> {
-        if let Some(submitted) = self
+        let submitted = self
             .attempts
             .iter()
             .rev()
             .find(|a| a.outcome == Some(Outcome::Submitted))
-            .and_then(|a| a.evidence.as_ref())
-            && !current.is_some_and(|s| submitted.matches(s))
-        {
+            .and_then(|a| a.evidence.as_ref());
+        let valid = match (submitted, current) {
+            (Some(before), Some(now)) => before.matches(now),
+            (Some(_), None) => false,
+            // An external submission may predate this tester's Git binding.
+            (None, Some(now)) => {
+                !now.dirty
+                    && self
+                        .candidate
+                        .as_ref()
+                        .is_some_and(|c| c.revision == now.revision)
+            }
+            (None, None) => true,
+        };
+        if !valid {
             return Err(reject(
                 "submitted Git revision or artifacts changed. Restore the linked clean checkout or use workflow reject",
             ));
@@ -209,6 +221,27 @@ fn queue(task: &mut Task, stage: WorkType) {
     task.claimed_at = None;
     task.lease_until = None;
     task.human_accepted = false;
+}
+
+/// Kept in memory only. An unbound local command is still distinct from an
+/// external report, and a local path must never enter shared workflow data.
+#[derive(Debug)]
+pub struct LocalCheck {
+    start: Option<(PathBuf, workspace::Snapshot)>,
+}
+
+impl LocalCheck {
+    pub fn root(&self) -> Option<&Path> {
+        self.start.as_ref().map(|(root, _)| root.as_path())
+    }
+
+    fn unchanged(&self, current: Option<&(PathBuf, workspace::Snapshot)>) -> bool {
+        match (&self.start, current) {
+            (None, None) => true,
+            (Some((root, before)), Some((path, after))) => root == path && before.matches(after),
+            _ => false,
+        }
+    }
 }
 
 impl Store {
@@ -264,9 +297,20 @@ impl Store {
         id: u64,
         worker: &Worker,
         revision: &str,
-    ) -> Result<()> {
-        let task = self.task_get(project, id)?.task;
-        self.validate_workflow_worker(&self.project_dir(project)?, project, &task, worker, &now())?;
+    ) -> Result<LocalCheck> {
+        let dir = self.project_dir(project)?;
+        let data = self.load_tasks(&dir, project)?;
+        let task = data
+            .tasks
+            .iter()
+            .find(|task| task.id == id)
+            .ok_or_else(|| StoreError::TaskNotFound(id, project.into()))?;
+        self.validate_workflow_worker(&dir, project, task, worker, &now())?;
+        // A dependency can reopen after the tester claimed the card. Check
+        // here to avoid wasting a run, then check again under the write lock.
+        if !blockers_done(&data.tasks, task) {
+            return Err(reject("task dependencies have reopened"));
+        }
         let candidate = task
             .workflow
             .as_ref()
@@ -278,11 +322,12 @@ impl Store {
                 "a testing attempt on the submitted revision is required",
             ));
         }
+        let start = self.checkout_snapshot(project)?;
         task.workflow
             .as_ref()
             .expect("checked above")
-            .check_checkout(self.snapshot(project)?.as_ref())?;
-        Ok(())
+            .check_checkout(start.as_ref().map(|(_, snapshot)| snapshot))?;
+        Ok(LocalCheck { start })
     }
 
     pub fn task_workflow(
@@ -291,7 +336,7 @@ impl Store {
         id: u64,
         action: WorkflowAction,
     ) -> Result<TaskView> {
-        self.apply_workflow(project, id, action, false)
+        self.apply_workflow(project, id, action, None)
     }
 
     pub fn record_local_check(
@@ -300,8 +345,14 @@ impl Store {
         id: u64,
         worker: Worker,
         report: Report,
+        check: LocalCheck,
     ) -> Result<TaskView> {
-        self.apply_workflow(project, id, WorkflowAction::Verify { worker, report }, true)
+        self.apply_workflow(
+            project,
+            id,
+            WorkflowAction::Verify { worker, report },
+            Some(check),
+        )
     }
 
     fn apply_workflow(
@@ -309,14 +360,22 @@ impl Store {
         project: &str,
         id: u64,
         action: WorkflowAction,
-        captured_by_cli: bool,
+        local_check: Option<LocalCheck>,
     ) -> Result<TaskView> {
         let dir = self.project_dir(project)?;
         let snapshot = if matches!(
             &action,
             WorkflowAction::Submit { .. } | WorkflowAction::Verify { .. }
         ) {
-            self.snapshot(project)?
+            let current = self.checkout_snapshot(project)?;
+            if let Some(check) = &local_check
+                && !check.unchanged(current.as_ref())
+            {
+                return Err(reject(
+                    "checkout binding, Git revision or artifacts changed during run-check",
+                ));
+            }
+            current.map(|(_, snapshot)| snapshot)
         } else {
             None
         };
@@ -385,7 +444,7 @@ impl Store {
                 let flow = task.workflow.as_mut().expect("validated workflow");
                 if matches!(&action, WorkflowAction::Verify { .. }) {
                     flow.check_checkout(snapshot.as_ref())?;
-                    if !captured_by_cli && flow.attempts.iter().any(|a| a.from_team) {
+                    if local_check.is_none() && flow.attempts.iter().any(|a| a.from_team) {
                         return Err(reject("independent submission requires task run-check"));
                     }
                 }
@@ -458,7 +517,7 @@ impl Store {
                         }
                         let passed =
                             report.exit_code == 0 && report.observed.trim() == flow.expected.trim();
-                        attempt.captured_by_cli = captured_by_cli;
+                        attempt.captured_by_cli = local_check.is_some();
                         attempt.evidence = snapshot;
                         attempt.report = Some(report);
                         flow.close(
@@ -507,5 +566,36 @@ impl Store {
             )?;
         }
         Ok(view)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_check_requires_the_same_binding_even_for_identical_commits() {
+        let snapshot = workspace::Snapshot {
+            revision: "revision".into(),
+            dirty: false,
+            artifacts: vec![],
+            missing: vec![],
+            at: now(),
+            build_at: None,
+        };
+        let initial = (PathBuf::from("initial"), snapshot.clone());
+        let other = (PathBuf::from("other"), snapshot);
+        let unbound = LocalCheck { start: None };
+        assert!(unbound.unchanged(None));
+        assert!(!unbound.unchanged(Some(&initial)));
+        let check = LocalCheck {
+            start: Some(initial.clone()),
+        };
+        assert!(check.unchanged(Some(&initial)));
+        assert!(!check.unchanged(None));
+        assert!(!check.unchanged(Some(&other)));
+        let mut modified = initial;
+        modified.1.missing.push("output.bin".into());
+        assert!(!check.unchanged(Some(&modified)));
     }
 }
