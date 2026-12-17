@@ -95,6 +95,13 @@ def fake_qwen(root):
         "sys.stdin.buffer.read()\n"
         "cfg = Path(sys.argv[sys.argv.index('--mcp-config') + 1])\n"
         "Path('capture').write_bytes(cfg.read_bytes())\n"
+        "if Path('mutation').exists():\n"
+        "    import json, subprocess\n"
+        "    cmd, local = json.loads(Path('mutation').read_text())\n"
+        "    if 'commit' in cmd: Path('source').write_text('Implemented in A')\n"
+        "    subprocess.run(cmd, env=dict(os.environ, TASKCRAFT_LOCAL_DIR=local),\n"
+        "                   check=True, stdout=subprocess.DEVNULL, timeout=15)\n"
+        "    Path('mutated').touch()\n"
         "if Path('reopen').exists():\n"
         "    import json, subprocess\n"
         "    with Path('launches').open('a') as log: print(os.environ['TASKCRAFT_ATTEMPT'], file=log)\n"
@@ -386,6 +393,116 @@ def probe_reopened(exe, root, mode):
         print(f"REOPEN OK: {mode}, one invocation, 7 micro-USD")
 
 
+def probe_binding(exe, root, mode):
+    """The checkout binding must stay fixed even when the developer advances HEAD."""
+    root.mkdir()
+    a, b, data = (root / name for name in ("A", "B", "data"))
+    local = Path(tempfile.mkdtemp(prefix="private-binding-", dir=root))
+    corrupt = mode in ("corrupt", "corrupt-fallback")
+    fallback = mode in ("fallback", "corrupt-fallback")
+    env = dict(os.environ, TASKCRAFT_LOCAL_DIR=str(local))
+    for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"):
+        env.pop(key, None)
+    git = ["git", "-c", "user.name=Tester", "-c", "user.email=test@example.invalid",
+           "-c", "commit.gpgsign=false", "-c", "core.autocrlf=false"]
+
+    def run(*args):
+        return subprocess.check_output(args, env=env, timeout=15).strip().decode()
+
+    for repo in (a, b):
+        repo.mkdir()
+        run(*git, "-C", repo, "init", "-q")
+        (repo / "source").write_text(repo.name)
+    launcher = fake_qwen(a)
+    (a / ".gitignore").write_text("/capture\n/mutation\n/mutated\n")
+    reply = {"type": "result", "total_cost_usd": 0.000007}
+    if fallback:
+        reply.update(is_error=True, result="HTTP 429 rate limit")
+    else:
+        reply["structured_result"] = {"outcome": "done", "summary": "Report from A"}
+    (a / "reply").write_text(json.dumps(reply))
+    for repo in (a, b):
+        run(*git, "-C", repo, "add", ".")
+        run(*git, "-C", repo, "commit", "-qm", repo.name)
+    original = run(*git, "-C", a, "rev-parse", "HEAD")
+    other = run(*git, "-C", b, "rev-parse", "HEAD")
+    assert original != other
+    cmd = [str(exe), "--data-dir", str(data)]
+    bind = [*cmd, "project", "bind", PROJECT, "--repo"]
+    mutation = [*bind, str(b if mode in ("repo", "fallback") else a)]
+    if mode == "commit":
+        mutation = [*git, "-C", str(a), "commit", "-qam", "Implement"]
+    elif mode == "unbind":
+        mutation = [*cmd, "project", "unbind", PROJECT]
+    with connected(exe, data) as admin:
+        admin.call_tool("project_create", {"name": PROJECT})
+        create(admin, "Verify the submitted checkout")
+        run(*bind, a, *(["--artifact", "output.bin"] if mode == "artifacts" else []))
+        if corrupt or mode == "offline":
+            # Only the disposable checkout or its own generated binding may be broken.
+            if (root.resolve().parent.parent != Path(tempfile.gettempdir()).resolve()
+                    or not root.parent.name.startswith("taskcraft-runner-")
+                    or a.resolve().parent != root.resolve() or (a / ".git").resolve().parent != a.resolve()):
+                raise RuntimeError("expected a temporary runner fixture")
+            if corrupt:
+                binding, = local.rglob("workspace.json")
+                if local.resolve().parent != root.resolve() or binding.resolve().parent.parent != local.resolve():
+                    raise RuntimeError("unexpected binding location")
+                mutation = [sys.executable, "-c", "from pathlib import Path; import sys; "
+                            "Path(sys.argv[1]).write_text('{')", str(binding)]
+            else:
+                mutation = [*git, "-C", str(a), "symbolic-ref", "HEAD", "refs/heads/offline"]
+        (a / "mutation").write_text(json.dumps([mutation, str(local)]))
+        chain = ["busy", "backup"] if fallback else ["offline"]
+        verify = [] if mode == "offline" else ["--verify-output", "OK"]
+        proc = subprocess.run([*cmd, "--model-config", offline_config(root, chain),
+                               "agent", "run", PROJECT, "--role", "developer", "--agent-id", "runner",
+                               "--once", "--strict-report", "--task", "1", "--workdir", a,
+                               "--qwen-bin", launcher, *verify],
+                              env=env, capture_output=True, timeout=30)
+        assert (a / "mutated").exists(), proc.stderr
+        if mode == "offline":
+            assert run(*git, "-C", a, "symbolic-ref", "HEAD") == "refs/heads/offline"
+        else:
+            assert all(not run(*git, "-C", repo, "status", "--porcelain") for repo in (a, b))
+        card = dict(P, id=1)
+        task = admin.call_tool("task_get", card)
+        attempt, = admin.call_tool("team_status", card)["attempts"]
+        assert attempt["start"]["revision"] == original and attempt["calls"] == 1
+        assert attempt["start"]["missing"] == (["output.bin"] if mode == "artifacts" else [])
+        marker = local.name.encode()
+        leaks = [p.name for p in (data / PROJECT).rglob("*") if p.is_file() and marker in p.read_bytes()]
+        assert not leaks and marker not in proc.stdout + proc.stderr, (mode, leaks)
+        if mode != "commit":
+            assert proc.returncode == 1, mode
+            if corrupt:
+                assert b"cannot read local checkout binding" in proc.stderr
+            elif mode != "offline":
+                assert b"checkout binding changed" in proc.stderr, mode
+        if mode == "commit":
+            assert proc.returncode == 0 and task["work_type"] == "testing", proc.stderr
+            head = run(*git, "-C", a, "rev-parse", "HEAD")
+            assert head not in (original, other)
+            assert task["workflow"]["candidate"]["revision"] == attempt["evidence"]["revision"] == head
+        elif fallback:
+            assert task["status"] == "pending" and not task.get("claimed_by") and not task.get("workflow")
+            assert not admin.call_tool("agent_list", P) and attempt["state"] == "released"
+            assert admin.call_tool("team_status", dict(P, budget=True))["known_microusd"] == 7
+        else:
+            assert task["status"] == "in_progress" and task["claimed_by"] == "runner"
+            assert task["work_type"] == "development" and not task.get("workflow")
+            assert attempt["state"] == "working" and attempt["attempt"] == 1 and not attempt["evidence"]
+            assert len(attempt["notes"]) == 1, mode
+            note, = attempt["notes"]
+            assert note.startswith("Unaccepted model report") and "Report from A" in note
+            trace, = (data / PROJECT / "runs").glob("*.jsonl")
+            raw = trace.read_text(encoding="utf8")
+            events = [json.loads(row) for row in raw.splitlines()]
+            assert [e["task_id"] for e in events if e["event"] == "report_checkpointed"] == [1]
+            assert "Report from A" not in raw and not events[-1]["handed_off"]
+        print(f"BINDING OK: {mode}")
+
+
 def probe_resume(exe, root, data, admin):
     """A new runner resumes a short assignment with longer CLI defaults."""
     task = create(admin, "Resume through fallback")["id"]
@@ -461,5 +578,8 @@ if __name__ == "__main__":
             probe_handoff_notification(exe, root / "handoff")
             for mode in ("done", "handoff", "fallback"):
                 probe_reopened(exe, root / ("reopen-" + mode), mode)
+            for mode in ("commit", "repo", "artifacts", "unbind", "fallback",
+                         "corrupt", "corrupt-fallback", "offline"):
+                probe_binding(exe, root / ("bind-" + mode), mode)
             if args.real_expiry:
                 probe_resume(exe, root, data, admin)

@@ -209,6 +209,15 @@ def probe(exe, base):
     result = json.loads(cli(*build, "from shutil import copyfile; print('building'); copyfile('input.txt','output.bin')"))
     assert result["revision"] == revision
     assert result["artifacts"][0]["sha256"] == hashlib.sha256(b"answer").hexdigest()
+    # A clean checkpoint is historical evidence, never a substitute for a
+    # fresh checkout when submitting to the independent tester.
+    cli(*dev, "checkpoint", "--id", "1", "--attempt", "1", "--note", "Built")
+    saved = root / "lab" / "tasks.json"
+    before = saved.read_bytes()
+    cli("project", "unbind", "lab")
+    cli(*submit, error="clean checkout")
+    assert saved.read_bytes() == before
+    cli(*bind, "output.bin")
     cli(*submit)
     context = json.loads(cli("task", "context", "lab", "1", "--max-chars", "500", "--json"))
     assert revision in context["text"] and "Ожидается answer" in context["text"]

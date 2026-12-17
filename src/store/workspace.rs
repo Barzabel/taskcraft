@@ -8,8 +8,8 @@ const MAX_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_OUTPUTS: usize = 16;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-struct Binding {
-    root: PathBuf,
+pub(crate) struct Binding {
+    pub(crate) root: PathBuf,
     artifacts: Vec<String>,
 }
 
@@ -219,14 +219,17 @@ impl Store {
         Ok(local.join(crate::sha256::hex(path.as_os_str().as_encoded_bytes())))
     }
 
-    fn binding(&self, project: &str) -> Result<Option<Binding>> {
+    pub(crate) fn binding(&self, project: &str) -> Result<Option<Binding>> {
         let path = self.local_dir(project)?.join("workspace.json");
+        // This error may become a shared release reason. A local metadata
+        // failure precedes the task write, so a fenced draft is still safe.
+        let unreadable = || error("cannot read local checkout binding");
         match fs::read(&path) {
             Ok(bytes) => serde_json::from_slice(&bytes)
                 .map(Some)
-                .map_err(|e| corrupt(&path, e)),
+                .map_err(|_| unreadable()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e.into()),
+            Err(_) => Err(unreadable()),
         }
     }
 
@@ -288,6 +291,18 @@ impl Store {
         let Some(binding) = self.binding(project)? else {
             return Ok(None);
         };
+        let snapshot = self.snapshot_at(project, &binding)?;
+        Ok(Some((binding.root, snapshot)))
+    }
+
+    pub(crate) fn check_binding(&self, project: &str, expected: &Binding) -> Result<()> {
+        if self.binding(project)?.as_ref() != Some(expected) {
+            return Err(error("checkout binding changed during verified work"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn snapshot_at(&self, project: &str, binding: &Binding) -> Result<Snapshot> {
         let mut snapshot = binding.snapshot()?;
         if !snapshot.dirty && snapshot.missing.is_empty() && !snapshot.artifacts.is_empty() {
             let data = self.load_tasks(&self.project_dir(project)?, project)?;
@@ -299,11 +314,7 @@ impl Store {
                 .find(|b| b.revision == snapshot.revision && b.artifacts == snapshot.artifacts)
                 .map(|b| b.at.clone());
         }
-        Ok(Some((binding.root, snapshot)))
-    }
-
-    pub fn checkout_root(&self, project: &str) -> Result<Option<PathBuf>> {
-        Ok(self.binding(project)?.map(|binding| binding.root))
+        Ok(snapshot)
     }
 
     pub fn project_build(&self, project: &str, command: &[String]) -> Result<Build> {

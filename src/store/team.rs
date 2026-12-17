@@ -19,6 +19,13 @@ pub use stats::Usage;
 pub(crate) use stats::valid_model;
 pub use sync::SyncRequest;
 
+// Process-local evidence policy. It is never part of a client request.
+pub(crate) enum Capture<'a> {
+    Current,
+    Verified(&'a workspace::Binding),
+    ReportDraft,
+}
+
 #[derive(Debug, Clone, Deserialize, JsonSchema, Subcommand)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 pub enum WorkAction {
@@ -580,16 +587,24 @@ impl Store {
         session: &str,
         action: WorkAction,
     ) -> Result<Option<Receipt>> {
-        self.work_excluding(project, agent, session, action, &HashSet::new())
+        self.work_excluding(
+            project,
+            agent,
+            session,
+            action,
+            &HashSet::new(),
+            Capture::Current,
+        )
     }
 
-    pub fn work_excluding(
+    pub(crate) fn work_excluding(
         &self,
         project: &str,
         agent: &str,
         session: &str,
         action: WorkAction,
         skip: &HashSet<u64>,
+        capture: Capture<'_>,
     ) -> Result<Option<Receipt>> {
         validate_agent(agent)?;
         validate_session_id(session)?;
@@ -641,12 +656,21 @@ impl Store {
             return self.usage(project, worker(attempt), id, event);
         }
         let dir = self.project_dir(project)?;
-        let snapshot = match &action {
-            WorkAction::Take { .. }
-            | WorkAction::Checkpoint { .. }
-            | WorkAction::Handoff { .. }
-            | WorkAction::Finish { .. }
-            | WorkAction::Submit { .. } => self.snapshot(project)?,
+        let snapshot = match (&action, capture) {
+            // Never re-read a changed or unavailable checkout for a draft.
+            (WorkAction::Checkpoint { .. }, Capture::ReportDraft) => None,
+            (WorkAction::Take { .. } | WorkAction::Submit { .. }, Capture::Verified(binding)) => {
+                self.check_binding(project, binding)?;
+                Some(self.snapshot_at(project, binding)?)
+            }
+            (
+                WorkAction::Take { .. }
+                | WorkAction::Checkpoint { .. }
+                | WorkAction::Handoff { .. }
+                | WorkAction::Finish { .. }
+                | WorkAction::Submit { .. },
+                _,
+            ) => self.snapshot(project)?,
             _ => None,
         };
         let lock = acquire_lock(&dir)?;
@@ -800,9 +824,6 @@ impl Store {
             return Err(conflict("task dependencies have reopened"));
         }
         let t = &mut data.tasks[idx];
-        if snapshot.is_some() {
-            a.evidence = snapshot;
-        }
         match action {
             WorkAction::Take { .. }
             | WorkAction::Usage { .. }
@@ -824,7 +845,8 @@ impl Store {
                 if t.work_type != WorkType::Development {
                     return Err(conflict("submit requires a development attempt"));
                 }
-                let revision = a.evidence.as_ref().filter(|s| !s.dirty).ok_or_else(|| {
+                // A previous checkpoint cannot attest to the current checkout.
+                let revision = snapshot.as_ref().filter(|s| !s.dirty).ok_or_else(|| {
                     conflict("submit requires a clean checkout linked with project bind")
                 })?;
                 a.notes.push(summary.clone());
@@ -872,6 +894,9 @@ impl Store {
                 a.outcome = Some("released".into());
                 a.notes.push(reason);
             }
+        }
+        if snapshot.is_some() {
+            a.evidence = snapshot;
         }
         t.updated_at = ts.clone();
         if a.outcome.is_some() {
@@ -1596,9 +1621,16 @@ mod tests {
             max_handoffs: None,
         };
         assert!(
-            s.work_excluding("p", "a", "s", next.clone(), &HashSet::from([1]))
-                .unwrap()
-                .is_none()
+            s.work_excluding(
+                "p",
+                "a",
+                "s",
+                next.clone(),
+                &HashSet::from([1]),
+                Capture::Current
+            )
+            .unwrap()
+            .is_none()
         );
         let fresh = s.agent_work("p", "a", "s", next).unwrap().unwrap();
         assert_eq!((fresh.id, fresh.attempt), (2, 1));

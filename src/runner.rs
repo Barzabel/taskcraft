@@ -6,7 +6,8 @@ use crate::models::{self, ErrorClass, ResolvedModel, ResolvedPlan, Tier};
 use crate::store::TaskView;
 use crate::store::{
     Store, WorkType,
-    team::{Receipt, WorkAction},
+    team::{Capture, Receipt, WorkAction},
+    workspace::Binding,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -853,6 +854,15 @@ struct Run<'a> {
     opts: &'a RunOptions,
     plan: &'a ResolvedPlan,
     trace: &'a Trace,
+    verified_checkout: Option<Binding>,
+}
+
+impl Run<'_> {
+    fn capture(&self) -> Capture<'_> {
+        self.verified_checkout
+            .as_ref()
+            .map_or(Capture::Current, Capture::Verified)
+    }
 }
 
 fn run_attempt(
@@ -898,6 +908,9 @@ fn run_attempt(
         prompt.push_str("\nThe developer result will be submitted for independent review. Finish only on a clean committed checkout. Keep unrelated changes intact.\n");
     }
     let mut command = build_qwen_command(opts, model, plan, temp.path(), attempt_index)?;
+    if let Some(binding) = &run.verified_checkout {
+        store.check_binding(&opts.project, binding)?;
+    }
     // Admission, including retries, is serialized with other processes on the project lock.
     // An interrupted launch keeps its hold until the provider's outcome is reconciled.
     let event_id = runner_event_id(attempt_index);
@@ -931,7 +944,7 @@ fn run_attempt(
             return Ok(AttemptOutcome::Failure {
                 started: false,
                 class: ErrorClass::Transport,
-                message: format!("failed to start '{}': {error}", opts.qwen_bin.display()),
+                message: format!("failed to start Qwen Code ({})", error.kind()),
                 usage: None,
             });
         }
@@ -1102,17 +1115,29 @@ fn deliver_report(
             result: result.to_owned(),
         }
     };
-    let write = |action| store.agent_work(&opts.project, &opts.agent_id, session_id, action);
-    if let Err(error) = write(action) {
+    let write = |action, capture| {
+        store.work_excluding(
+            &opts.project,
+            &opts.agent_id,
+            session_id,
+            action,
+            &HashSet::new(),
+            capture,
+        )
+    };
+    if let Err(error) = write(action, run.capture()) {
         // A valid response can arrive after a dependency reopens, or before
         // the developer has a clean checkout. Keep the existing claim for
         // recovery. Never retry an ambiguous I/O failure or bypass fencing.
         if matches!(error, crate::store::StoreError::Workflow(_)) {
-            let saved = write(WorkAction::Checkpoint {
-                id,
-                attempt,
-                note: format!("Unaccepted model report. Review before submitting.\n{result}"),
-            })
+            let saved = write(
+                WorkAction::Checkpoint {
+                    id,
+                    attempt,
+                    note: format!("Unaccepted model report. Review before submitting.\n{result}"),
+                },
+                Capture::ReportDraft,
+            )
             .is_ok();
             let event = if saved {
                 eprintln!("task #{id} attempt {attempt}: unaccepted report saved as a checkpoint");
@@ -1429,7 +1454,14 @@ fn run_loop(run: &Run<'_>, session_id: &str, totals: &mut RunTotals) -> anyhow::
             max_handoffs: opts.max_handoffs,
         };
         let Some(claimed) = store
-            .work_excluding(&opts.project, &opts.agent_id, session_id, action, &skipped)
+            .work_excluding(
+                &opts.project,
+                &opts.agent_id,
+                session_id,
+                action,
+                &skipped,
+                run.capture(),
+            )
             .inspect_err(|_| {
                 // No attempt was started. A rejected pickup (e.g. handoff
                 // limit) must not block a new run until registration expiry.
@@ -1499,7 +1531,7 @@ fn print_dry_run(opts: &RunOptions, plan: &ResolvedPlan, data_dir: &Path) -> any
     Ok(())
 }
 
-pub fn run(store: Store, data_dir: &Path, opts: RunOptions) -> anyhow::Result<()> {
+pub fn run(store: Store, data_dir: &Path, mut opts: RunOptions) -> anyhow::Result<()> {
     anyhow::ensure!(
         opts.max_handoffs != Some(0),
         "max_handoffs must be positive"
@@ -1507,16 +1539,23 @@ pub fn run(store: Store, data_dir: &Path, opts: RunOptions) -> anyhow::Result<()
     if let Some(to) = &opts.handoff_to {
         crate::store::team::target(to)?;
     }
-    if let Some(expected) = &opts.verify_output {
+    let verified_checkout = if let Some(expected) = &opts.verify_output {
         anyhow::ensure!(
             opts.role == "developer" && !expected.trim().is_empty(),
             "verification needs a developer and nonempty output"
         );
+        // Pin the local directory and configured outputs, never the initial
+        // HEAD: producing a new commit here is the developer's job.
+        opts.workdir = opts.workdir.canonicalize()?;
+        let binding = store.binding(&opts.project)?;
         anyhow::ensure!(
-            store.checkout_root(&opts.project)?.as_ref() == Some(&opts.workdir.canonicalize()?),
+            binding.as_ref().is_some_and(|b| b.root == opts.workdir),
             "verification needs the linked checkout as workdir"
         );
-    }
+        binding
+    } else {
+        None
+    };
     let config_path = models::resolve_config_path(opts.model_config.as_deref())?;
     let config = models::ModelConfig::load(&config_path)?;
     let plan = config.plan(&opts.role)?;
@@ -1561,6 +1600,7 @@ pub fn run(store: Store, data_dir: &Path, opts: RunOptions) -> anyhow::Result<()
         opts: &opts,
         plan: &plan,
         trace: &trace,
+        verified_checkout,
     };
     let mut totals = RunTotals::default();
     let result = run_registered(&run, &mut totals);
@@ -2066,6 +2106,7 @@ print(json.dumps([{"type": "result", "subtype": "success", "is_error": False,
             opts: &opts,
             plan: &plan,
             trace: &trace,
+            verified_checkout: None,
         };
         let reg = store
             .agent_register("p", "dev", None, vec!["developer".into()], vec![], None)
@@ -2298,6 +2339,10 @@ print(json.dumps([{"type": "result", "subtype": "success", "is_error": False,
             assert_eq!(store.team_stats("p").unwrap()["totals"]["calls"], 0);
             let task = store.task_get("p", id).unwrap().task;
             assert!(task.claimed_by.is_none() && task.status == Status::Pending);
+            for path in ["p/tasks.json", "p/comments/1.json"] {
+                let raw = std::fs::read_to_string(dir.path().join(path)).unwrap();
+                assert!(!raw.contains("absent.exe"));
+            }
             // A racing cancellation can replay only the exact cancelled keys.
             for event_id in ["runner-1", "runner-2"] {
                 let replay = store.reconcile_budget("p", id, 1, false, event_id, None);
