@@ -6,6 +6,8 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import time
+from datetime import datetime
 from pathlib import Path
 
 from probe_coordination import P, PROJECT, connected, create, register, work, worker
@@ -89,10 +91,20 @@ def probe_scope(exe, data, admin):
 def fake_qwen(root):
     stub = root / "fake.py"
     stub.write_text(
-        "from pathlib import Path\nimport sys\n"
+        "from pathlib import Path\nimport os, sys, time\n"
         "sys.stdin.buffer.read()\n"
         "cfg = Path(sys.argv[sys.argv.index('--mcp-config') + 1])\n"
         "Path('capture').write_bytes(cfg.read_bytes())\n"
+        "if Path('slow').exists():\n"
+        "    if os.environ['TASKCRAFT_ATTEMPT'] == '1':\n"
+        "        Path('started').touch()\n"
+        "        time.sleep(25)\n"
+        "        sys.exit('HTTP 429 rate limit')\n"
+        "    Path('fallback').touch()\n"
+        "    for _ in range(900):\n"
+        "        if Path('finish').exists(): break\n"
+        "        time.sleep(.1)\n"
+        "    else: sys.exit('fixture timed out')\n"
         "print(Path('reply').read_text(encoding='utf8'))\n",
         encoding="utf8",
     )
@@ -106,14 +118,19 @@ def fake_qwen(root):
     return launcher
 
 
-def probe_exit(exe, root, data, admin):
-    launcher = fake_qwen(root)
+def offline_config(root, chain):
     cfg = root / "models.json"
     cfg.write_text(json.dumps({
         "version": 1, "providers": {"local": {"kind": "openai", "base_url": "http://localhost/v1"}},
-        "models": {"offline": {"provider": "local", "model": "offline", "tier": "local"}},
-        "roles": {}, "defaults": {"chain": ["offline"], "max_attempts": 1},
+        "models": {m: {"provider": "local", "model": m, "tier": "local"} for m in chain},
+        "roles": {}, "defaults": {"chain": chain, "max_attempts": len(chain), "fallback_on": ["capacity"]},
     }))
+    return cfg
+
+
+def probe_exit(exe, root, data, admin):
+    launcher = fake_qwen(root)
+    cfg = offline_config(root, ["offline"])
     runs = data / PROJECT / "runs"
     invalid = '{"outcome":"done","summary":"truncated","risks":['
     done = json.dumps({"outcome": "done", "summary": "Complete", "checks": [], "risks": []})
@@ -162,10 +179,68 @@ def probe_exit(exe, root, data, admin):
     print(f"PROBE OK: {len(cases)} offline reports + failed registration, exit codes, traces and cleanup")
 
 
+def probe_resume(exe, root, data, admin):
+    """A new runner resumes a short assignment with longer CLI defaults."""
+    task = create(admin, "Resume through fallback")["id"]
+    cmd = [exe, "--data-dir", data, "agent"]
+    subprocess.run([*cmd, "register", PROJECT, "--agent-id", "first", "--role", "developer",
+                    "--lease-ttl", "600"], capture_output=True, check=True, timeout=15)
+    take = subprocess.run([*cmd, "work", PROJECT, "--agent", "first", "--local", "take",
+                           "--id", str(task), "--lease-ttl", "60"], capture_output=True, check=True, timeout=15)
+    assert json.loads(take.stdout)["attempt"] == 1
+    launcher = fake_qwen(root)
+    cfg = offline_config(root, ["busy", "offline"])
+    (root / "slow").touch()
+    (root / "reply").write_text(json.dumps({
+        "type": "result", "structured_result": {"outcome": "done", "summary": "Resumed"},
+    }))
+    runs = data / PROJECT / "runs"
+    before = set(runs.glob("*.jsonl"))
+    args = [*cmd, "run", PROJECT, "--role", "developer", "--agent-id", "first", "--once",
+            "--task", str(task), "--resume-attempt", "1", "--lease-ttl", "600", "--registration-ttl",
+            "600", "--workdir", root, "--qwen-bin", launcher, "--model-config", cfg, "--strict-report"]
+    with connected(exe, data) as rival, subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+        try:
+            start = time.monotonic()
+            while not (root / "started").exists() and proc.poll() is None and time.monotonic() - start < 12:
+                time.sleep(.05)
+            assert (root / "started").exists(), "first offline model did not start"
+            card = dict(P, id=task)
+            initial = admin.call_tool("task_get", card)["lease_until"]
+            deadline = datetime.fromisoformat(initial.replace("Z", "+00:00")).timestamp()
+            register(rival, "rival", ["developer"])
+            competing = work("rival", "take", id=task)
+            denied(rival, "agent_work", competing)
+            remaining = deadline - time.time()
+            assert 0 < remaining <= 61, remaining
+            time.sleep(remaining + 2)
+            assert (root / "fallback").exists() and proc.poll() is None
+            current = admin.call_tool("task_get", card)
+            print(f"At {time.monotonic() - start:.1f}s, initial deadline {initial}, "
+                  f"current deadline {current['lease_until']}", flush=True)
+            denied(rival, "agent_work", competing)
+            assert current["claimed_by"] == "first" and current["lease_until"] > initial
+        finally:
+            (root / "finish").touch()
+            _, stderr = proc.communicate(timeout=35)
+    assert proc.returncode == 0, stderr
+    assert admin.call_tool("task_get", card)["status"] == "completed"
+    trace, = set(runs.glob("*.jsonl")) - before
+    events = [json.loads(row) for row in trace.read_text(encoding="utf8").splitlines()]
+    renewals = [e for e in events if e["event"] == "heartbeat"]
+    assert len(renewals) >= 2 and all(e["agent_ok"] and e["task_ok"] for e in renewals)
+    assert [e["attempt"] for e in events if e["event"] == "task_resumed"] == [2]
+    assert [e["outcome"] for e in events if e["event"] == "attempt_finished"] == ["error", "done"]
+    assert events[-1]["ok"] and events[-1]["completed"] == 1
+    print(f"RESUME OK: {len(renewals)} renewals across fallback, rival refused, attempt 2 completed")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--exe", type=Path, default=Path(DEFAULT_EXE))
-    exe = parser.parse_args().exe.resolve()
+    parser.add_argument("--real-expiry", action="store_true", help="also cross a real 60-second lease deadline")
+    args = parser.parse_args()
+    exe = args.exe.resolve()
     with tempfile.TemporaryDirectory(prefix="taskcraft-runner-") as directory:
         root = Path(directory)
         data = root / "Проекты R&D (20%)"
@@ -174,3 +249,5 @@ if __name__ == "__main__":
             admin.call_tool("project_create", {"name": PROJECT})
             probe_scope(exe, data, admin)
             probe_exit(exe, root, data, admin)
+            if args.real_expiry:
+                probe_resume(exe, root, data, admin)

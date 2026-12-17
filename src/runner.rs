@@ -13,8 +13,7 @@ use std::collections::HashSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 pub const DEFAULT_LEASE_TTL_SECS: u64 = 600;
@@ -178,6 +177,7 @@ enum ParsedOutput {
 pub struct Trace {
     path: PathBuf,
     run_id: String,
+    writer: Arc<Mutex<()>>,
 }
 
 impl Trace {
@@ -186,10 +186,15 @@ impl Trace {
         Ok(Self {
             path: dir.join(format!("{run_id}.jsonl")),
             run_id: run_id.to_string(),
+            writer: Arc::default(),
         })
     }
 
     pub fn emit(&self, event: &str, fields: serde_json::Value) {
+        // Renewals can coincide with a model change. Keep each JSONL record intact.
+        let Ok(_writer) = self.writer.lock() else {
+            return;
+        };
         let mut object = serde_json::Map::new();
         object.insert(
             "ts".into(),
@@ -242,40 +247,48 @@ impl Drop for TempDir {
     }
 }
 
+impl RunOptions {
+    fn heartbeat_period(&self) -> Duration {
+        self.heartbeat_interval
+            .unwrap_or_else(|| Duration::from_secs(self.registration_ttl.min(self.lease_ttl)) / 3)
+    }
+
+    // Resume reuses the previous assignment's TTL and renews the existing
+    // registration. Neither deadline is controlled by the new CLI options.
+    fn resumed_period(
+        &self,
+        now: chrono::DateTime<chrono::Utc>,
+        registration_until: &str,
+        lease_until: Option<&str>,
+    ) -> Duration {
+        let remaining = |deadline: &str| {
+            chrono::DateTime::parse_from_rfc3339(deadline)
+                .ok()
+                .and_then(|end| end.signed_duration_since(now).to_std().ok())
+                .unwrap_or_default()
+        };
+        let window = remaining(registration_until).min(remaining(lease_until.unwrap_or_default()));
+        self.heartbeat_period().min(window / 3)
+    }
+}
+
 struct Heartbeat {
-    stop: Arc<AtomicBool>,
+    stop: mpsc::Sender<()>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Heartbeat {
-    fn start(
-        store: Store,
-        opts: &RunOptions,
-        session_id: &str,
-        task: &Receipt,
-        trace: Trace,
-    ) -> Self {
-        let project = opts.project.clone();
-        let agent_id = opts.agent_id.clone();
+    fn start(run: &Run<'_>, session_id: &str, task: &Receipt, interval: Duration) -> Self {
+        let store = run.store.clone();
+        let trace = run.trace.clone();
+        let project = run.opts.project.clone();
+        let agent_id = run.opts.agent_id.clone();
         let session_id = session_id.to_string();
         let task_id = task.id;
         let attempt = task.attempt;
-        let interval = opts
-            .heartbeat_interval
-            .unwrap_or_else(|| Duration::from_secs(opts.registration_ttl.min(opts.lease_ttl)) / 3);
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_thread = Arc::clone(&stop);
+        let (stop, receiver) = mpsc::channel();
         let handle = std::thread::spawn(move || {
-            let mut last = Instant::now();
-            while !stop_thread.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_millis(100));
-                if stop_thread.load(Ordering::Relaxed) {
-                    break;
-                }
-                if last.elapsed() < interval {
-                    continue;
-                }
-                last = Instant::now();
+            while let Err(mpsc::RecvTimeoutError::Timeout) = receiver.recv_timeout(interval) {
                 let agent = store.agent_heartbeat(&project, &agent_id, &session_id, None, None);
                 let task = store.agent_work(
                     &project,
@@ -302,11 +315,17 @@ impl Heartbeat {
         }
     }
 
-    fn stop(mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+    fn stop(&mut self) {
         if let Some(handle) = self.handle.take() {
+            let _ = self.stop.send(());
             let _ = handle.join();
         }
+    }
+}
+
+impl Drop for Heartbeat {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
@@ -842,7 +861,7 @@ fn run_attempt(
         data_dir,
         opts,
         plan,
-        trace,
+        ..
     } = *run;
     let temp = TempDir::new("taskcraft-qwen")?;
     let settings = build_settings_json(model);
@@ -886,10 +905,7 @@ fn run_attempt(
         format!("runner-{}", attempt_index + 1),
         opts.reserve_microusd,
     )?;
-    let heartbeat = Heartbeat::start(store.clone(), opts, session_id, task, trace.clone());
-    let output = qwen_output(&mut command, &prompt);
-    heartbeat.stop();
-    let output = match output {
+    let output = match qwen_output(&mut command, &prompt) {
         Ok(output) => output,
         Err(error) => {
             return Ok(AttemptOutcome::Failure {
@@ -1022,6 +1038,7 @@ fn process_task(
     session_id: &str,
     task: &Receipt,
     totals: &mut RunTotals,
+    interval: Duration,
 ) -> anyhow::Result<()> {
     let Run {
         store,
@@ -1031,7 +1048,12 @@ fn process_task(
         ..
     } = *run;
     let task_id = task.id;
+    // A fallback changes the model but keeps the assignment. Renew through
+    // setup, usage recording and retries, then stop before closing the claim.
+    anyhow::ensure!(!interval.is_zero(), "no time left to renew this assignment");
+    let mut heartbeat = Heartbeat::start(run, session_id, task, interval);
     let mut release = |reason| {
+        heartbeat.stop();
         store
             .agent_work(
                 &opts.project,
@@ -1163,6 +1185,7 @@ fn process_task(
                         result,
                     }
                 };
+                heartbeat.stop();
                 store.agent_work(&opts.project, &opts.agent_id, session_id, action)?;
                 let (event, verb) = if opts.handoff_to.is_some() || opts.verify_output.is_some() {
                     totals.handed_off += 1;
@@ -1334,7 +1357,7 @@ fn run_loop(run: &Run<'_>, session_id: &str, totals: &mut RunTotals) -> anyhow::
             "task_taken",
             serde_json::json!({"task_id":claimed.id,"attempt":claimed.attempt}),
         );
-        process_task(run, session_id, &claimed, totals)?;
+        process_task(run, session_id, &claimed, totals, opts.heartbeat_period())?;
         if opts.once || opts.task_id.is_some() {
             break;
         }
@@ -1474,7 +1497,12 @@ fn run_registered(run: &Run<'_>, totals: &mut RunTotals) -> anyhow::Result<()> {
             "task_resumed",
             serde_json::json!({"task_id":task.id,"attempt":task.attempt}),
         );
-        return process_task(run, &reg.session_id, &task, totals);
+        let interval = opts.resumed_period(
+            chrono::Utc::now(),
+            &reg.registration_expires_at,
+            task.lease_until.as_deref(),
+        );
+        return process_task(run, &reg.session_id, &task, totals, interval);
     }
     let registration = store.agent_register(
         &opts.project,
@@ -1540,6 +1568,10 @@ if home and os.path.exists(os.path.join(home, "settings.json")):
 if mode == "slow":
     import time
     time.sleep(2.0)
+if mode == "slow-fallback":
+    import time
+    time.sleep(0.65)
+    mode = "fail-first-capacity"
 if mode == "fail-all-capacity" or (mode == "fail-first-capacity" and attempt == "1"):
     sys.stderr.write("HTTP 429 rate limit")
     sys.exit(1)
@@ -2377,6 +2409,70 @@ print(json.dumps([{"type": "result", "subtype": "success", "is_error": False,
             Status::Pending
         );
         assert!(!dir.path().join("p").join("agents.json").exists());
+    }
+
+    #[test]
+    fn resumed_heartbeat_respects_both_actual_deadlines_and_faster_options() {
+        let mut opts = make_opts(Path::new("."), PathBuf::from("qwen"), 1);
+        opts.registration_ttl = 600;
+        opts.lease_ttl = 600;
+        opts.heartbeat_interval = None;
+        let now = "2026-12-17T10:00:00Z"
+            .parse::<chrono::DateTime<chrono::Utc>>()
+            .unwrap();
+        let long = "2026-12-17T10:10:00Z";
+        let short = "2026-12-17T10:01:00Z";
+        assert_eq!(
+            opts.resumed_period(now, long, Some(short)),
+            Duration::from_secs(20)
+        );
+        assert_eq!(
+            opts.resumed_period(now, "2026-12-17T10:02:00Z", Some(long)),
+            Duration::from_secs(40)
+        );
+        assert_eq!(
+            opts.resumed_period(now, long, Some(long)),
+            Duration::from_secs(200)
+        );
+        assert_eq!(opts.resumed_period(now, short, None), Duration::ZERO);
+        assert_eq!(opts.resumed_period(now, short, Some("bad")), Duration::ZERO);
+        assert_eq!(
+            opts.resumed_period(now, "2026-12-17T10:00:00Z", Some(long)),
+            Duration::ZERO
+        );
+        opts.heartbeat_interval = Some(Duration::from_secs(5));
+        assert_eq!(
+            opts.resumed_period(now, long, Some(short)),
+            Duration::from_secs(5)
+        );
+    }
+
+    #[test]
+    fn fallback_renews_the_same_assignment_across_short_calls() {
+        let (dir, store) = test_store();
+        let id = create_task(&store, None).task.id;
+        make_config(dir.path(), &["m1", "m2"], vec![ErrorClass::Capacity]);
+        let mut opts = make_opts(dir.path(), write_fake_qwen(dir.path()), id);
+        // Each child sleeps less than the interval, together they exceed it.
+        opts.heartbeat_interval = Some(Duration::from_secs(1));
+        write_mode(dir.path(), "slow-fallback");
+        run(store.clone(), dir.path(), opts).unwrap();
+        let events: Vec<serde_json::Value> = trace_text(dir.path())
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert!(events.iter().any(|e| e["event"] == "fallback"));
+        assert!(events.iter().any(|e| e["event"] == "heartbeat"));
+        for event in events.iter().filter(|e| e["event"] == "heartbeat") {
+            assert_eq!(event["task_id"], id);
+            assert_eq!(event["agent_ok"], true);
+            assert_eq!(event["task_ok"], true);
+        }
+        assert_eq!(
+            store.task_get("p", id).unwrap().task.status,
+            Status::Completed
+        );
+        assert_eq!(store.team_stats("p").unwrap()["totals"]["calls"], 2);
     }
 
     #[test]

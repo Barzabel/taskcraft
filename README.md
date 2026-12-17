@@ -551,6 +551,7 @@ taskcraft-cli --model-config models.json agent run myproject --role developer --
 
 - `--task <id>` targets a specific card. Otherwise the worker atomically takes eligible work via the session-bound assignment protocol. By default it respects owner assignments (`--require-owner` remains accepted). Use `--any-owner` to explicitly opt out.
 - `--once` stops after one task. Otherwise the runner works until idle, skipping cards already attempted in this run and new repeats it just spawned.
+- After stopping the old process, inspect `agent resume myproject`. To continue an eligible ordinary attempt, supply the same `--agent-id`, `--task` and the old `--resume-attempt N` to `agent run`. The new attempt keeps the original lease length. The runner schedules renewals from the actual deadlines and keeps renewing across model changes.
 - `--approval-mode auto` opts into the [Qwen Code classifier](https://qwenlm.github.io/qwen-code-docs/en/users/features/approval-mode/). The existing default is `yolo`, which automatically approves tools. Use an isolated working directory. The runner sends the multiline brief over stdin.
 - `--reserve-microusd N` covers **one Qwen Code invocation**, including its internal tool loop and any classifier requests. Each fallback needs a new reservation. Set a realistic upper bound and provider-side limits. An unknown bill blocks further launches in a limited project until reconciliation.
 - `--max-handoffs N` skips ordinary tasks with at least N transfers since completion, including transfers before restart. An explicit target at the limit fails before model execution. Inspect its history and decide how to continue.
@@ -563,7 +564,7 @@ taskcraft-cli --model-config models.json agent run myproject --role developer --
 
 The MCP process started by `agent run` exposes nine project reads and `task_comment_add`. Use the task ID, author and role from the brief. A stale assignment can no longer post, even on retry. Standalone `taskcraft-cli mcp` keeps all 32 tools. The profile only limits that MCP connection. Shell commands, filesystem access and other clients need separate controls. Custom `--qwen-bin` wrappers must support a temporary JSON file as the `--mcp-config` argument.
 
-See the [runner contract, §29](docs/storage-and-tools-spec.md), [measurements and review](docs/flash-research.md) and [original design](docs/superpowers/specs/2026-12-03-multi-model-role-runner-design.md).
+See the [runner contract, §29](docs/storage-and-tools-spec.md), [report and MCP measurements](docs/flash-research.md), [resume and fallback experiment](docs/ergo-research.md) and [original design](docs/superpowers/specs/2026-12-03-multi-model-role-runner-design.md).
 
 ## Development
 
@@ -575,6 +576,7 @@ python scripts/probe_coordination.py # three MCP processes, inbox, overlap, help
 python scripts/probe_continuity.py   # restart, verification of a Git revision and usage coverage
 python scripts/probe_mcp.py      # MCP stdio end-to-end probe → PROBE OK
 python scripts/probe_runner.py   # scoped MCP, stale writes, report handling and CLI exits, offline
+python scripts/probe_runner.py --real-expiry  # also race a resumed runner past its first 60-second deadline
 python scripts/probe_parallel.py # concurrent writers: 2 processes × 5 creates × 10 rounds → PARALLEL OK
 python scripts/probe_ui.py       # board HTTP contract + human write actions → UI PROBE OK
 python scripts/probe_attachments.py # attachments: CLI + MCP task_get + preview route → PROBE ATTACHMENTS OK
