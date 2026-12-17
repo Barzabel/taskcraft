@@ -184,6 +184,8 @@ taskcraft-cli task context myproject 12 --pick 12/comment:1
 taskcraft-cli task sources myproject 13 --add 12 --comment-id 1
 ```
 
+Open a card on the board and copy the address to share that task, for example `/?project=myproject&task=12`.
+Reloading the address restores the card. Closing it restores the board address.
 Click the comment number to copy a local link such as `/?project=myproject&task=12&comment=1`.
 **Ответить** quotes the original. **Закрепить** saves the exact comment as evidence on another card.
 For MCP, use `comment_id` in a `task_context` pick or a `task_sources` entry. Omit `focus` for exact references.

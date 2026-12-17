@@ -949,7 +949,7 @@ textarea.input.comment-input { min-height: 72px; }
   let inflight = false;
   let projectsRequestSequence = 0;
   const drawerStack = [];    // open task ids, last = current
-  let pendingComment = null, linkedComment = null, activeComments = null;
+  let pendingLink = null, linkedComment = null, activeComments = null;
   let drawerReturnFocus = null;
   let drawerSnap = null;     // снимок данных открытой таски: перерисовка только при изменении
   let editingTaskId = null;
@@ -1450,8 +1450,8 @@ textarea.input.comment-input { min-height: 72px; }
     knowledge.reset();
     team.reset();
     state.missingLink = false;
-    state.commentLinkError = '';
-    pendingComment = null;
+    state.linkError = '';
+    pendingLink = null;
     showPrUpdates([]);
     boardGeneration += 1;
     projectEditGeneration += 1;
@@ -1521,9 +1521,9 @@ textarea.input.comment-input { min-height: 72px; }
       el.banner.dataset.kind = 'warn';
       el.banner.textContent = 'Проект из ссылки не найден. Открыт проект «' + state.project + '».';
       el.banner.hidden = false;
-    } else if (state.commentLinkError) {
+    } else if (state.linkError) {
       el.banner.dataset.kind = 'warn';
-      el.banner.textContent = state.commentLinkError;
+      el.banner.textContent = state.linkError;
       el.banner.hidden = false;
     } else {
       el.banner.hidden = true;
@@ -1650,14 +1650,13 @@ textarea.input.comment-input { min-height: 72px; }
     const url = new URL(location.href);
     const view = knowledge.projectBriefOpen() ? 'brief' : state.view;
     url.searchParams.set('project', state.project);
-    const target = linkedComment || pendingComment;
-    if (target && target.project === state.project) {
-      url.searchParams.set('task', target.task);
-      url.searchParams.set('comment', target.comment);
-    } else {
-      url.searchParams.delete('task');
-      url.searchParams.delete('comment');
-    }
+    const target = linkedComment || pendingLink;
+    const linked = target?.project === state.project;
+    const task = linked ? target.task : view === 'board' && drawerStack.at(-1);
+    if (task) url.searchParams.set('task', task);
+    else url.searchParams.delete('task');
+    if (linked && target.comment) url.searchParams.set('comment', target.comment);
+    else url.searchParams.delete('comment');
     if (view === 'board') url.searchParams.delete('view');
     else url.searchParams.set('view', view);
     if (url.href !== location.href) {
@@ -1683,14 +1682,19 @@ textarea.input.comment-input { min-height: 72px; }
       state.project = next ? next.name : null;
       resetBoard();
       state.missingLink = !!(requested && !linked && next);
-      if (params.has('comment') || params.has('task')) {
-        const valid = key => /^[1-9]\d*$/.test(params.get(key)) && Number.isSafeInteger(Number(params.get(key)));
-        if (linked && valid('task') && valid('comment')) {
-          pendingComment = { project: linked.name, task: Number(params.get('task')), comment: Number(params.get('comment')) };
-        } else state.commentLinkError = 'Неверная ссылка на комментарий.';
+      const hasComment = params.has('comment');
+      if (hasComment || params.has('task')) {
+        const valid = key => params.getAll(key).length === 1 &&
+          /^[1-9]\d*$/.test(params.get(key)) && Number.isSafeInteger(Number(params.get(key)));
+        if (linked && params.getAll('project').length === 1 && valid('task') && (!hasComment || valid('comment'))) {
+          pendingLink = {
+            project: linked.name, task: Number(params.get('task')),
+            comment: hasComment ? Number(params.get('comment')) : null,
+          };
+        } else state.linkError = hasComment ? 'Неверная ссылка на комментарий.' : 'Неверная ссылка на задачу.';
       }
       // Restore once, only for a project returned by the server, never on a poll.
-      if (linked && !pendingComment) {
+      if (linked && !pendingLink) {
         const view = params.get('view');
         if (view === 'team' || view === 'brief') {
           state.view = 'team';
@@ -1782,11 +1786,11 @@ textarea.input.comment-input { min-height: 72px; }
       state.loaded = true;
       setSync('ok', 'обновлено ' + fmtTime(new Date()));
       syncTasks(visibleTasks, withFlash);
-      if (pendingComment?.project === project) {
-        const target = pendingComment;
-        pendingComment = null;
+      if (pendingLink?.project === project) {
+        const target = pendingLink;
+        pendingLink = null;
         if (state.byId.has(target.task)) openDrawer(target.task, null, target.comment);
-        else state.commentLinkError = 'Задача #' + target.task + ' из ссылки недоступна.';
+        else state.linkError = 'Задача #' + target.task + ' из ссылки недоступна.';
       } else if (!el.drawerRoot.hidden) activeComments?.refresh();
       if (state.view === 'team') team.refresh();
       if (state.view === 'search' && !withFlash) knowledge.refreshOwners();
@@ -2665,9 +2669,8 @@ textarea.input.comment-input { min-height: 72px; }
     const t = state.byId.get(id);
     if (!t) return;
     linkedComment = comment ? { project: state.project, task: id, comment } : null;
-    state.commentLinkError = '';
+    state.linkError = '';
     activeComments = null;
-    updateAddress();
     // Форма и drawer взаимоисключащи (§8.2).
     closeForm();
     pendingTransferForStatus = null; // clear any pending transfer state
@@ -2678,6 +2681,7 @@ textarea.input.comment-input { min-height: 72px; }
       drawerReturnFocus = origin || (entry ? entry.el.querySelector('.card-subject') : null);
     }
     drawerStack.push(id);
+    updateAddress();
     renderDrawer(t);
     markOpen(id);
     el.drawerRoot.hidden = false;
@@ -2686,13 +2690,11 @@ textarea.input.comment-input { min-height: 72px; }
   function closeDrawer() {
     const wasOpen = !el.drawerRoot.hidden;
     activeComments = null;
-    if (linkedComment) {
-      linkedComment = null;
-      updateAddress();
-    }
+    linkedComment = null;
     const returnTo = drawerReturnFocus;
     el.drawerRoot.hidden = true;
     drawerStack.length = 0;
+    if (wasOpen) updateAddress();
     drawerReturnFocus = null;
     drawerSnap = null;
     pendingTransferForStatus = null;
