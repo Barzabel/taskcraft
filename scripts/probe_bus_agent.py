@@ -140,7 +140,7 @@ def scenario_claim_race(exe: str, script: str, data_dir: str, project: str) -> N
         check(f"race: {agent_id} вышел штатно (rc 0)", rc == 0, stderr[-400:])
         check(f"race: {agent_id} без traceback", "Traceback" not in stderr, stderr[-400:])
         check(f"race: {agent_id} видит все инструменты",
-              "Tools OK: 31 tools" in stderr and "tools mismatch" not in stderr, stderr[:400])
+              "Tools OK: 32 tools" in stderr and "tools mismatch" not in stderr, stderr[:400])
     losses = sum(stderr.count("lost claim race") for _, _, stderr in outs.values())
     check("race: гонка claim реально произошла (проигравший не упал)", losses >= 1, f"losses={losses}")
     log(f"[race] observed claim-race losses: {losses}")

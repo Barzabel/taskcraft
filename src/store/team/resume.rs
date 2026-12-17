@@ -71,10 +71,19 @@ impl Store {
 
     pub fn local_registration(&self, project: &str, agent: &str) -> Result<AgentRegistration> {
         validate_agent(agent)?;
-        let reg = self
-            .load_agents(&self.project_dir(project)?, project)?
+        let agents = self.load_agents(&self.project_dir(project)?, project)?;
+        self.local_from_registry(project, agent, &agents).cloned()
+    }
+
+    pub(super) fn local_from_registry<'a>(
+        &self,
+        project: &str,
+        agent: &str,
+        agents: &'a AgentsFile,
+    ) -> Result<&'a AgentRegistration> {
+        let reg = agents
             .agents
-            .into_iter()
+            .iter()
             .find(|r| r.agent_id == agent)
             .ok_or_else(|| conflict("no registration to resume"))?;
         if !self.has_marker(project, agent, &reg.session_id, Some(&reg.registered_at))? {

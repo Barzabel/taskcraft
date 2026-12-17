@@ -2,16 +2,16 @@
 use super::*;
 use std::collections::BTreeSet;
 
-const PAGE_LIMIT: usize = 50;
+pub(super) const PAGE_LIMIT: usize = 50;
 
 #[derive(Debug, Serialize)]
 pub struct InboxPage {
     project: String,
     agent: String,
-    unread: usize,
+    pub(super) unread: usize,
     unread_tasks: usize,
     items: Vec<Value>,
-    unavailable: Vec<u64>,
+    pub(super) unavailable: Vec<u64>,
 }
 
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
@@ -57,7 +57,7 @@ fn invalid(reason: &str) -> StoreError {
 
 // Sample before reading, never after. The files are append-only, including on
 // other MCP processes. While idle we need only directory entries and lengths.
-fn comment_files(dir: &Path) -> Result<BTreeMap<u64, u64>> {
+pub(super) fn comment_files(dir: &Path) -> Result<BTreeMap<u64, u64>> {
     let mut files = BTreeMap::new();
     let entries = match fs::read_dir(dir.join("comments")) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(files),
@@ -162,8 +162,21 @@ impl Store {
         limit: usize,
     ) -> Result<InboxPage> {
         let registry = self.inbox_registry(dir, project, agent, session)?;
-        let cursors = registry.inbox_cursors.get(agent);
         let data = self.load_tasks(dir, project)?;
+        Ok(Self::project_inbox(
+            dir, &data, &registry, agent, files, limit,
+        ))
+    }
+
+    pub(super) fn project_inbox(
+        dir: &Path,
+        data: &TasksFile,
+        registry: &AgentsFile,
+        agent: &str,
+        files: &BTreeMap<u64, u64>,
+        limit: usize,
+    ) -> InboxPage {
+        let cursors = registry.inbox_cursors.get(agent);
         let mut unread = 0;
         let mut unread_tasks = 0;
         let mut unavailable = Vec::new();
@@ -212,14 +225,14 @@ impl Store {
                 }
             }
         }
-        Ok(InboxPage {
-            project: project.into(),
+        InboxPage {
+            project: data.project.clone(),
             agent: agent.into(),
             unread,
             unread_tasks,
             items: items.into_values().collect(),
             unavailable,
-        })
+        }
     }
 
     pub async fn agent_inbox(&self, request: InboxRequest) -> Result<InboxPage> {

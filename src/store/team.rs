@@ -9,12 +9,15 @@ mod brief;
 pub(crate) mod budget;
 mod coordination;
 mod inbox;
+mod presence;
 mod resume;
 mod stats;
+mod sync;
 pub use coordination::Intent;
 pub use inbox::{Ack, InboxRequest};
 pub use stats::Usage;
 pub(crate) use stats::valid_model;
+pub use sync::SyncRequest;
 
 #[derive(Debug, Clone, Deserialize, JsonSchema, Subcommand)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
@@ -935,26 +938,12 @@ impl Store {
             return Ok(json!({"project":project, "id":id, "attempts":attempts, "checks":checks}));
         }
         let agents = self.load_agents(&dir, project)?;
-        let mut tasks: Vec<_> = data
-            .tasks
-            .iter()
-            .filter(|t| {
-                matches!(
-                    t.status,
-                    Status::Pending
-                        | Status::InProgress
-                        | Status::Blocked
-                        | Status::Review
-                        | Status::Testing
-                )
-            })
-            .collect();
-        tasks.sort_by_key(|t| (priority_rank(t.priority), t.id));
-        let placements: Vec<_> = tasks
-            .into_iter()
-            .map(|t| (t, placement(&data, &agents, t, &ts)))
-            .collect();
-        let (roster, suggestions) = coordination::recommend(&data, &agents, &placements, &ts);
+        let placements = placements(&data, &agents, &ts);
+        let coordination::Recommendations {
+            roster,
+            suggestions,
+            ..
+        } = coordination::recommend(&data, &agents, &placements, &ts);
         let queue: Vec<_> = placements
             .into_iter()
             .map(|(t, place)| {
@@ -989,6 +978,32 @@ struct Placement<'a> {
     available: Vec<&'a str>,
 }
 
+fn placements<'a>(
+    data: &'a TasksFile,
+    agents: &'a AgentsFile,
+    ts: &str,
+) -> Vec<(&'a Task, Placement<'a>)> {
+    let mut tasks: Vec<_> = data
+        .tasks
+        .iter()
+        .filter(|t| {
+            matches!(
+                t.status,
+                Status::Pending
+                    | Status::InProgress
+                    | Status::Blocked
+                    | Status::Review
+                    | Status::Testing
+            )
+        })
+        .collect();
+    tasks.sort_by_key(|t| (priority_rank(t.priority), t.id));
+    tasks
+        .into_iter()
+        .map(|t| (t, placement(data, agents, t, ts)))
+        .collect()
+}
+
 fn placement<'a>(data: &TasksFile, agents: &'a AgentsFile, t: &Task, ts: &str) -> Placement<'a> {
     let blockers: Vec<_> = t
         .blocked_by
@@ -1006,20 +1021,10 @@ fn placement<'a>(data: &TasksFile, agents: &'a AgentsFile, t: &Task, ts: &str) -
         })
         .map(|a| a.agent_id.as_str())
         .collect();
-    let history = data.work.assignments.get(&t.id);
-    let last = history.and_then(|items| items.last());
-    let session = if let Some(flow) = &t.workflow {
-        flow.attempts
-            .last()
-            .filter(|a| a.outcome.is_none())
-            .map(|a| &a.session)
-    } else {
-        last.filter(|a| a.outcome.is_none()).map(|a| &a.session)
-    };
-    let offline = session.is_some_and(|session| {
+    let offline = presence::open_attempt(data, t).is_some_and(|(session, _)| {
         !agents.agents.iter().any(|reg| {
             Some(&reg.agent_id) == t.claimed_by.as_ref()
-                && &reg.session_id == session
+                && reg.session_id == session
                 && !registration_expired(reg, ts)
                 && compatible(t, reg)
         })
@@ -1069,6 +1074,10 @@ fn queue_entry(
         "verified":t.workflow.is_some(), "reason":reason, "blockers":blockers, "available":available,
         "attempt":active_attempt.map(|a|a.id).or_else(||last.map(|a|a.number)), "last_note":note
     });
+    if t.claimed_by.is_some() {
+        entry["session_binding"] = json!(presence::binding(data, agents, t, ts));
+        entry["lease_expired"] = json!(lease_expired(t, ts));
+    }
     coordination::describe(&mut entry, data, t, ts);
     if let Some(wait) = project_work::critical::current_wait(data, t, ts) {
         entry["wait_reason"] = json!(wait);

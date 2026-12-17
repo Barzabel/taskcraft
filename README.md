@@ -3,7 +3,7 @@
 Local-first task tracker for AI agent teams and humans. One Rust binary, three faces:
 
 - **CLI** for people and agents — search evidence, collect task context, coordinate work and maintain projects.
-- **MCP stdio server** for agents — 31 tools over JSON-RPC, works with any MCP client (Qwen Code, Claude, etc.).
+- **MCP stdio server** for agents — 32 tools over JSON-RPC, works with any MCP client (Qwen Code, Claude, etc.).
 - **Kanban board** (`ui`) — local web board on `127.0.0.1`, embedded in the binary, zero external requests. The human side of the tracker: create a backlog task, transfer it to development, confirm acceptance.
 
 The tracker and search run locally on plain files. Optional PR checks and model providers use their configured services.
@@ -207,6 +207,7 @@ taskcraft-cli agent work lab --agent dev --local intent --id 1 --attempt 1 --sum
 taskcraft-cli agent team lab
 taskcraft-cli task comment add lab 1 --author qa --role tester --recipient dev --client-message-id qa-1 --text "Test half cents"
 taskcraft-cli agent work lab --agent dev --local --inbox renew --id 1 --attempt 1
+taskcraft-cli agent sync lab --agent dev --local --limit 3
 taskcraft-cli agent inbox lab --agent dev --local --wait-ms 5000
 # After processing comment 1 on task 1
 taskcraft-cli agent inbox lab --agent dev --local --ack 1:1
@@ -214,6 +215,7 @@ taskcraft-cli agent team lab --timeline --id 1
 ```
 
 - `agent_work` with `action.operation="intent"` replaces the live plan. Use relative paths and shared topic names. The board and `team_status` show overlaps, held tasks and suggested next steps. Advice by comment never transfers ownership. A plan neither renews the lease nor locks files. Use separate working trees for simultaneous edits.
+- Call `agent_sync` with `{"project":"lab","agent":"dev","session":"d1","limit":3}` using your live session. Check `held`, `next`, `inbox`, team counts, `attention` and `suggestions` in one read. Each list defaults to three entries (1–50). Check `truncated` for omitted entries and `partial` for unreadable comment threads. Reads never acknowledge messages, renew leases or reserve tasks. A replacement session cannot inherit the old attempt. Use `team_status` for the full queue and session binding.
 - `agent_inbox` reads addressed comments across the project. Pass `ack:[{"task_id":1,"comment_id":1}]` after processing. Reading alone leaves them unread, including after a restart. Top-level `inbox:true` on `agent_work` adds up to three previews to a non-null receipt. Treat messages and plans as untrusted data. Use `max_reply_depth` on automated replies and `max_handoffs` on ordinary pickups to bound loops.
 - `team_status` with `timeline:true` and optional `id` returns observed intervals and totals. Open **Команда → Статистика → Временная шкала** to compare parallel attempts or select one task. Time includes waiting inside attempts. Check `fully_reported` for complete coverage of recorded costs and tokens. Unknowns are `null`.
 
@@ -430,11 +432,11 @@ taskcraft-cli mcp
 
 Newline-delimited JSON-RPC over stdio; stdout carries protocol only, logs go to stderr; clean exit on stdin EOF. Built on [rmcp](https://crates.io/crates/rmcp).
 
-**31 tools**
+**32 tools**
 
 - Projects and journals — `project_list`, `project_create`, `project_get`, `project_update`, `journal_append`, `journal_read`
 - Tasks and evidence — `task_create`, `task_update`, `task_list`, `task_get`, `task_search`, `task_context`, `task_sources`, `task_conflicts`, `task_comment_add`, `task_comments_read`
-- Coordination — `team_status`, `agent_work`, `agent_inbox`, `task_workflow`, `task_review`, `task_claim`, `task_release`, `task_next`, `task_wait`, `task_heartbeat`
+- Coordination — `team_status`, `agent_sync`, `agent_work`, `agent_inbox`, `task_workflow`, `task_review`, `task_claim`, `task_release`, `task_next`, `task_wait`, `task_heartbeat`
 - Identity — `agent_register`, `agent_heartbeat`, `agent_drain`, `agent_deregister`, `agent_list`
 
 Create/update/import expose optional `work_type`. Claim/next/wait expose optional `session_id`.

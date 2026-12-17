@@ -98,7 +98,7 @@ impl Intent {
     }
 }
 
-fn current<'a>(data: &'a TasksFile, task: &'a Task, ts: &str) -> Option<&'a Intent> {
+pub(super) fn current<'a>(data: &'a TasksFile, task: &'a Task, ts: &str) -> Option<&'a Intent> {
     if task.status != Status::InProgress || lease_expired(task, ts) {
         return None;
     }
@@ -182,32 +182,107 @@ impl Store {
     }
 }
 
-/// One suggestion per idle agent and per task. Queue order and claim semantics are unchanged.
-pub(super) fn recommend(
-    data: &TasksFile,
-    agents: &AgentsFile,
-    queue: &[(&Task, Placement<'_>)],
-    ts: &str,
-) -> (Vec<Value>, BTreeMap<u64, String>) {
-    let mut held = BTreeMap::<&str, Vec<u64>>::new();
-    for task in &data.tasks {
-        if task.status != Status::Deleted
-            && !lease_expired(task, ts)
-            && let Some(agent) = task.claimed_by.as_deref()
-        {
-            held.entry(agent).or_default().push(task.id);
+#[derive(Clone, Copy)]
+struct Candidate<'a> {
+    name: &'a str,
+    session: &'a str,
+}
+
+/// Process tasks in recommendation order. A shortest augmenting path prefers a
+/// free session and never drops an earlier task. Keep the eligible name on each
+/// edge: aliases of one session can have different roles and capabilities.
+fn match_sessions<'a>(graph: &[&[Candidate<'a>]]) -> Vec<Option<Candidate<'a>>> {
+    use std::collections::{HashMap, VecDeque};
+    let mut assigned = vec![None; graph.len()];
+    let mut occupied = HashMap::<&str, usize>::new();
+    let mut via = HashMap::new();
+    let mut pending = VecDeque::new();
+    for start in 0..graph.len() {
+        via.clear();
+        pending.clear();
+        pending.push_back(start);
+        'search: while let Some(task) = pending.pop_front() {
+            for &candidate in graph[task] {
+                let mut session = candidate.session;
+                if via.contains_key(session) {
+                    continue;
+                }
+                via.insert(session, (task, candidate));
+                if let Some(&other) = occupied.get(session) {
+                    pending.push_back(other);
+                    continue;
+                }
+                loop {
+                    let (index, choice) = via[session];
+                    occupied.insert(session, index);
+                    let Some(previous) = assigned[index].replace(choice) else {
+                        break 'search;
+                    };
+                    session = previous.session;
+                }
+            }
         }
     }
+    assigned
+}
+
+struct Capacity<'a> {
+    held: BTreeMap<&'a str, Vec<u64>>,
+    sessions: BTreeMap<&'a str, &'a str>,
+    busy: HashSet<&'a str>,
+}
+
+fn capacity<'a>(data: &'a TasksFile, agents: &'a AgentsFile, ts: &str) -> Capacity<'a> {
+    let mut held = BTreeMap::<&str, Vec<u64>>::new();
+    let mut busy = HashSet::new();
     // Registration aliases with the same session are not independent capacity.
     let sessions: BTreeMap<_, _> = agents
         .agents
         .iter()
         .map(|a| (a.agent_id.as_str(), a.session_id.as_str()))
         .collect();
-    let mut busy: HashSet<_> = held
-        .keys()
-        .filter_map(|name| sessions.get(name).copied())
-        .collect();
+    for task in &data.tasks {
+        if task.status != Status::Deleted
+            && !lease_expired(task, ts)
+            && let Some(agent) = task.claimed_by.as_deref()
+        {
+            let registered = sessions.get(agent).copied();
+            let original = presence::claim_session(data, task);
+            // Keep both sessions out of advice until lease expiry, but never
+            // attribute the previous session's claim to its replacement.
+            busy.extend(original);
+            busy.extend(registered);
+            if original.is_none() || original == registered {
+                held.entry(agent).or_default().push(task.id);
+            }
+        }
+    }
+    Capacity {
+        held,
+        sessions,
+        busy,
+    }
+}
+
+pub(super) struct Recommendations<'a> {
+    pub roster: Vec<Value>,
+    pub suggestions: BTreeMap<u64, String>,
+    // Internal only. Session identifiers must never enter the public view.
+    pub busy: HashSet<&'a str>,
+}
+
+/// One suggestion per idle agent and per task. Queue order and claim semantics are unchanged.
+pub(super) fn recommend<'a>(
+    data: &'a TasksFile,
+    agents: &'a AgentsFile,
+    queue: &[(&Task, Placement<'_>)],
+    ts: &str,
+) -> Recommendations<'a> {
+    let Capacity {
+        mut held,
+        sessions,
+        busy,
+    } = capacity(data, agents, ts);
     let mut choices = Vec::new();
     for (t, place) in queue {
         let (rank, action, candidates) = if matches!(place.reason, Reason::Ready | Reason::Expired)
@@ -251,9 +326,14 @@ pub(super) fn recommend(
         } else {
             continue;
         };
+        let mut seen = HashSet::new();
         let idle: Vec<_> = candidates
             .into_iter()
-            .filter(|name| !busy.contains(sessions[name]))
+            .filter_map(|name| {
+                let session = sessions[name];
+                (!busy.contains(session) && seen.insert(session))
+                    .then_some(Candidate { name, session })
+            })
             .collect();
         if !idle.is_empty() {
             choices.push((
@@ -267,13 +347,11 @@ pub(super) fn recommend(
     choices.sort_by_key(|c| c.0);
     let mut suggestions = BTreeMap::new();
     let mut next = BTreeMap::new();
-    for (_, action, candidates, t) in choices {
-        if let Some(name) = candidates
-            .into_iter()
-            .find(|name| busy.insert(sessions[name]))
-        {
+    let graph: Vec<_> = choices.iter().map(|c| c.2.as_slice()).collect();
+    for ((_, action, _, t), matched) in choices.iter().zip(match_sessions(&graph)) {
+        if let Some(Candidate { name, .. }) = matched {
             let mut advice = json!({"id":t.id,"action":action});
-            if action == "task_comment_add" {
+            if *action == "task_comment_add" {
                 advice["recipient"] = json!(t.claimed_by);
             }
             next.insert(name, advice);
@@ -291,7 +369,11 @@ pub(super) fn recommend(
             "held":held.remove(name).unwrap_or_default(),"next":next.remove(name)})
         })
         .collect();
-    (roster, suggestions)
+    Recommendations {
+        roster,
+        suggestions,
+        busy,
+    }
 }
 
 pub(super) fn describe(entry: &mut Value, data: &TasksFile, t: &Task, ts: &str) {
@@ -344,6 +426,119 @@ mod tests {
     fn plan(id: u64, path: &str, topic: &str) -> Value {
         json!({"operation":"intent","id":id,"attempt":1,"summary":"Study shared checks",
                "paths":[path],"topics":[topic]})
+    }
+
+    #[test]
+    fn reassigns_analyst_to_cover_both_development_tasks() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::new(dir.path());
+        s.project_create("p").unwrap();
+        for (name, roles) in [
+            ("a", vec!["analyst", "developer"]),
+            ("b", vec!["analyst"]),
+            ("c", vec!["developer"]),
+        ] {
+            s.agent_register(
+                "p",
+                name,
+                None,
+                roles.into_iter().map(String::from).collect(),
+                vec![],
+                None,
+            )
+            .unwrap();
+        }
+        for kind in ["analysis", "development", "development", "development"] {
+            s.task_create_with_work_type(
+                "p",
+                kind,
+                "",
+                Some("pending"),
+                None,
+                None,
+                None,
+                Some(kind),
+            )
+            .unwrap();
+        }
+        let file = dir.path().join("p/tasks.json");
+        let before = fs::read(&file).unwrap();
+        let status = s.team_status("p", None).unwrap();
+        let queue = &status["queue"];
+        assert_eq!(queue[0]["suggested_agent"], "b");
+        assert_eq!(queue[1]["suggested_agent"], "c");
+        assert_eq!(queue[2]["suggested_agent"], "a");
+        assert!(queue[3]["suggested_agent"].is_null());
+        assert_eq!(status, s.team_status("p", None).unwrap());
+        assert_eq!(before, fs::read(file).unwrap());
+    }
+
+    #[test]
+    fn replacement_does_not_inherit_claim_or_free_old_alias() {
+        let (_dir, s) = setup();
+        act(&s, "dev", json!({"operation":"take","id":1})).unwrap();
+        s.agent_deregister("p", "dev", "s-dev").unwrap();
+        s.agent_register(
+            "p",
+            "dev",
+            Some("new"),
+            vec!["developer".into()],
+            vec![],
+            None,
+        )
+        .unwrap();
+        let status = s.team_status("p", None).unwrap();
+        assert_eq!(status["queue"][0]["reason"], "disconnected");
+        assert_eq!(status["queue"][1]["suggested_agent"], "other");
+        for agent in &status["agents"].as_array().unwrap()[0..2] {
+            assert_eq!(agent["held"], json!([]));
+            assert!(agent["next"].is_null());
+        }
+    }
+
+    #[test]
+    fn all_four_by_three_graphs_match_exhaustive_search() {
+        // Each row can be skipped or use one free session. Prefer more covered
+        // tasks, then the earliest covered rows in recommendation order.
+        fn best(rows: &[u16], used: u16) -> (u32, u16) {
+            let Some((&row, rest)) = rows.split_first() else {
+                return (0, 0);
+            };
+            let mut result = best(rest, used);
+            for bit in [1, 2, 4] {
+                if row & !used & bit != 0 {
+                    let (count, mask) = best(rest, used | bit);
+                    result = result.max((count + 1, mask | (1 << rest.len())));
+                }
+            }
+            result
+        }
+        for edges in 0..4096u16 {
+            let rows = [0, 3, 6, 9].map(|shift| (edges >> shift) & 7);
+            let options = rows.map(|row| {
+                ["a", "b", "c"]
+                    .into_iter()
+                    .enumerate()
+                    .filter(|(i, _)| row & (1 << i) != 0)
+                    .map(|(_, name)| Candidate {
+                        name,
+                        session: name,
+                    })
+                    .collect::<Vec<_>>()
+            });
+            let result = match_sessions(&options.each_ref().map(Vec::as_slice));
+            let mut seen = HashSet::new();
+            let mut mask = 0u16;
+            for (row, choice) in options.iter().zip(result) {
+                mask <<= 1;
+                if let Some(candidate) = choice {
+                    assert!(row.iter().any(|c| c.name == candidate.name));
+                    assert!(seen.insert(candidate.session));
+                    mask |= 1;
+                }
+            }
+            assert_eq!((mask.count_ones(), mask), best(&rows, 0), "{rows:?}");
+        }
     }
 
     #[test]

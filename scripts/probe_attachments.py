@@ -39,7 +39,7 @@ from pathlib import Path
 DEFAULT_EXE = str(
     Path(__file__).resolve().parent.parent / "target" / "release" / "taskcraft-cli.exe"
 )
-EXPECTED_TOOLS = 31
+EXPECTED_TOOLS = 32
 JPEG_BYTES = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01 menu photo payload \xff\xd9"
 OCR_TEXT = "\ufeffменю на неделю:\r\n- борщ 250\r\n- салат 180"
 OCR_NORMALIZED = "меню на неделю:\n- борщ 250\n- салат 180\n"

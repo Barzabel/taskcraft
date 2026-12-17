@@ -22,7 +22,16 @@ window.TaskCraftTeam = function ({
     tester: 'Тестировщик',
     agent: 'Агент',
   };
-  const names = { active: 'На связи', draining: 'Завершает работу', expired: 'Нет связи' };
+  const names = { active: 'Регистрация действует', draining: 'Регистрация действует · без новых задач', expired: 'Регистрация истекла' };
+  const bindings = {
+    current: 'Текущая сессия',
+    replaced: 'Прежняя сессия',
+    expired: 'Регистрация истекла',
+    missing: 'Нет регистрации',
+    unbound: 'Без привязки к сессии',
+  };
+  const binding = (t) => bindings[t.session_binding] || 'Сессия неизвестна';
+  const expired = (t) => t.lease_expired ?? (t.reason === 'expired');
   const reasons = {
     wait_external: 'Ожидание внешнего сервиса', wait_answer: 'Ожидание ответа',
     wait_resource: 'Ожидание ресурса', wait_review: 'Ожидание проверки',
@@ -327,11 +336,8 @@ window.TaskCraftTeam = function ({
     };
     return button;
   }
-  function person(a) {
+  function person(a, claims) {
     const next = a.next;
-    const load = a.held?.length
-      ? 'В работе ' + a.held.map((id) => '#' + id).join(', ')
-      : a.state === 'active' ? 'Нет активных задач' : '';
     return h(
       'div',
       { class: 'find-entry' },
@@ -343,11 +349,20 @@ window.TaskCraftTeam = function ({
       ),
       h('div', { class: 'team-reason', text: a.roles.map((r) => roles[r] || r).join(', ') }),
       a.capabilities.length ? h('div', { class: 'hit-meta', text: a.capabilities.join(' · ') }) : null,
-      load ? h('div', { class: 'team-reason', text: load }) : null,
+      h('div', { class: 'hit-meta', text: 'Последний контакт · ' + (a.last_seen_at ? fmtDateTime(a.last_seen_at) : 'нет данных') }),
+      claims.map((t) => {
+        const own = t.session_binding === 'current' && !expired(t) && t.reason === 'working';
+        return h('div', { class: 'team-reason' },
+          taskLink(t.id, '#' + t.id, 'claim-' + t.id), ' · ',
+          own ? t.intent?.summary || 'Захват текущей сессии' :
+            h('span', { class: 'team-issue', text: expired(t) ? 'Срок захвата истёк' :
+              t.session_binding === 'current' ? 'Сессия недоступна для задачи' : binding(t) }),
+          own && t.wait_reason ? h('div', { class: 'team-issue', text: reasons[t.wait_reason] }) : null);
+      }),
+      !claims.length && a.state === 'active' ? h('div', { class: 'team-reason', text: 'Нет захваченных задач' }) : null,
       next ? taskLink(next.id, next.action === 'task_comment_add'
         ? 'Помочь ' + next.recipient + ' в #' + next.id
         : 'Можно взять #' + next.id, 'agent-' + a.agent) : null,
-      h('div', { class: 'hit-meta', text: 'Последняя связь ' + fmtDateTime(a.last_seen_at) }),
     );
   }
   function task(t) {
@@ -355,25 +370,23 @@ window.TaskCraftTeam = function ({
     title.dataset.teamId = t.id;
     const plan = t.intent;
     const scope = plan ? [...plan.paths, ...plan.topics].join(' · ') : '';
-    const available = t.available.join(', ');
+    const offer = t.reason === 'ready' || t.reason === 'expired';
+    const suggestion = offer ? t.suggested_agent : null;
+    const candidates = offer ? t.available.filter((name) => name !== suggestion) : [];
+    const claim = t.claimed_by && [t.claimed_by, binding(t),
+      expired(t) ? 'Срок захвата истёк' : t.lease_until ? 'Захват до ' + fmtDateTime(t.lease_until) : 'Без срока',
+    ].join(' · ');
     const reason = {
-      working: 'В работе у ' + t.claimed_by + ' до ' + fmtDateTime(t.lease_until),
-      disconnected:
-        'Сессия ' +
-        t.claimed_by +
-        ' недоступна. Задачу можно будет забрать после ' +
-        fmtDateTime(t.lease_until),
+      disconnected: 'Сессия недоступна для задачи. Проверьте возможность возобновления.',
       dependencies: 'Ждёт ' + t.blockers.map((id) => '#' + id).join(', '),
       unstaffed: t.owner
         ? 'Назначен ' + t.owner + ' · нет доступного исполнителя'
-        : 'Нет активного агента для этой работы',
+        : 'Нет подходящего исполнителя',
       manual: 'Вне очереди агентов' + (t.owner ? ' · ' + t.owner : ''),
       blocked: 'Заблокирована вручную',
       human: 'Нужен человек для приёмки',
-      expired: 'Срок работы ' + t.claimed_by + ' истёк' + (available ? ' · могут забрать: ' + available : ''),
-      ready: 'Могут забрать: ' + available,
     }[t.reason];
-    const tone = ['working', 'ready'].includes(t.reason)
+    const tone = t.reason === 'working' && t.session_binding === 'current' && !expired(t)
       ? 'team-live'
       : t.reason === 'manual'
         ? ''
@@ -394,11 +407,15 @@ window.TaskCraftTeam = function ({
           .join(' · '),
       }),
       h('div', { class: 'hit-head' }, title, contextButton(t.id)),
-      h('div', { class: 'team-reason ' + tone, text: reason }),
+      claim || reason ? h('div', { class: 'team-reason ' + tone, text: [claim, reason].filter(Boolean).join(' · ') }) : null,
+      suggestion ? h('div', { class: 'team-reason team-live', text: 'Рекомендуем ' + suggestion }) : null,
+      candidates.length
+        ? h('div', { class: 'hit-meta', text: (suggestion ? 'Другие кандидаты' : 'Кандидаты') + ' · ' + candidates.join(', ') })
+        : null,
       t.wait_reason ? h('div', { class: 'team-reason team-issue', text: reasons[t.wait_reason] + ' · сообщил исполнитель' }) : null,
       t.repeated_stage ? h('div', { class: 'team-reason team-issue',
         text: 'Повторный этап. Передач с начала цикла — ' + t.handoffs }) : null,
-      plan ? h('div', { class: 'team-plan', text: plan.summary }) : null,
+      plan ? h('div', { class: 'team-plan', text: 'План попытки · ' + plan.summary }) : null,
       scope ? h('div', { class: 'hit-meta', text: scope }) : null,
       (t.overlaps || []).map((other) =>
         h('div', { class: 'team-reason team-issue' },
@@ -425,7 +442,7 @@ window.TaskCraftTeam = function ({
         working: 'В работе',
         unstaffed: 'Нет исполнителя',
         dependencies: 'Ждут зависимостей',
-        disconnected: 'Нет связи',
+        disconnected: 'Сессия недоступна',
         expired: 'Истёк срок',
         blocked: 'Заблокированы',
         manual: 'Вручную',
@@ -439,9 +456,16 @@ window.TaskCraftTeam = function ({
       if (previous === snapshot) return;
       previous = snapshot;
       const focused = document.activeElement?.dataset.teamFocus;
+      // A name can outlive a session. Keep the attempt's binding alongside its ID.
+      const claims = new Map();
+      for (const t of data.queue) {
+        if (!t.claimed_by) continue;
+        if (!claims.has(t.claimed_by)) claims.set(t.claimed_by, []);
+        claims.get(t.claimed_by).push(t);
+      }
       people.replaceChildren(
         ...(data.agents.length
-          ? data.agents.map(person)
+          ? data.agents.map((a) => person(a, claims.get(a.agent) || []))
           : [
               empty(
                 'Пока нет зарегистрированных агентов. Подключите исполнителя через agent_register или CLI.',

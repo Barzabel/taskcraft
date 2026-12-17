@@ -72,7 +72,7 @@ fn summarize(data: &TasksFile, agents: &AgentsFile, ts: &str, budget: usize) -> 
         .count();
     let latest = tasks.iter().map(|t| t.updated_at.as_str()).max();
     let mut header = format!(
-        "{} · задач {} · агентов на связи {}",
+        "{} · задач {} · активных регистраций {}",
         knowledge::shorten(&one_line(&data.project), 60),
         tasks.len(),
         active
@@ -189,7 +189,7 @@ fn summarize(data: &TasksFile, agents: &AgentsFile, ts: &str, budget: usize) -> 
                     Reason::Expired => (&mut attention, format!("Истёк срок · {claimed}")),
                     Reason::Disconnected => (
                         &mut attention,
-                        format!("Нет связи · {claimed} · до {}", until()),
+                        format!("Нет подходящей регистрации · {claimed} · до {}", until()),
                     ),
                     Reason::Human => (&mut attention, "Ждёт приёмки".into()),
                     Reason::Manual => (&mut working, format!("{stage}{assigned}")),

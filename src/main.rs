@@ -142,6 +142,20 @@ enum BudgetCmd {
 
 #[derive(Subcommand)]
 enum AgentCmd {
+    /// Read personal work, inbox and team summary without acknowledging or renewing.
+    Sync {
+        project: Option<String>,
+        #[arg(long)]
+        agent: String,
+        #[arg(long, required_unless_present = "local")]
+        session: Option<String>,
+        /// Use the session registered by this local account.
+        #[arg(long, conflicts_with = "session")]
+        local: bool,
+        /// Maximum entries per list (1..50, default 3).
+        #[arg(long)]
+        limit: Option<usize>,
+    },
     /// Read addressed comments across cards. Only explicitly acknowledged items are marked read.
     Inbox {
         project: Option<String>,
@@ -1245,6 +1259,7 @@ fn resolve_command_project(
             AgentCmd::Team { project, .. }
             | AgentCmd::Budget { project, .. }
             | AgentCmd::Inbox { project, .. }
+            | AgentCmd::Sync { project, .. }
             | AgentCmd::Stats { project }
             | AgentCmd::Resume { project, .. }
             | AgentCmd::Work { project, .. }
@@ -2187,6 +2202,25 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
                         )?)?
                     );
                 }
+            }
+            AgentCmd::Sync {
+                project,
+                agent,
+                session,
+                local: _,
+                limit,
+            } => {
+                let project = project.unwrap();
+                let summary = match session {
+                    Some(session) => store.agent_sync(store::team::SyncRequest {
+                        project,
+                        agent,
+                        session,
+                        limit,
+                    }),
+                    None => store.agent_sync_local(&project, &agent, limit),
+                }?;
+                println!("{}", serde_json::to_string_pretty(&summary)?);
             }
             AgentCmd::Inbox {
                 project,

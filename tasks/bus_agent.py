@@ -205,6 +205,7 @@ def run_agent(
         tool_names = {t["name"] for t in tools}
         expected = {
             "agent_inbox",
+            "agent_sync",
             "task_conflicts",
             "task_search", "task_context", "task_sources", "task_review", "agent_work", "team_status",
             "task_workflow", "project_list", "project_create", "project_get", "project_update",
