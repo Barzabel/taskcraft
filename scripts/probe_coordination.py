@@ -19,8 +19,8 @@ P = {"project": PROJECT}
 
 
 @contextmanager
-def connected(exe, data):
-    client = McpStdioClient(str(exe), str(data))
+def connected(exe, data, *, mcp_args=()):
+    client = McpStdioClient(str(exe), str(data), mcp_args=mcp_args)
     try:
         client.request("initialize", {
             "protocolVersion": "2025-06-18", "capabilities": {},

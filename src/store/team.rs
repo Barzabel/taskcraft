@@ -226,7 +226,14 @@ impl Assignment {
             && t.claimed_by.as_ref() == Some(&self.agent)
     }
 
-    fn is_current(&self, t: &Task, agent: &str, session: &str, attempt: u64, ts: &str) -> bool {
+    pub(super) fn is_current(
+        &self,
+        t: &Task,
+        agent: &str,
+        session: &str,
+        attempt: u64,
+        ts: &str,
+    ) -> bool {
         self.number == attempt
             && self.agent == agent
             && self.session == session

@@ -61,7 +61,19 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Run the MCP server over stdio (stdout carries only the protocol).
-    Mcp,
+    Mcp {
+        /// Limit this server to the runner's project and current work attempt.
+        #[arg(long, allow_hyphen_values = true, requires_all = ["runner_task", "runner_agent", "runner_role", "runner_attempt"])]
+        runner_project: Option<String>,
+        #[arg(long, requires = "runner_project", value_parser = clap::value_parser!(u64).range(1..))]
+        runner_task: Option<u64>,
+        #[arg(long, requires = "runner_project", allow_hyphen_values = true)]
+        runner_agent: Option<String>,
+        #[arg(long, requires = "runner_project")]
+        runner_role: Option<String>,
+        #[arg(long, requires = "runner_project", value_parser = clap::value_parser!(u64).range(1..))]
+        runner_attempt: Option<u64>,
+    },
     /// Serve the board on 127.0.0.1 (stop with Ctrl+C).
     Ui {
         /// TCP port to listen on
@@ -309,6 +321,9 @@ enum AgentCmd {
         /// Qwen Code tool approval. Use auto for the classifier on supported clients.
         #[arg(long, value_enum, default_value = "yolo")]
         approval_mode: runner::ApprovalMode,
+        /// Require a structured report and exit unsuccessfully if any task was released.
+        #[arg(long)]
+        strict_report: bool,
         /// Directory where the agent edits code (default: current dir)
         #[arg(long)]
         workdir: Option<PathBuf>,
@@ -1210,7 +1225,7 @@ fn normalize_omitted_project_args(command: &mut Command) -> anyhow::Result<()> {
             }
             JournalCmd::Read { .. } => Ok(()),
         },
-        Command::Mcp
+        Command::Mcp { .. }
         | Command::Ui { .. }
         | Command::Project { .. }
         | Command::Agent { .. }
@@ -1273,7 +1288,10 @@ fn resolve_command_project(
         Command::Journal { cmd } => match cmd {
             JournalCmd::Append { project, .. } | JournalCmd::Read { project, .. } => project,
         },
-        Command::Mcp | Command::Ui { .. } | Command::Project { .. } | Command::Model { .. } => {
+        Command::Mcp { .. }
+        | Command::Ui { .. }
+        | Command::Project { .. }
+        | Command::Model { .. } => {
             return Ok(());
         }
     };
@@ -1434,7 +1452,28 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
         store.bind_docs(&binding, &cwd)?;
     }
     match cli.command {
-        Command::Mcp => mcp::serve_stdio(store).await?,
+        Command::Mcp {
+            runner_project,
+            runner_task,
+            runner_agent,
+            runner_role,
+            runner_attempt,
+        } => {
+            let scope = match (
+                runner_project,
+                runner_task,
+                runner_agent,
+                runner_role,
+                runner_attempt,
+            ) {
+                (None, None, None, None, None) => None,
+                (Some(project), Some(task), Some(agent), Some(role), Some(attempt)) => Some(
+                    store::RunnerScope::new(project, task, agent, role, attempt)?,
+                ),
+                _ => anyhow::bail!("incomplete runner scope"),
+            };
+            mcp::serve_stdio(store, scope).await?
+        }
         Command::Ui { port } => ui::serve(store, port.unwrap_or(ui::DEFAULT_PORT)).await?,
         Command::Model { cmd } => match cmd {
             ModelCmd::List { json } => {
@@ -2352,6 +2391,7 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
                 task,
                 qwen_bin,
                 approval_mode,
+                strict_report,
                 workdir,
                 once,
                 dry_run,
@@ -2379,6 +2419,7 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
                     model_config: model_config.clone(),
                     qwen_bin: qwen_bin.unwrap_or_else(|| PathBuf::from("qwen")),
                     approval_mode,
+                    strict_report,
                     workdir: workdir.unwrap_or_else(|| cwd.to_path_buf()),
                     once,
                     dry_run,
@@ -2542,6 +2583,41 @@ mod tests {
     }
 
     #[test]
+    fn mcp_accepts_only_a_complete_runner_profile_or_no_profile() {
+        let args = [
+            "--runner-project",
+            "-p",
+            "--runner-task",
+            "1",
+            "--runner-agent",
+            "-bot",
+            "--runner-role",
+            "analyst",
+            "--runner-attempt",
+            "2",
+        ];
+        let parse = |args: &[&str]| {
+            Cli::try_parse_from(
+                ["taskcraft-cli", "mcp"]
+                    .into_iter()
+                    .chain(args.iter().copied()),
+            )
+        };
+        assert!(parse(&[]).is_ok());
+        assert!(parse(&args).is_ok());
+        for i in (0..args.len()).step_by(2) {
+            let mut partial = args.to_vec();
+            partial.drain(i..i + 2);
+            assert!(parse(&partial).is_err(), "{partial:?}");
+        }
+        for index in [3, 9] {
+            let mut invalid = args;
+            invalid[index] = "0";
+            assert!(parse(&invalid).is_err());
+        }
+    }
+
+    #[test]
     fn cli_parses_model_subcommands() {
         let cli = Cli::try_parse_from([
             "taskcraft-cli",
@@ -2623,7 +2699,7 @@ mod tests {
                 JournalCmd::Append { project, text, .. } => (project.clone(), text.clone()),
                 JournalCmd::Read { project, .. } => (project.clone(), None),
             },
-            Command::Mcp
+            Command::Mcp { .. }
             | Command::Ui { .. }
             | Command::Project { .. }
             | Command::Agent { .. }

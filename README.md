@@ -539,14 +539,14 @@ Config path: `--model-config <path>` (global flag), then env `TASKCRAFT_MODELS`,
 
 ### Agent run (P1–P3)
 
-`taskcraft-cli agent run [project] --role <role>` registers a worker, claims a task and runs it through the role-resolved model chain using headless Qwen Code. The harness owns register/claim/heartbeat/complete/release; the model only reads the task and works in `--workdir`.
+`taskcraft-cli agent run [project] --role <role>` registers a worker, claims a task and runs it through the role-resolved model chain using headless Qwen Code. TaskCraft manages the assignment, renewals, completion and release. The model can read the project, comment on its assigned task and work in `--workdir`.
 
 ```sh
 # show the resolved chain and command without touching the task
 taskcraft-cli --model-config models.json agent run myproject --role developer --task 12 --dry-run
 
 # run one task (Qwen Code must be on PATH; --qwen-bin overrides it)
-taskcraft-cli --model-config models.json agent run myproject --role developer --task 12 --once --workdir . --approval-mode auto --reserve-microusd 25000
+taskcraft-cli --model-config models.json agent run myproject --role developer --task 12 --once --workdir . --approval-mode auto --reserve-microusd 25000 --strict-report
 ```
 
 - `--task <id>` targets a specific card. Otherwise the worker atomically takes eligible work via the session-bound assignment protocol. By default it respects owner assignments (`--require-owner` remains accepted). Use `--any-owner` to explicitly opt out.
@@ -556,11 +556,14 @@ taskcraft-cli --model-config models.json agent run myproject --role developer --
 - `--max-handoffs N` skips ordinary tasks with at least N transfers since completion, including transfers before restart. An explicit target at the limit fails before model execution. Inspect its history and decide how to continue.
 - `--handoff-to testing` places a successful task in the next role's queue with a structured report. Without a handoff, success completes the task. Use the verified workflow for mandatory independent checks.
 - Verified-workflow cards are skipped; use `task workflow` for them.
-- Fallback follows `fallback_on` from the role policy. Each attempt is recorded in the task result/comments; `blocked`/`failed` outcomes and non-fallback errors release the task back to `pending`.
-- Trace JSONL is written to `data/<project>/runs/<run_id>.jsonl`: attempts, fallback, heartbeat, usage, final model. No API keys.
+- `--strict-report` is opt-in. Use it in automation to require one JSON report and get a nonzero exit code after cleanup if any card was released. A successful handoff counts as success. An idle run can exit zero with no work. By default a normal run still accepts prose and exit zero means the worker loop finished, even if a card returned to `pending`.
+- A malformed report produces `protocol_error` and releases the card without a model retry. Provider errors still follow `fallback_on`. Each invocation retains its reported usage and any unpriced reservation.
+- Read `run_finished` in `data/<project>/runs/<run_id>.jsonl` for `completed`, `handed_off` and `released`. The latter includes `blocked`, `failed` and `protocol_errors`. `loop_ok` tracks the worker loop and `ok` includes the strict exit policy.
 - `model check --probe` additionally checks each provider's `/models` endpoint through the system `curl` (any HTTP status means reachable).
 
-Design: [docs/superpowers/specs/2026-12-03-multi-model-role-runner-design.md](docs/superpowers/specs/2026-12-03-multi-model-role-runner-design.md).
+The MCP process started by `agent run` exposes nine project reads and `task_comment_add`. Use the task ID, author and role from the brief. A stale assignment can no longer post, even on retry. Standalone `taskcraft-cli mcp` keeps all 32 tools. The profile only limits that MCP connection. Shell commands, filesystem access and other clients need separate controls. Custom `--qwen-bin` wrappers must support a temporary JSON file as the `--mcp-config` argument.
+
+See the [runner contract, §29](docs/storage-and-tools-spec.md), [measurements and review](docs/flash-research.md) and [original design](docs/superpowers/specs/2026-12-03-multi-model-role-runner-design.md).
 
 ## Development
 
@@ -571,6 +574,7 @@ python scripts/probe_team.py     # two MCP processes, exclusive claim, role hand
 python scripts/probe_coordination.py # three MCP processes, inbox, overlap, help, retry and read comparison
 python scripts/probe_continuity.py   # restart, verification of a Git revision and usage coverage
 python scripts/probe_mcp.py      # MCP stdio end-to-end probe → PROBE OK
+python scripts/probe_runner.py   # scoped MCP, stale writes, report handling and CLI exits, offline
 python scripts/probe_parallel.py # concurrent writers: 2 processes × 5 creates × 10 rounds → PARALLEL OK
 python scripts/probe_ui.py       # board HTTP contract + human write actions → UI PROBE OK
 python scripts/probe_attachments.py # attachments: CLI + MCP task_get + preview route → PROBE ATTACHMENTS OK

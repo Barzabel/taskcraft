@@ -92,11 +92,11 @@ class ProbeError(Exception):
 class McpStdioClient:
     """Newline-delimited JSON-RPC over stdio; thread-safe request demux."""
 
-    def __init__(self, exe: str, data_dir: str, cwd: str | None = None):
+    def __init__(self, exe: str, data_dir: str, cwd: str | None = None, *, mcp_args=()):
         env = dict(os.environ)
         env["TASKCRAFT_DATA_DIR"] = data_dir  # probe owns the data dir
         self.proc = subprocess.Popen(
-            [exe, "mcp"],
+            [exe, "mcp", *mcp_args],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,

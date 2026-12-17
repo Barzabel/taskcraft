@@ -1,0 +1,176 @@
+"""Offline runner contract. A disposable project, actual stdio processes and a fake Qwen."""
+import argparse
+import json
+import os
+import shlex
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+from probe_coordination import P, PROJECT, connected, create, register, work, worker
+from probe_mcp import DEFAULT_EXE, EXPECTED_TOOLS, ProbeError
+
+
+def denied(client, tool, args):
+    try:
+        result = client.call_tool_raw(tool, args)
+    except ProbeError as exc:
+        assert "returned JSON-RPC error" in str(exc), exc
+    else:
+        assert result.get("isError"), (tool, result)
+
+
+def profile(task, agent, role, attempt):
+    return ["--runner-project", PROJECT, "--runner-task", str(task), "--runner-agent", agent,
+            "--runner-role", role, "--runner-attempt", str(attempt)]
+
+
+def probe_scope(exe, data, admin):
+    admin.call_tool("project_create", {"name": "other"})
+    admin.call_tool("task_create", {"project": "other", "subject": "private"})
+    register(admin, "dev", ["developer"])
+    register(admin, "qa", ["tester"])
+    create(admin, "Implement")
+    create(admin, "Another card")
+    card = dict(P, id=1)
+    attempt = admin.call_tool("agent_work", work("dev", "take", id=1))["attempt"]
+    scope = profile(1, "dev", "developer", attempt)
+    reads = {
+        "project_get": P, "task_list": P, "task_get": dict(P, id=2),
+        "task_search": dict(P, query="Implement"), "team_status": P, "journal_read": P,
+        "task_context": card, "task_comments_read": card, "task_conflicts": card,
+    }
+    post = dict(card, author="dev", role="developer", recipient="qa", text="Ready", client_message_id="dev-1")
+    full = admin.request("tools/list", {})["tools"]
+    assert {t["name"] for t in full} == EXPECTED_TOOLS
+    with connected(exe, data, mcp_args=scope) as dev:
+        limited = dev.request("tools/list", {})["tools"]
+        assert {t["name"] for t in limited} == set(reads) | {"task_comment_add"}
+        assert "session_id" not in json.dumps(limited)
+        for name, args in reads.items():
+            result = dev.call_tool(name, args)
+            assert "s-dev" not in json.dumps(result)
+            denied(dev, name, dict(args, project="other"))
+        denied(dev, "task_create", dict(P, subject="Must not exist"))
+        denied(dev, "agent_list", P)
+        denied(dev, "agent_work", work("dev", "finish", id=1, attempt=attempt, result="invalid"))
+        for change in [dict(id=2), dict(author="qa"), dict(role="manager"), dict(project="other")]:
+            denied(dev, "task_comment_add", dict(post, **change))
+        first = dev.call_tool("task_comment_add", post)
+        assert first["id"] == 1
+
+    # A retried message after a lost stdio connection must arrive exactly once.
+    with connected(exe, data, mcp_args=scope) as restarted:
+        assert restarted.call_tool("task_comment_add", post) == first
+        assert admin.call_tool("agent_inbox", worker("qa"))["unread"] == 1
+        admin.call_tool("agent_work", work("dev", "handoff", id=1, attempt=attempt,
+                                           to="testing", summary="Check independently"))
+        review = admin.call_tool("agent_work", work("qa", "take", id=1))
+        denied(restarted, "task_comment_add", post)
+        denied(restarted, "task_comment_add", dict(post, client_message_id="dev-2"))
+        with connected(exe, data, mcp_args=profile(1, "qa", "tester", review["attempt"])) as qa:
+            reply = dict(card, author="qa", role="tester", text="Checked", reply_to=1, recipient="dev")
+            qa.call_tool("task_comment_add", reply)
+            admin.call_tool("agent_work", work("qa", "finish", id=1, attempt=review["attempt"], result="OK"))
+            denied(qa, "task_comment_add", reply)
+    assert len(admin.call_tool("task_list", P)) == 2
+    assert not admin.call_tool("task_comments_read", dict(P, id=2))["comments"]
+    assert not admin.call_tool("task_comments_read", dict(project="other", id=1))["comments"]
+    inbox = admin.call_tool("agent_inbox", worker("dev"))
+    assert inbox["unread"] == 1 and inbox["items"][0]["reply_to"] == first["id"]
+    def payload_size(tools):
+        return len(json.dumps(tools, ensure_ascii=False, separators=(",", ":")).encode("utf8"))
+
+    print(f"MCP {len(full)} -> {len(limited)} tools, compact tools/list array "
+          f"{payload_size(full)} -> {payload_size(limited)} bytes. Retry and stale handoff checks passed.")
+
+
+def fake_qwen(root):
+    stub = root / "fake.py"
+    stub.write_text(
+        "from pathlib import Path\nimport sys\n"
+        "sys.stdin.buffer.read()\n"
+        "cfg = Path(sys.argv[sys.argv.index('--mcp-config') + 1])\n"
+        "Path('capture').write_bytes(cfg.read_bytes())\n"
+        "print(Path('reply').read_text(encoding='utf8'))\n",
+        encoding="utf8",
+    )
+    if os.name == "nt":
+        launcher = root / "fake.cmd"
+        launcher.write_text('@echo off\npython fake.py %*\n', encoding="ascii")
+    else:
+        launcher = root / "fake.sh"
+        launcher.write_text('#!/bin/sh\nexec ' + shlex.quote(sys.executable) + ' fake.py "$@"\n')
+        launcher.chmod(0o700)
+    return launcher
+
+
+def probe_exit(exe, root, data, admin):
+    launcher = fake_qwen(root)
+    cfg = root / "models.json"
+    cfg.write_text(json.dumps({
+        "version": 1, "providers": {"local": {"kind": "openai", "base_url": "http://localhost/v1"}},
+        "models": {"offline": {"provider": "local", "model": "offline", "tier": "local"}},
+        "roles": {}, "defaults": {"chain": ["offline"], "max_attempts": 1},
+    }))
+    runs = data / PROJECT / "runs"
+    invalid = '{"outcome":"done","summary":"truncated","risks":['
+    done = json.dumps({"outcome": "done", "summary": "Complete", "checks": [], "risks": []})
+    cases = [(False, invalid, True, "protocol_errors"), (True, invalid, False, "protocol_errors"),
+             (False, "legacy prose", True, "completed"), (True, "legacy prose", False, "protocol_errors"),
+             (True, done, True, "completed")]
+    for index, (strict, response, ok, counter) in enumerate(cases):
+        task = create(admin, f"Run {index}")["id"]
+        before = set(runs.glob("*.jsonl"))
+        (root / "reply").write_text(json.dumps({"type": "result", "result": response}))
+        args = [exe, "--data-dir", data, "--model-config", cfg, "agent", "run", PROJECT, "--role",
+                "developer", "--agent-id", "runner", "--once", "--task", str(task),
+                "--workdir", root, "--qwen-bin", launcher]
+        proc = subprocess.run(args + (["--strict-report"] if strict else []), capture_output=True, timeout=30)
+        assert (proc.returncode == 0) == ok, (index, proc.stderr)
+        child = json.loads((root / "capture").read_text(encoding="utf8"))["mcpServers"]["taskcraft"]
+        assert child["args"] == ["mcp", *profile(task, "runner", "developer", 1)]
+        assert Path(child["env"]["TASKCRAFT_DATA_DIR"]).samefile(data)
+        trace, = set(runs.glob("*.jsonl")) - before
+        events = [json.loads(row) for row in trace.read_text(encoding="utf8").splitlines()]
+        last = events[-1]
+        assert last["event"] == "run_finished" and last["ok"] == ok and last["loop_ok"], last
+        assert last["strict_report"] == strict and last[counter] == 1
+        released = counter == "protocol_errors"
+        assert last["released"] == int(released)
+        row = admin.call_tool("task_get", dict(P, id=task))
+        assert row["status"] == ("pending" if released else "completed") and not row.get("claimed_by")
+        assert not any(a["agent_id"] == "runner" for a in admin.call_tool("agent_list", P))
+        if released:
+            assert "truncated" not in trace.read_text(encoding="utf8")
+            assert any(e.get("reason") == "protocol_error" for e in events)
+    # A regular file in place of the local marker directory prevents session persistence.
+    # No new registration can survive this failure and the model must not be invoked.
+    before = set(runs.glob("*.jsonl"))
+    (root / "capture").unlink()
+    failed = subprocess.run([exe, "--data-dir", data, "--model-config", cfg, "agent", "run", PROJECT,
+                             "--role", "developer", "--agent-id", "runner", "--once", "--task", "2",
+                             "--workdir", root, "--qwen-bin", launcher, "--strict-report"],
+                            env=dict(os.environ, TASKCRAFT_LOCAL_DIR=str(root / "reply")),
+                            capture_output=True, timeout=30)
+    assert failed.returncode != 0 and not (root / "capture").exists()
+    trace, = set(runs.glob("*.jsonl")) - before
+    last = json.loads(trace.read_text(encoding="utf8").splitlines()[-1])
+    assert last["event"] == "run_finished" and not last["loop_ok"] and not last["ok"]
+    assert not any(a["agent_id"] == "runner" for a in admin.call_tool("agent_list", P))
+    print(f"PROBE OK: {len(cases)} offline reports + failed registration, exit codes, traces and cleanup")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--exe", type=Path, default=Path(DEFAULT_EXE))
+    exe = parser.parse_args().exe.resolve()
+    with tempfile.TemporaryDirectory(prefix="taskcraft-runner-") as directory:
+        root = Path(directory)
+        data = root / "Проекты R&D (20%)"
+        os.environ["TASKCRAFT_LOCAL_DIR"] = str(root / "local")
+        with connected(exe, data) as admin:
+            admin.call_tool("project_create", {"name": PROJECT})
+            probe_scope(exe, data, admin)
+            probe_exit(exe, root, data, admin)

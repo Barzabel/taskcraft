@@ -597,6 +597,40 @@ pub struct CommentMeta {
     pub client_message_id: Option<String>,
 }
 
+/// Public identifiers passed to the runner's child MCP process. The session
+/// stays in the store and is checked against the assignment on each write.
+#[derive(Debug, Clone)]
+pub(crate) struct RunnerScope {
+    pub project: String,
+    pub task: u64,
+    pub agent: String,
+    pub role: String,
+    pub attempt: u64,
+}
+
+impl RunnerScope {
+    pub fn new(
+        project: String,
+        task: u64,
+        agent: String,
+        role: String,
+        attempt: u64,
+    ) -> Result<Self> {
+        validate_project_name(&project)?;
+        validate_agent(&agent)?;
+        if !AGENT_ROLES.contains(&role.as_str()) {
+            return Err(StoreError::InvalidAgentRole(role));
+        }
+        Ok(Self {
+            project,
+            task,
+            agent,
+            role,
+            attempt,
+        })
+    }
+}
+
 /// Posting policy belongs to the request. Only CommentMeta is persisted and
 /// participates in the identity of a retried message.
 #[derive(Debug, Clone, Default, Deserialize, schemars::JsonSchema, clap::Args)]
@@ -3400,7 +3434,35 @@ impl Store {
         author: &str,
         role: &str,
         text: &str,
+        options: CommentOptions,
+    ) -> Result<Comment> {
+        self.post_comment(project, task_id, (author, role), text, options, None)
+    }
+
+    pub(crate) fn runner_comment(
+        &self,
+        scope: &RunnerScope,
+        text: &str,
+        options: CommentOptions,
+    ) -> Result<Comment> {
+        self.post_comment(
+            &scope.project,
+            scope.task,
+            (&scope.agent, &scope.role),
+            text,
+            options,
+            Some(scope.attempt),
+        )
+    }
+
+    fn post_comment(
+        &self,
+        project: &str,
+        task_id: u64,
+        (author, role): (&str, &str),
+        text: &str,
         mut options: CommentOptions,
+        runner_attempt: Option<u64>,
     ) -> Result<Comment> {
         if options
             .max_reply_depth
@@ -3435,8 +3497,37 @@ impl Store {
         let dir = self.project_dir(project)?;
         let _lock = acquire_lock(&dir)?;
         let data = self.load_tasks(&dir, project)?;
-        if !data.tasks.iter().any(|t| t.id == task_id) {
-            return Err(StoreError::TaskNotFound(task_id, project.to_string()));
+        let task = data
+            .tasks
+            .iter()
+            .find(|t| t.id == task_id)
+            .ok_or_else(|| StoreError::TaskNotFound(task_id, project.to_string()))?;
+        if let Some(attempt) = runner_attempt {
+            // Check before even an idempotent retry, under the same lock as the append.
+            let agents = self.load_agents(&dir, project)?;
+            let ts = now();
+            let current = agents
+                .agents
+                .iter()
+                .find(|a| a.agent_id == author)
+                .is_some_and(|a| {
+                    !registration_expired(a, &ts)
+                        && a.roles.iter().any(|r| r == role)
+                        && allowed_claimant_roles(task.work_type).contains(&role)
+                        && data
+                            .work
+                            .assignments
+                            .get(&task_id)
+                            .and_then(|v| v.last())
+                            .is_some_and(|w| {
+                                w.is_current(task, author, &a.session_id, attempt, &ts)
+                            })
+                });
+            if !current {
+                return Err(StoreError::Workflow(
+                    "stale or expired runner attempt".into(),
+                ));
+            }
         }
         self.comment_add_locked(&dir, task_id, author, role, text, options)
     }
@@ -6221,6 +6312,79 @@ mod tests {
             v.comments.is_empty(),
             "§6.1: нет файла = пустой список, не ошибка"
         );
+    }
+
+    #[test]
+    fn runner_comments_recheck_role_session_and_both_expirations_before_retry() {
+        let (dir, store) = bus_setup();
+        create_typed(&store, "work", "development", None).unwrap();
+        store
+            .agent_register(
+                "p",
+                "dev",
+                Some("original"),
+                vec!["developer".into(), "tester".into()],
+                vec![],
+                None,
+            )
+            .unwrap();
+        store
+            .agent_work(
+                "p",
+                "dev",
+                "original",
+                team::WorkAction::Take {
+                    id: Some(1),
+                    any_owner: false,
+                    lease_ttl: None,
+                    context_chars: None,
+                    max_handoffs: None,
+                },
+            )
+            .unwrap()
+            .unwrap();
+        let scope = |role: &str| RunnerScope::new("p".into(), 1, "dev".into(), role.into(), 1);
+        let post = |role: &str, key: &str| {
+            store.runner_comment(
+                &scope(role).unwrap(),
+                "progress",
+                CommentOptions {
+                    client_message_id: Some(key.into()),
+                    ..Default::default()
+                },
+            )
+        };
+        assert!(scope("system").is_err());
+        assert!(scope("человек").is_err());
+        assert!(post("tester", "wrong-role").is_err());
+        assert!(post("manager", "not-registered").is_err());
+        let first = post("developer", "once").unwrap();
+        assert_eq!(post("developer", "once").unwrap(), first);
+        let path = comments_file(&dir, "p", 1);
+        let before = fs::read(&path).unwrap();
+        let refused = || {
+            for key in ["once", "new"] {
+                assert!(matches!(
+                    post("developer", key),
+                    Err(StoreError::Workflow(_))
+                ));
+            }
+            assert_eq!(fs::read(&path).unwrap(), before);
+        };
+
+        let tasks = dir.path().join("p/tasks.json");
+        let live = fs::read(&tasks).unwrap();
+        expire_claim(&dir, 1);
+        refused();
+        fs::write(tasks, live).unwrap();
+        assert_eq!(post("developer", "once").unwrap(), first);
+        let registry = dir.path().join("p/agents.json");
+        let mut agents: AgentsFile = serde_json::from_slice(&fs::read(&registry).unwrap()).unwrap();
+        agents.agents[0].registration_expires_at = "2000-01-01T00:00:00Z".into();
+        fs::write(registry, serde_json::to_vec(&agents).unwrap()).unwrap();
+        refused();
+        register(&store, "p", "dev", Some("replacement")).unwrap();
+        refused();
     }
 
     #[test]
