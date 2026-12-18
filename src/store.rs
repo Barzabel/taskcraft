@@ -17,6 +17,8 @@ use serde::{Deserialize, Serialize};
 use crate::import::ImportItem;
 
 pub mod knowledge;
+mod lock;
+use lock::acquire_lock;
 pub mod pr_watch;
 pub mod project_work;
 pub mod team;
@@ -1498,53 +1500,6 @@ fn recurring_journal_entry(repeat: Option<Repeat>, source_id: u64, next_id: u64)
             rule.interval_days, rule.anchor
         ),
         None => format!("recurring task #{source_id} completed: next instance #{next_id} created"),
-    }
-}
-
-/// Directory lock: `tasks.json.lock` via create_new, retry every 20 ms up to/// 5 s; a lock older than 10 s is considered broken and removed.
-struct ProjectLock {
-    path: PathBuf,
-}
-
-impl Drop for ProjectLock {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
-    }
-}
-
-fn acquire_lock(dir: &Path) -> Result<ProjectLock> {
-    let path = dir.join("tasks.json.lock");
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        match OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(mut f) => {
-                let _ = writeln!(f, "pid={} time={}", std::process::id(), now());
-                return Ok(ProjectLock { path });
-            }
-            // Windows: ACCESS_DENIED here is transient — a just-deleted lock
-            // can stay delete-pending while a scanner (e.g. Defender) holds a
-            // handle, and CREATE_NEW on a delete-pending file fails with it.
-            // Treat it like AlreadyExists: retry until the deadline.
-            Err(e)
-                if e.kind() == std::io::ErrorKind::AlreadyExists
-                    || e.kind() == std::io::ErrorKind::PermissionDenied =>
-            {
-                if let Ok(meta) = fs::metadata(&path)
-                    && let Ok(modified) = meta.modified()
-                    && modified
-                        .elapsed()
-                        .is_ok_and(|age| age > Duration::from_secs(10))
-                {
-                    let _ = fs::remove_file(&path);
-                    continue;
-                }
-                if Instant::now() >= deadline {
-                    return Err(StoreError::Busy(dir.display().to_string()));
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            Err(e) => return Err(io_op("lock create", &path, e)),
-        }
     }
 }
 

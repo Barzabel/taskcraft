@@ -78,7 +78,9 @@ The project page is available through **О проекте** in the board. A huma
 
 **Statuses:** `backlog → refinement → pending → in_progress → review → testing → blocked → completed`, plus hidden `deleted` (visible via `task_get` or explicit filter). Transitions are not gated (any → any is allowed by convention); the `review` stage adds operations, not prohibitions. Ids are sequential per project and never reused.
 
-**Durability & concurrency:** writes go through a per-project lock file (retry 20 ms up to 5 s, stale locks > 10 s removed); `tasks.json`, `agents.json`, `project.json` and `ABOUT.md` are replaced atomically (tmp + rename), readers never block. Files are UTF-8 without BOM, LF, 2-space indent. Safe for several agent processes writing at once. A corrupt registry returns `corrupt file: …` and is never replaced implicitly. The two project-page files share the lock but are not a cross-file transaction.
+**Durability and concurrency.** Writers share a per-project lock and retry every 20 ms for up to 5 s. The empty `tasks.json.guard.lock` stays in place so every process locks the same file. Keep it in place while TaskCraft is running. When the OS releases a dead writer's lock, the next writer can reclaim its `tasks.json.lock` marker immediately. Old or incomplete markers retain the 10 s stale threshold. Update all writing processes together. Older binaries and filesystems without OS locking use the age-based protocol.
+
+Readers do not take the write lock. TaskCraft replaces `tasks.json`, `agents.json`, `project.json` and `ABOUT.md` individually via a temporary file and rename. An interrupted write can leave a `.tmp` file, which readers ignore. Files use UTF-8 without BOM, LF and 2-space indentation. A corrupt registry returns `corrupt file: …` and is never replaced implicitly. The two project-page files share the lock and are committed separately.
 
 ## CLI
 
