@@ -268,6 +268,7 @@ impl Store {
                 start: snapshot,
                 evidence: None,
                 usage: vec![],
+                report_recovery: None,
                 intent: None,
             });
             (number, ttl)

@@ -570,7 +570,7 @@ taskcraft-cli --model-config models.json agent run myproject --role developer --
 - Verified-workflow cards are skipped; use `task workflow` for them.
 - `--strict-report` is opt-in. Use it in automation to require one JSON report and get a nonzero exit code after cleanup if any card was released. A successful handoff counts as success. An idle run can exit zero with no work. By default a normal run still accepts prose and exit zero means the worker loop finished, even if a card returned to `pending`.
 - A malformed report produces `protocol_error` and releases the card without a model retry. Provider errors still follow `fallback_on`. Each invocation retains its reported usage and any unpriced reservation.
-- Read `run_finished` in `data/<project>/runs/<run_id>.jsonl` for `completed`, `handed_off` and `released`. The latter includes `blocked`, `failed` and `protocol_errors`. `loop_ok` tracks the worker loop and `ok` includes the strict exit policy.
+- Read `run_finished` in `data/<project>/runs/<run_id>.jsonl` for `completed`, `handed_off` and `released`. The latter includes `blocked`, `failed`, `protocol_errors` and `reports_pending`. `loop_ok` tracks the worker loop. A report waiting for manager review always yields `ok=false` and a nonzero exit.
 - A failed runner notification produces a warning and a `comment_failed` event. Check the task and its attempt before retrying. The saved outcome still applies and a fallback can proceed.
 - A reopened dependency prevents new reservations and fallback launches. If the model already returned `done` and a workflow rule prevents delivery, the runner tries to save an **unaccepted report** as a checkpoint on the same attempt. The command still fails. Look for `report_checkpointed` and inspect `agent team myproject --id 12` before starting another paid call. [Recover without another invocation](docs/agent-context.md#сохранённый-ответ-при-отказе-в-сдаче).
 - `model check --probe` additionally checks each provider's `/models` endpoint through the system `curl` (any HTTP status means reachable).
@@ -578,6 +578,21 @@ taskcraft-cli --model-config models.json agent run myproject --role developer --
 The MCP process started by `agent run` exposes nine project reads and `task_comment_add`. Use the task ID, author and role from the brief. A stale assignment can no longer post, even on retry. Standalone `taskcraft-cli mcp` keeps all 32 tools. The profile only limits that MCP connection. Shell commands, filesystem access and other clients need separate controls. Custom `--qwen-bin` wrappers must support a temporary JSON file as the `--mcp-config` argument.
 
 See the [runner contract, §29](docs/storage-and-tools-spec.md), [report and MCP measurements](docs/flash-research.md), [resume and fallback experiment](docs/ergo-research.md) and [original design](docs/superpowers/specs/2026-12-03-multi-model-role-runner-design.md).
+
+### Recover an answer after the client disconnects
+
+Add `--stream-recovery` to `agent run` to receive individual Qwen messages. If a complete structured `done` answer survives without the final result, TaskCraft pauses the card in `blocked` and skips fallback. The default JSON mode can also salvage a complete last message when the outer array loses its closing bracket.
+
+The board lists pending reports under **Требует внимания**. The CLI and MCP queue expose the call ID and state through `report_recovery`. Use a separate local manager to inspect the answer. Substitute the actual project, task, attempt and event from the queue.
+
+```sh
+taskcraft-cli agent register myproject --agent-id lead --role manager --lease-ttl 900
+taskcraft-cli agent recover-report myproject --manager lead --id 12 --attempt 1 --event-id runner-1
+```
+
+Review the full preview. Repeat the second command with `--confirm SHA256` to keep the answer in team history or `--discard SHA256` to remove its text. Replace `SHA256` with the preview's `sha256`. Neither decision calls a model, settles billing, accepts work or queues a retry. Review any unpriced call separately. The card stays blocked until explicitly reopened.
+
+If only your relay received the answer, use the [adapter or manual file procedure](docs/agent-context.md#восстановление-ответа-после-обрыва-клиента). Drafts are stored in the local project file. Give access to that file only to trusted participants.
 
 ## Development
 
@@ -589,6 +604,7 @@ python scripts/probe_coordination.py # three MCP processes, inbox, overlap, help
 python scripts/probe_continuity.py   # restart, verification of a Git revision and usage coverage
 python scripts/probe_mcp.py      # MCP stdio end-to-end probe → PROBE OK
 python scripts/probe_runner.py   # scoped MCP, stale writes, report handling and CLI exits, offline
+python scripts/probe_report_recovery.py  # interrupted answers, manager races and adapter, offline
 python scripts/probe_runner.py --real-expiry  # also race a resumed runner past its first 60-second deadline
 python scripts/probe_parallel.py # concurrent writers: 2 processes × 5 creates × 10 rounds → PARALLEL OK
 python scripts/probe_ui.py       # board HTTP contract + human write actions → UI PROBE OK

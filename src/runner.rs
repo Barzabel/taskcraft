@@ -4,18 +4,21 @@
 use crate::models::{self, ErrorClass, ResolvedModel, ResolvedPlan, Tier};
 #[cfg(test)]
 use crate::store::TaskView;
+use crate::store::team::reports::{ReportSource, RunOutcome, RunReport};
 use crate::store::{
     Store, WorkType,
     team::{Capture, Receipt, WorkAction},
     workspace::Binding,
 };
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::collections::HashSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
+
+mod interrupted;
 
 pub const DEFAULT_LEASE_TTL_SECS: u64 = 600;
 pub const DEFAULT_REGISTRATION_TTL_SECS: u64 = 120;
@@ -63,6 +66,7 @@ pub struct RunOptions {
     pub workdir: PathBuf,
     pub once: bool,
     pub strict_report: bool,
+    pub stream_recovery: bool,
     pub dry_run: bool,
     pub require_owner: bool,
     pub handoff_to: Option<String>,
@@ -76,49 +80,6 @@ pub struct RunOptions {
     pub poll_interval: Duration,
     pub heartbeat_interval: Option<Duration>,
     pub trace_dir: Option<PathBuf>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RunOutcome {
-    Done,
-    Blocked,
-    Failed,
-}
-
-impl RunOutcome {
-    fn as_str(self) -> &'static str {
-        match self {
-            RunOutcome::Done => "done",
-            RunOutcome::Blocked => "blocked",
-            RunOutcome::Failed => "failed",
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RunReport {
-    pub outcome: RunOutcome,
-    pub summary: String,
-    #[serde(default, deserialize_with = "report_lines")]
-    pub checks: Vec<String>,
-    #[serde(default, deserialize_with = "report_lines")]
-    pub risks: Vec<String>,
-}
-
-// Some clients return structured checks instead of strings. Preserve these as
-// quoted evidence, without losing a blocked/failed verdict or interpreting a command.
-fn report_lines<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Vec<String>, D::Error> {
-    Vec::<serde_json::Value>::deserialize(deserializer)?
-        .into_iter()
-        .map(|value| match value {
-            serde_json::Value::String(line) => Ok(line),
-            serde_json::Value::Object(_) => Ok(value.to_string()),
-            _ => Err(serde::de::Error::custom("expected text or a check object")),
-        })
-        .collect()
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -135,6 +96,11 @@ pub struct AttemptRecord {
 
 #[derive(Debug)]
 enum AttemptOutcome {
+    Interrupted {
+        source: ReportSource,
+        report: RunReport,
+        usage: Option<serde_json::Value>,
+    },
     ProtocolError {
         diagnostic: &'static str,
         usage: Option<serde_json::Value>,
@@ -157,9 +123,14 @@ enum AttemptOutcome {
 
 #[derive(Debug)]
 enum ParsedOutput {
+    Interrupted {
+        report: RunReport,
+        usage: Option<serde_json::Value>,
+    },
     ProtocolError {
         diagnostic: &'static str,
         usage: Option<serde_json::Value>,
+        missing_report: bool,
     },
     Success {
         report: RunReport,
@@ -543,7 +514,11 @@ fn build_qwen_command(
         .arg("--model")
         .arg(&model.model)
         .arg("--output-format")
-        .arg("json")
+        .arg(if opts.stream_recovery {
+            "stream-json"
+        } else {
+            "json"
+        })
         .arg("--mcp-config")
         .arg(qwen_home.join("mcp.json"))
         .arg("--exclude-tools")
@@ -687,14 +662,27 @@ fn extract_report(text: &str) -> Option<RunReport> {
 }
 
 fn provider_usage(result: &serde_json::Value) -> Option<serde_json::Value> {
-    let mut usage = result
-        .get("usage")
-        .and_then(|v| v.as_object())
-        .cloned()
-        .unwrap_or_default();
-    for key in ["total_cost_usd", "cost_usd"] {
-        if let Some(cost) = result.get(key) {
-            usage.insert(key.into(), cost.clone());
+    // This object is included in the run trace. Do not retain arbitrary
+    // provider fields, diagnostics or text echoed in place of a meter.
+    let mut usage = serde_json::Map::new();
+    for key in [
+        "input_tokens",
+        "output_tokens",
+        "prompt_tokens",
+        "completion_tokens",
+        "cache_read_input_tokens",
+        "cache_creation_input_tokens",
+        "total_tokens",
+        "total_cost_usd",
+        "cost_usd",
+    ] {
+        let reported = if matches!(key, "total_cost_usd" | "cost_usd") {
+            result.get(key).or_else(|| result.get("usage")?.get(key))
+        } else {
+            result.get("usage").and_then(|v| v.get(key))
+        };
+        if let Some(value) = reported.filter(|value| value.is_number()) {
+            usage.insert(key.to_owned(), value.clone());
         }
     }
     (!usage.is_empty()).then_some(serde_json::Value::Object(usage))
@@ -744,20 +732,34 @@ enum ReportMode {
     Strict,
 }
 
-fn parse_qwen_output(stdout: &str, mode: ReportMode) -> Result<ParsedOutput, String> {
-    let value: serde_json::Value = serde_json::from_str(stdout.trim())
-        .map_err(|e| format!("invalid qwen JSON output: {e}"))?;
-    let messages = match &value {
-        serde_json::Value::Array(items) => items.clone(),
-        serde_json::Value::Object(_) => vec![value.clone()],
-        _ => return Err("invalid qwen JSON output: expected array or object".into()),
+fn parse_qwen_output(
+    stdout: &str,
+    mode: ReportMode,
+    stream: bool,
+) -> Result<ParsedOutput, &'static str> {
+    use interrupted::Decoded;
+    let result = match interrupted::decode(stdout, stream).ok_or("missing qwen result")? {
+        Decoded::Final(result) => result,
+        Decoded::Draft(report, usage) => {
+            return Ok(if report.recoverable() {
+                ParsedOutput::Interrupted { report, usage }
+            } else {
+                ParsedOutput::ProtocolError {
+                    diagnostic: "interrupted report exceeds 64 KiB",
+                    usage,
+                    missing_report: false,
+                }
+            });
+        }
+        Decoded::Conflict(usage) => {
+            return Ok(ParsedOutput::ProtocolError {
+                diagnostic: "incomplete or conflicting qwen results",
+                usage,
+                missing_report: false,
+            });
+        }
     };
-    let result = messages
-        .iter()
-        .rev()
-        .find(|message| message.get("type").and_then(|v| v.as_str()) == Some("result"))
-        .ok_or_else(|| "qwen output has no result message".to_string())?;
-    let usage = provider_usage(result);
+    let usage = provider_usage(&result);
     let is_error = result
         .get("is_error")
         .and_then(|v| v.as_bool())
@@ -779,12 +781,29 @@ fn parse_qwen_output(stdout: &str, mode: ReportMode) -> Result<ParsedOutput, Str
             .to_string();
         return Ok(ParsedOutput::Error { message, usage });
     }
-    match parse_report(result, mode) {
+    let parsed = parse_report(&result, mode);
+    if let Ok(report) = &parsed
+        && !result["structured_result"].is_null()
+        && let Some(text) = result["result"].as_str()
+        && let Some(other) = interrupted::text_report(text)
+        && other.outcome != report.outcome
+    {
+        return Ok(ParsedOutput::ProtocolError {
+            diagnostic: "conflicting structured and text verdicts",
+            usage,
+            missing_report: false,
+        });
+    }
+    match parsed {
         Ok(report) if report.outcome == RunOutcome::Done => {
             Ok(ParsedOutput::Success { report, usage })
         }
         Ok(report) => Ok(ParsedOutput::Rejected { report, usage }),
-        Err(diagnostic) => Ok(ParsedOutput::ProtocolError { diagnostic, usage }),
+        Err(diagnostic) => Ok(ParsedOutput::ProtocolError {
+            diagnostic,
+            usage,
+            missing_report: true,
+        }),
     }
 }
 
@@ -908,6 +927,13 @@ fn run_attempt(
         prompt.push_str("\nThe developer result will be submitted for independent review. Finish only on a clean committed checkout. Keep unrelated changes intact.\n");
     }
     let mut command = build_qwen_command(opts, model, plan, temp.path(), attempt_index)?;
+    // A relay may have received a complete answer before Qwen lost the
+    // connection. The handle, like the temporary home, is unique to this call.
+    let adapter = if opts.stream_recovery {
+        Some(interrupted::adapter_file(temp.path(), &mut command)?)
+    } else {
+        None
+    };
     if let Some(binding) = &run.verified_checkout {
         store.check_binding(&opts.project, binding)?;
     }
@@ -949,6 +975,9 @@ fn run_attempt(
             });
         }
         Err(QwenIoError::Started(error)) => {
+            if let Some(draft) = interrupted::from_adapter(adapter.as_ref(), None) {
+                return Ok(draft);
+            }
             return Ok(AttemptOutcome::Failure {
                 started: true,
                 class: ErrorClass::Transport,
@@ -957,11 +986,13 @@ fn run_attempt(
             });
         }
     };
-    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = std::str::from_utf8(&output.stdout)
+        .ok()
+        .filter(|text| !text.trim().is_empty());
     // A final result message is authoritative even if the CLI exits non-zero
     // afterwards (for example after a denied tool call): parse it first.
-    if !stdout.trim().is_empty() {
+    if let Some(stdout) = stdout {
         let mode = if opts.strict_report {
             ReportMode::Strict
         } else if opts.handoff_to.is_some() || opts.verify_output.is_some() {
@@ -969,43 +1000,64 @@ fn run_attempt(
         } else {
             ReportMode::Legacy
         };
-        match parse_qwen_output(&stdout, mode) {
+        // A complete result keeps the existing semantics (including explicit
+        // failures). A stranded answer is never a successful result by itself.
+        match parse_qwen_output(stdout, mode, opts.stream_recovery) {
+            Ok(ParsedOutput::Interrupted { report, usage }) => {
+                let source = if opts.stream_recovery {
+                    ReportSource::InterruptedStream
+                } else {
+                    ReportSource::InterruptedJson
+                };
+                return Ok(AttemptOutcome::Interrupted {
+                    source,
+                    report,
+                    usage,
+                });
+            }
             Ok(ParsedOutput::Success { report, usage }) => {
                 return Ok(AttemptOutcome::Success { report, usage });
             }
             Ok(ParsedOutput::Rejected { report, usage }) => {
                 return Ok(AttemptOutcome::Rejected { report, usage });
             }
-            Ok(ParsedOutput::ProtocolError { diagnostic, usage }) => {
+            Ok(ParsedOutput::ProtocolError {
+                diagnostic,
+                usage,
+                missing_report,
+            }) => {
+                if missing_report
+                    && let Some(draft) = interrupted::from_adapter(adapter.as_ref(), usage.as_ref())
+                {
+                    return Ok(draft);
+                }
                 return Ok(AttemptOutcome::ProtocolError { diagnostic, usage });
             }
             Ok(ParsedOutput::Error { message, usage }) => {
+                if let Some(draft) = interrupted::from_adapter(adapter.as_ref(), usage.as_ref()) {
+                    return Ok(draft);
+                }
                 let class =
                     models::classify(output.status.code(), None, &format!("{message}\n{stderr}"));
                 return Ok(AttemptOutcome::Failure {
                     started: true,
                     class,
-                    message,
+                    // Provider error bodies can echo the input, a report or credentials.
+                    message: "qwen reported an error".into(),
                     usage,
-                });
-            }
-            Err(_) if output.status.success() => {
-                return Ok(AttemptOutcome::ProtocolError {
-                    diagnostic: "invalid qwen result envelope",
-                    usage: None,
                 });
             }
             Err(_) => {}
         }
     }
+    if let Some(draft) = interrupted::from_adapter(adapter.as_ref(), None) {
+        return Ok(draft);
+    }
     if !output.status.success() {
         let class = models::classify(output.status.code(), None, &stderr);
-        let message = format!(
-            "qwen exited with {:?}; stderr: {}; stdout: {}",
-            output.status.code(),
-            truncate(stderr.trim(), 1000),
-            truncate(stdout.trim(), 2000)
-        );
+        // stdout can contain partial answers and tool input. stderr is for
+        // local classification only. Neither belongs in shared history.
+        let message = format!("qwen exited with {:?}", output.status.code());
         return Ok(AttemptOutcome::Failure {
             started: true,
             class,
@@ -1014,7 +1066,11 @@ fn run_attempt(
         });
     }
     Ok(AttemptOutcome::ProtocolError {
-        diagnostic: "empty qwen output",
+        diagnostic: if output.stdout.iter().all(u8::is_ascii_whitespace) {
+            "empty qwen output"
+        } else {
+            "invalid qwen result envelope"
+        },
         usage: None,
     })
 }
@@ -1054,6 +1110,7 @@ struct RunTotals {
     completed: usize,
     handed_off: usize,
     released: usize,
+    reports_pending: usize,
     // Subsets of released tasks. Transport and runner errors count only as released.
     blocked: usize,
     failed: usize,
@@ -1064,6 +1121,11 @@ impl RunTotals {
     fn finish(self, trace: &Trace, strict: bool, result: anyhow::Result<()>) -> anyhow::Result<()> {
         let loop_ok = result.is_ok();
         let result = result.and_then(|()| {
+            anyhow::ensure!(
+                self.reports_pending == 0,
+                "{} interrupted report(s) awaiting manager review via agent recover-report",
+                self.reports_pending
+            );
             anyhow::ensure!(
                 !strict || self.released == 0,
                 "strict report: {} task(s) released (blocked: {}, failed: {}, protocol errors: {})",
@@ -1242,6 +1304,7 @@ fn process_task(
         };
         let duration_ms = started.elapsed().as_millis() as u64;
         let call = match &outcome {
+            AttemptOutcome::Interrupted { .. } => None, // recorded with the draft below
             AttemptOutcome::Failure { started: false, .. } => None,
             AttemptOutcome::Success { usage, .. } => Some((usage, false)),
             AttemptOutcome::ProtocolError { usage, .. }
@@ -1261,6 +1324,50 @@ fn process_task(
             )?;
         }
         match outcome {
+            AttemptOutcome::Interrupted {
+                source,
+                report,
+                usage,
+            } => {
+                heartbeat.stop();
+                let event = usage_event(index, &model.alias, usage.as_ref(), duration_ms, true);
+                let event_id = event.event_id.clone();
+                store.record_call(
+                    &opts.project,
+                    crate::store::Worker {
+                        agent: opts.agent_id.clone(),
+                        session: session_id.into(),
+                        attempt: task.attempt,
+                    },
+                    task_id,
+                    event,
+                    Some((source, report)),
+                )?;
+                totals.released += 1;
+                totals.reports_pending += 1;
+                trace.emit(
+                    "attempt_finished",
+                    serde_json::json!({
+                        "task_id": task_id, "attempt": index + 1, "alias": model.alias,
+                        "outcome": "interrupted", "duration_ms": duration_ms,
+                        "work_attempt": task.attempt, "event_id": event_id, "source": source,
+                    }),
+                );
+                trace.emit(
+                    "task_released",
+                    serde_json::json!({
+                        "task_id": task_id, "reason": "report_pending",
+                        "work_attempt": task.attempt, "event_id": event_id,
+                    }),
+                );
+                let message = format!(
+                    "Interrupted answer saved. Manager review required via agent recover-report --id {task_id} --attempt {} --event-id {event_id}",
+                    task.attempt
+                );
+                eprintln!("{message}");
+                notify("report_pending", &message);
+                return Ok(());
+            }
             AttemptOutcome::ProtocolError { diagnostic, usage } => {
                 trace.emit(
                     "attempt_finished",
@@ -1479,7 +1586,7 @@ fn run_loop(run: &Run<'_>, session_id: &str, totals: &mut RunTotals) -> anyhow::
             serde_json::json!({"task_id":claimed.id,"attempt":claimed.attempt}),
         );
         process_task(run, session_id, &claimed, totals, opts.heartbeat_period())?;
-        if opts.once || opts.task_id.is_some() {
+        if opts.once || opts.task_id.is_some() || totals.reports_pending > 0 {
             break;
         }
         // Never retry a released failure in a tight loop or consume our own handoff.
@@ -1591,6 +1698,7 @@ pub fn run(store: Store, data_dir: &Path, mut opts: RunOptions) -> anyhow::Resul
             "agent_id": opts.agent_id,
             "task_id": opts.task_id,
             "strict_report": opts.strict_report,
+            "stream_recovery": opts.stream_recovery,
         }),
     );
     // Use one exit path after run_started, including a refused registration or resume.
@@ -1852,6 +1960,7 @@ print(json.dumps([{"type": "result", "subtype": "success", "is_error": False,
             workdir: dir.to_path_buf(),
             once: true,
             strict_report: false,
+            stream_recovery: false,
             dry_run: false,
             require_owner: false,
             handoff_to: None,
@@ -2845,6 +2954,11 @@ print(json.dumps([{"type": "result", "subtype": "success", "is_error": False,
 
     #[test]
     fn provider_prices_are_optional_and_keep_microdollars() {
+        let redacted = provider_usage(&serde_json::json!({
+            "usage":{"input_tokens":5,"output_tokens":"private","message":"private","private":12},
+            "total_cost_usd":"private"
+        }));
+        assert_eq!(redacted, Some(serde_json::json!({"input_tokens":5})));
         let usage = provider_usage(
             &serde_json::json!({"total_cost_usd":0.012345,"usage":{"prompt_tokens":12,"completion_tokens":9}}),
         );
@@ -2872,32 +2986,32 @@ print(json.dumps([{"type": "result", "subtype": "success", "is_error": False,
             "[{{\"type\":\"result\",\"is_error\":false,\"result\":\"{}\",\"structured_result\":{report}}}]",
             report.replace('"', "\\\"")
         );
-        match parse_qwen_output(&array, ReportMode::Strict).unwrap() {
+        match parse_qwen_output(&array, ReportMode::Strict, false).unwrap() {
             ParsedOutput::Success { report, .. } => assert_eq!(report.summary, "ok"),
             _ => panic!("expected success"),
         }
         let error =
             r#"[{"type":"result","is_error":true,"error":{"message":"HTTP 429 rate limit"}}]"#;
-        match parse_qwen_output(error, ReportMode::Legacy).unwrap() {
+        match parse_qwen_output(error, ReportMode::Legacy, false).unwrap() {
             ParsedOutput::Error { message, .. } => assert!(message.contains("429")),
             _ => panic!("expected error"),
         }
-        assert!(parse_qwen_output("not json", ReportMode::Legacy).is_err());
+        assert!(parse_qwen_output("not json", ReportMode::Legacy, false).is_err());
         for error in [
             r#"{"type":"result","subtype":"error_during_execution","result":"HTTP 429 rate limit"}"#,
             r#"{"type":"result","error":{"message":"HTTP 429 rate limit"}}"#,
         ] {
             assert!(matches!(
-                parse_qwen_output(error, ReportMode::Strict),
+                parse_qwen_output(error, ReportMode::Strict, false),
                 Ok(ParsedOutput::Error { .. })
             ));
         }
         let prose_only = r#"{"type":"result","result":"I need more context"}"#;
         assert!(matches!(
-            parse_qwen_output(prose_only, ReportMode::Handoff),
+            parse_qwen_output(prose_only, ReportMode::Handoff, false),
             Ok(ParsedOutput::ProtocolError { .. })
         ));
-        assert!(parse_qwen_output(prose_only, ReportMode::Legacy).is_ok());
+        assert!(parse_qwen_output(prose_only, ReportMode::Legacy, false).is_ok());
 
         let prose = "Done.\n{\"outcome\":\"blocked\",\"summary\":\"need input\",\"checks\":[],\"risks\":[]}\nThanks";
         let report = extract_report(prose).unwrap();
@@ -2944,7 +3058,7 @@ print(json.dumps([{"type": "result", "subtype": "success", "is_error": False,
                 "risks": [{"message":"a peer supplied this"}]});
             let received = serde_json::json!({"type":"result","result":result.to_string(),"total_cost_usd":0.001});
             let ParsedOutput::Rejected { report, usage } =
-                parse_qwen_output(&received.to_string(), ReportMode::Legacy).unwrap()
+                parse_qwen_output(&received.to_string(), ReportMode::Legacy, false).unwrap()
             else {
                 panic!()
             };
@@ -2953,7 +3067,7 @@ print(json.dumps([{"type": "result", "subtype": "success", "is_error": False,
             assert!(usage.is_some());
             let malformed = serde_json::json!({"type":"result","result":format!("report: {{\"outcome\":\"{outcome}\",\"checks\":false}}")});
             assert!(matches!(
-                parse_qwen_output(&malformed.to_string(), ReportMode::Legacy),
+                parse_qwen_output(&malformed.to_string(), ReportMode::Legacy, false),
                 Ok(ParsedOutput::ProtocolError { .. })
             ));
             let nested = serde_json::json!({"outcome": outcome, "checks":[{"outcome":"done","summary":"example"}]});

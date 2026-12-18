@@ -162,6 +162,19 @@ impl Store {
         id: u64,
         event: Usage,
     ) -> Result<Option<Receipt>> {
+        self.record_call(project, worker, id, event, None)
+    }
+
+    /// Only the runner can attach an interrupted report. Settle usage and
+    /// pause the card in the same save, before another process can take it.
+    pub(crate) fn record_call(
+        &self,
+        project: &str,
+        worker: Worker,
+        id: u64,
+        event: Usage,
+        interrupted: Option<(reports::ReportSource, reports::RunReport)>,
+    ) -> Result<Option<Receipt>> {
         // MCP deserializes the same type as persisted history. Schema hiding
         // alone cannot prevent a client from submitting the audit field.
         if event.usage_before_reconcile.is_some() {
@@ -177,6 +190,14 @@ impl Store {
             .find(|t| t.id == id)
             .ok_or_else(|| StoreError::TaskNotFound(id, project.into()))?;
         let verified = task.workflow.is_some();
+        if let Some((source, report)) = &interrupted
+            && (verified
+                || !event.failed
+                || !report.recoverable()
+                || *source == reports::ReportSource::OperatorFile)
+        {
+            return Err(conflict("invalid interrupted runner report"));
+        }
         let records = if verified {
             self.validate_workflow_worker(&dir, project, task, &worker, &ts)?;
             &mut task
@@ -209,7 +230,29 @@ impl Store {
             records,
             &event,
         )?;
+        let recovery = interrupted.map(|(source, report)| {
+            reports::ReportRecovery::new(event.event_id.clone(), source, report)
+        });
         let changed = record(records, event)?;
+        if let Some(recovery) = recovery {
+            if !changed {
+                return Err(conflict("call already recorded"));
+            }
+            let assignment = data
+                .work
+                .assignments
+                .get_mut(&id)
+                .and_then(|items| items.last_mut())
+                .expect("validated ordinary attempt");
+            assignment.report_recovery = Some(recovery);
+            assignment.outcome = Some("released".into());
+            assignment.ended_at = Some(ts.clone());
+            task.status = Status::Blocked;
+            task.updated_at = ts;
+            task.claimed_by = None;
+            task.claimed_at = None;
+            task.lease_until = None;
+        }
         let response = receipt(task, worker.attempt);
         if changed {
             project_work::save(&dir, &mut data)?;

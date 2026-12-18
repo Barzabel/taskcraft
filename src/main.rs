@@ -196,6 +196,12 @@ enum AgentCmd {
     },
     /// Per-agent time, verification outcomes, token usage and covered cost as JSON.
     Stats { project: Option<String> },
+    /// Inspect an interrupted answer. Only a local manager may confirm or discard it.
+    RecoverReport {
+        project: Option<String>,
+        #[command(flatten)]
+        review: store::team::reports::Review,
+    },
     /// Inspect the project's shared spending limit and unresolved calls.
     Budget {
         project: Option<String>,
@@ -330,6 +336,9 @@ enum AgentCmd {
         /// Require a structured report and exit unsuccessfully if any task was released.
         #[arg(long)]
         strict_report: bool,
+        /// Use Qwen stream-json and offer the local adapter a one-call TASKCRAFT_REPORT_PATH.
+        #[arg(long)]
+        stream_recovery: bool,
         /// Directory where the agent edits code (default: current dir)
         #[arg(long)]
         workdir: Option<PathBuf>,
@@ -1282,6 +1291,7 @@ fn resolve_command_project(
             | AgentCmd::Inbox { project, .. }
             | AgentCmd::Sync { project, .. }
             | AgentCmd::Stats { project }
+            | AgentCmd::RecoverReport { project, .. }
             | AgentCmd::Resume { project, .. }
             | AgentCmd::Work { project, .. }
             | AgentCmd::Register { project, .. }
@@ -2161,6 +2171,10 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
                     serde_json::to_string_pretty(&store.team_stats(&project.unwrap())?)?
                 );
             }
+            AgentCmd::RecoverReport { project, review } => {
+                let view = store.recover_report(&project.unwrap(), review)?;
+                println!("{}", serde_json::to_string_pretty(&view)?);
+            }
             AgentCmd::Budget {
                 project,
                 limit_microusd,
@@ -2405,6 +2419,7 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
                 qwen_bin,
                 approval_mode,
                 strict_report,
+                stream_recovery,
                 workdir,
                 once,
                 dry_run,
@@ -2433,6 +2448,7 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
                     qwen_bin: qwen_bin.unwrap_or_else(|| PathBuf::from("qwen")),
                     approval_mode,
                     strict_report,
+                    stream_recovery,
                     workdir: workdir.unwrap_or_else(|| cwd.to_path_buf()),
                     once,
                     dry_run,

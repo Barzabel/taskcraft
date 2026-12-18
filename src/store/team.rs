@@ -10,6 +10,7 @@ pub(crate) mod budget;
 mod coordination;
 mod inbox;
 mod presence;
+pub(crate) mod reports;
 mod resume;
 mod stats;
 mod sync;
@@ -166,6 +167,8 @@ pub(super) struct Assignment {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     usage: Vec<Usage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    report_recovery: Option<reports::ReportRecovery>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     intent: Option<Intent>,
 }
 
@@ -213,6 +216,9 @@ impl Assignment {
             "started_at": self.started_at, "ended_at": self.ended_at, "state": state,
             "to": to, "note_count": self.notes.len(),
         });
+        if let Some(recovery) = &self.report_recovery {
+            view["report_recovery"] = recovery.public_view(with_notes);
+        }
         if with_notes {
             view["notes"] = json!(self.notes);
             if let Some(plan) = &self.intent {
@@ -299,7 +305,8 @@ pub(super) fn board_activity(data: &TasksFile, t: &Task, ts: &str) -> Option<Val
     }
     Some(json!({
         "latest": last.map(|a| a.public_view(t, ts, false)),
-        "managed": last.is_some_and(|a| a.outcome.is_none()),
+        "managed": last.is_some_and(|a| a.outcome.is_none()
+            || a.report_recovery.as_ref().is_some_and(|r| r.pending())),
         "recovery": last.and_then(|a| a.recovery(t, ts)),
         "last_note": history.and_then(|items| last_note(items)),
         "source_revision": book.map(|b| b.revision),
@@ -336,13 +343,15 @@ fn limit_reached(data: &TasksFile, id: u64, max: Option<usize>) -> bool {
 }
 
 pub(super) fn guard(data: &TasksFile, id: u64) -> Result<()> {
-    if data
-        .work
-        .assignments
-        .get(&id)
-        .and_then(|a| a.last())
-        .is_some_and(|a| a.outcome.is_none())
-    {
+    let Some(last) = data.work.assignments.get(&id).and_then(|a| a.last()) else {
+        return Ok(());
+    };
+    if last.report_recovery.as_ref().is_some_and(|r| r.pending()) {
+        return Err(conflict(
+            "interrupted report awaiting manager review: use agent recover-report before requeueing",
+        ));
+    }
+    if last.outcome.is_none() {
         return Err(conflict(
             "session-bound task: use agent_work with the current attempt or take it again after expiry",
         ));
@@ -375,6 +384,13 @@ pub(super) fn evidence(
                 a.work_type,
                 a.ended_at.as_ref().unwrap_or(&a.started_at)
             );
+            if let Some((manager, text)) = a.report_recovery.as_ref().and_then(|r| r.evidence()) {
+                add(
+                    "progress",
+                    format!("{name} · восстановленный черновик · {manager}"),
+                    text,
+                );
+            }
             for (i, note) in a.notes.iter().rev().enumerate() {
                 let (source, kind) = match (i, a.outcome.as_deref()) {
                     (0, Some(to)) if to.starts_with('→') => ("handoff", to),
@@ -771,6 +787,7 @@ impl Store {
                     start: snapshot,
                     evidence: None,
                     usage: vec![],
+                    report_recovery: None,
                     intent: None,
                 });
                 let t = &mut data.tasks[idx];
@@ -1115,6 +1132,9 @@ fn queue_entry(
         entry["wait_reason"] = json!(wait);
     }
     if t.workflow.is_none() {
+        if let Some(report) = last.and_then(|a| a.report_recovery.as_ref()) {
+            entry["report_recovery"] = report.public_view(false);
+        }
         let (count, repeated) = handoffs(data, t.id).fold((0usize, false), |(n, seen), a| {
             (n + 1, seen || a.work_type == t.work_type)
         });
