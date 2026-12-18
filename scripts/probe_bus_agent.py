@@ -4,7 +4,7 @@ pick up tasks via task_wait, claim, comment, set result, complete. No live data 
 
 Since #66 it also covers the two robustness scenarios of the runner:
 DB-1 claim race (2 agents, 1 task, loser survives and keeps working) and
-DB-2 quiet bus (client request timeout is "no work", the agent stays alive), plus DB-3 tools=23."""
+DB-2 quiet bus (client request timeout is "no work", the agent stays alive), plus DB-3 tools=32."""
 
 import argparse
 import hashlib
@@ -17,6 +17,8 @@ import tempfile
 import threading
 import time
 from pathlib import Path
+
+from probe_coordination import connected
 
 DEFAULT_EXE = str(Path(__file__).resolve().parent.parent / "target" / "release" / "taskcraft-cli.exe")
 AGENT_SCRIPT = str(Path(__file__).resolve().parent.parent / "tasks" / "bus_agent.py")
@@ -87,11 +89,16 @@ def finish_agent(proc, timeout: float):
     return proc.returncode, out.decode("utf-8", errors="replace"), err.decode("utf-8", errors="replace")
 
 
-def scenario_claim_race(exe: str, script: str, data_dir: str, project: str) -> None:
+def scenario_claim_race(exe: str, script: str, data_dir: str, project: str, observer) -> None:
     """DB-1 (#66): two agents are offered the SAME task; the loser must not crash (rc 0, no
     traceback), must back off and keep picking up work afterwards."""
     subprocess.run([exe, "--data-dir", data_dir, "project", "create", project],
                    check=True, capture_output=True, encoding="utf-8")
+    # A Python file handle can conflict with atomic replacement on Windows.
+    # Exercise a real MCP reader during writes and verify the disk independently afterwards.
+    def snapshot():
+        return observer.call_tool("task_list", {"project": project})
+
     log(f"[race] two agents waiting on an empty bus in {project}")
     procs = {
         agent_id: start_agent(exe, script, data_dir, project, agent_id,
@@ -108,20 +115,20 @@ def scenario_claim_race(exe: str, script: str, data_dir: str, project: str) -> N
 
         deadline = time.time() + 25
         while time.time() < deadline:
-            if len([t for t in read_tasks(data_dir, project) if t["status"] == "completed"]) >= 4:
+            if len([t for t in snapshot() if t["status"] == "completed"]) >= 4:
                 break
             time.sleep(0.25)
 
         # The loser must keep working: two more tasks, each still-idle agent picks one up.
         # (Created BEFORE the agents idle out, otherwise there is nobody left to pick them up.)
-        old_ids = {t["id"] for t in read_tasks(data_dir, project)}
+        old_ids = {t["id"] for t in snapshot()}
         for i in range(2):
             subprocess.run([exe, "--data-dir", data_dir, "task", "create", project, f"Race tail {i}",
                             "--status", "pending"], check=True, capture_output=True, encoding="utf-8")
-        tail_ids = {t["id"] for t in read_tasks(data_dir, project)} - old_ids
+        tail_ids = {t["id"] for t in snapshot()} - old_ids
         deadline = time.time() + 25
         while time.time() < deadline:
-            if tail_ids <= {t["id"] for t in read_tasks(data_dir, project) if t["status"] == "completed"}:
+            if tail_ids <= {t["id"] for t in snapshot() if t["status"] == "completed"}:
                 break
             time.sleep(0.25)
 
@@ -130,8 +137,13 @@ def scenario_claim_race(exe: str, script: str, data_dir: str, project: str) -> N
         for proc in procs.values():
             if proc.poll() is None:
                 proc.kill()
+                proc.wait(timeout=5)
 
     tasks = read_tasks(data_dir, project)
+    def outcomes(rows):
+        return sorted((t["id"], t["status"], t["result"]) for t in rows)
+
+    check("race: MCP and disk agree after both agents exit", outcomes(snapshot()) == outcomes(tasks))
     done = [t for t in tasks if t["status"] == "completed"]
     check("race: все 6 задач выполнены", len(done) == 6,
           f"statuses: {[t['status'] for t in tasks]}")
@@ -195,6 +207,7 @@ def main() -> int:
         return 1
 
     data_dir = tempfile.mkdtemp(prefix="taskcraft-bus-agent-probe-")
+    os.environ.update(TASKCRAFT_DATA_DIR=data_dir, TASKCRAFT_LOCAL_DIR=str(Path(data_dir) / "local"))
     project = "probe-bus"
     log(f"Using temp data dir: {data_dir}")
 
@@ -285,17 +298,9 @@ def main() -> int:
         check("No double claim: unique agents via result", len(set(result_agents)) == 2,
               f"agents from result: {result_agents}")
 
-        # Verify live data dir not touched
-        live_data = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data")
-        if os.path.exists(live_data):
-            live_tasks = os.path.join(live_data, "taskcraft", "tasks.json")
-            if os.path.exists(live_tasks):
-                live_sha = hashlib.sha256(open(live_tasks, "rb").read()).hexdigest()
-                # We can't easily know original SHA, but at least verify it's readable
-                log(f"Live data tasks.json readable, SHA: {live_sha[:16]}...")
-
-        # --- #66 (DB-1/DB-2/DB-3): claim race, quiet-bus survival, tools=23 after #72/#73 ---
-        scenario_claim_race(args.exe, args.agent_script, data_dir, "probe-race")
+        # --- #66 (DB-1/DB-2/DB-3): claim race, quiet-bus survival and tool visibility ---
+        with connected(args.exe, data_dir) as observer:
+            scenario_claim_race(args.exe, args.agent_script, data_dir, "probe-race", observer)
         scenario_idle_survival(args.exe, args.agent_script, data_dir, "probe-idle")
 
         print("\nALL CHECKS PASSED — BUS AGENT POC OK")
