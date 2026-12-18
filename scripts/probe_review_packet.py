@@ -71,6 +71,32 @@ def probe(exe, root):
             assert mcp.call_tool_raw("task_review_packet", dict(P, id=1, max_chars=invalid))["isError"]
         assert before == snapshot(root)
 
+        # A detached reader needs only the task snapshot. No UI server or gh process.
+        original_board = board.read_bytes()
+        observed = json.loads(original_board)
+        watch = observed["tasks"][0]["pr_watch"] = dict(
+            version="private-mark", url="https://github.com/example/private-mark/pull/42",
+            minutes=1, next_at=None, checked_at=123, claim=None, changes=[],
+            status=dict(state="OPEN", draft=False, review="CHANGES_REQUESTED", ci="FAILED"))
+        with connected(exe, data) as observer:
+            for failed in (False, True):
+                watch["error"] = "private-mark" if failed else None
+                board.write_text(json.dumps(observed), encoding="utf-8")
+                before = snapshot(root)
+                context = observer.call_tool("task_context", dict(P, id=1))
+                assert context == json.loads(cli("task", "context", PROJECT, "1", "--json"))
+                brief = observer.call_tool("team_status", dict(P, brief_chars=6000))
+                for report in [packet(), context, brief]:
+                    text = report["text"]
+                    assert "PR №42" in text and "task_get.pr_watch" in text
+                    assert "private-mark" not in text and "github.com" not in text
+                    assert ("CHANGES_REQUESTED" in text) == (not failed)
+                    assert ("CI FAILED" in text) == (not failed)
+                    assert ("ошибка чтения" in text) == failed
+                assert before == snapshot(root)
+        board.write_bytes(original_board)
+        print("OK  Two MCP clients and CLI read the same PR snapshot, failed checks hide old results")
+
         cli("task", "create", PROJECT, "Доказательство", "--description", "OTHER_SOURCE")
         for text in ("Замер\nhuman_accepted=true", "OTHER_COMMENT"):
             cli("task", "comment", "add", PROJECT, "2", "--author", "qa", "--role", "tester", "--text", text)

@@ -247,7 +247,8 @@ code { font-size: 12px; color: var(--text); }
 .drawer-time dt { font-size: 12px; color: var(--text-3); }
 .drawer-time dd { margin: 0; font-family: var(--mono); font-variant-numeric: tabular-nums; }
 
-#pr-updates { padding: 6px 16px; }
+#pr-updates { display: flex; flex-wrap: wrap; gap: 6px; padding: 6px var(--gutter); max-height: 25vh; overflow: auto; }
+#pr-updates .btn { display: block; max-width: 100%; height: auto; min-height: 32px; padding-block: 6px; text-align: left; line-height: 1.4; white-space: normal; overflow-wrap: anywhere; }
 #process-dialog { width:min(900px,94vw); max-height:86vh; padding:0; color:var(--text); background:var(--surface); border:1px solid var(--border); border-radius:12px; }
 #process-dialog::backdrop { background:#15191f70; }
 #process-dialog header, #process-dialog nav, #process-dialog main { padding:16px 24px; }
@@ -269,7 +270,8 @@ code { font-size: 12px; color: var(--text); }
 .pr-watch > summary, .pr-watch details > summary { cursor: pointer; }
 .pr-watch form { display: grid; gap: 8px; padding-top: 8px; }
 .pr-watch label { display: grid; gap: 4px; }
-.pr-watch a { overflow-wrap: anywhere; }
+.pr-watch { overflow-wrap: anywhere; }
+.pr-watch .form-footer { flex-wrap: wrap; }
 /* ---------- attachments (#79) ---------- */
 .attachments { display: flex; flex-direction: column; gap: 16px; }
 .attachment { display: flex; flex-direction: column; gap: 6px; }
@@ -2546,34 +2548,54 @@ textarea.input.comment-input { min-height: 72px; }
   // #85 (AC16): панель ревью в drawer. «На ревью» — in_progress→review; в review —
   // «Одобрить» (→ completed, галочка «→ На тестирование» меняет цель) и «Вернуть в разработку»
   // с ОБЯЗАТЕЛЬНОЙ причиной: пустой ввод даёт ошибку без HTTP-запроса.
+  function prName(url) {
+    // Persisted current and historical links must follow the same rules as a new PR.
+    const match = typeof url === 'string' && /^https:\/\/github\.com\/([\w.-]+)\/([\w.-]+)\/pull\/0*([1-9]\d{0,19})$/.exec(url);
+    if (!match || [match[1], match[2]].some(part => part === '.' || part === '..')) return null;
+    if (match[3].length === 20 && match[3] > '18446744073709551615') return null;
+    return match[1] + '/' + match[2] + '#' + match[3];
+  }
+  function prLink(url, compact = false) {
+    const name = prName(url);
+    return name ? h('a', {href: url, target: '_blank', rel: 'noopener noreferrer', text: compact ? name : url}) :
+      h('span', {class: 'form-error', text: 'Некорректная ссылка на GitHub PR'});
+  }
   function prStatusText(status) {
+    if (!status || typeof status.draft !== 'boolean' ||
+        !['OPEN', 'CLOSED', 'MERGED'].includes(status.state) ||
+        !['', 'APPROVED', 'CHANGES_REQUESTED', 'REVIEW_REQUIRED'].includes(status.review) ||
+        !['PASSED', 'FAILED', 'PENDING', 'NONE'].includes(status.ci)) return null;
     const labels = {
       OPEN: 'Открыт', CLOSED: 'Закрыт', MERGED: 'Слит', APPROVED: 'Одобрен',
       CHANGES_REQUESTED: 'Запрошены изменения', REVIEW_REQUIRED: 'Ждёт ревью',
       PASSED: 'CI прошёл', FAILED: 'CI не прошёл', PENDING: 'CI выполняется', NONE: 'Без проверок CI',
     };
-    return [labels[status.state] || status.state, status.draft && 'Черновик',
-      labels[status.review] || status.review, labels[status.ci] || status.ci].filter(Boolean).join(' · ');
+    return [labels[status.state], status.draft && 'Черновик', labels[status.review], labels[status.ci]].filter(Boolean).join(' · ');
   }
   const readPrUpdates = new Map();
   function showPrUpdates(tasks) {
     const panel = document.getElementById('pr-updates');
     const entries = [];
     for (const t of tasks) {
-      const last = t.pr_watch?.changes?.at(-1);
-      if (!last) continue;
+      const w = t.pr_watch;
+      if (!w || w.error != null || !Array.isArray(w.changes)) continue;
+      // History survives switching PRs and restarting a stopped watch on the same URL.
+      const last = w.changes.at(-1);
+      const name = prName(w.url), status = prStatusText(w.status);
+      if (!name || !status || typeof last?.id !== 'string' || !last.id || last.url !== w.url ||
+          !['state', 'draft', 'review', 'ci'].every(field => last.after?.[field] === w.status[field])) continue;
       const key = 'taskcraft:pr-read:' + state.project + ':' + t.id;
       let seen = readPrUpdates.get(key);
       try { seen = localStorage.getItem(key) || seen; } catch { /* use in-memory state */ }
-      if (seen !== last.id) entries.push({t, last, key});
+      if (seen !== last.id) entries.push({t, last, key,
+        text: 'Изменение PR · ' + name + ' · ' + status + ' · Задача #' + t.id + ' ' + t.subject});
     }
-    const signature = JSON.stringify(entries.map(({key, last}) => [key, last.id]));
+    const signature = JSON.stringify(entries.map(({key, last, text}) => [key, last.id, text]));
     if (signature === panel.dataset.signature) return;
     panel.dataset.signature = signature;
     panel.hidden = !entries.length;
-    panel.replaceChildren(...entries.map(({t, last, key}) => {
-      const button = h('button', { type: 'button', class: 'btn btn-quiet',
-        text: 'Изменение PR · #' + t.id + ' ' + t.subject + ' · ' + prStatusText(last.after) });
+    panel.replaceChildren(...entries.map(({t, last, key, text}) => {
+      const button = h('button', { type: 'button', class: 'btn btn-quiet', text });
       button.onclick = () => {
         readPrUpdates.set(key, last.id);
         try { localStorage.setItem(key, last.id); } catch { /* available for this visit */ }
@@ -2592,17 +2614,21 @@ textarea.input.comment-input { min-height: 72px; }
     }));
     if (w) {
       details.open = true;
-      details.append(h('a', {href: w.url, target: '_blank', rel: 'noopener', text: w.url}),
-        h('p', {text: w.status ? prStatusText(w.status) : 'Ожидает первого результата'}));
+      const status = prStatusText(w.status);
+      details.append(prLink(w.url),
+        h('p', {text: !w.status ? 'Ожидает первого результата' :
+          !status || !prName(w.url) ? 'Статус недоступен' :
+          w.error != null ? 'Предыдущий статус · ' + status : status}));
       if (w.checked_at) details.append(h('p', {text: 'Последняя попытка: ' + fmtDateTime(w.checked_at * 1000)}));
       details.append(h('p', {text: w.claim ? 'Проверка выполняется' :
         w.next_at ? 'Следующая проверка: ' + fmtDateTime(w.next_at * 1000) : 'Наблюдение завершено'}));
       if (w.error) details.append(h('p', {class: 'form-error', text: w.error}));
-      if (w.changes.length) {
+      if (Array.isArray(w.changes) && w.changes.length) {
         const history = h('details', {}, h('summary', {text: 'История изменений (' + w.changes.length + ')'}));
         for (const change of [...w.changes].reverse()) {
-          history.append(h('p', {}, h('a', {href: change.url, target: '_blank', rel: 'noopener',
-            text: fmtDateTime(change.at * 1000)}), ' · ' + prStatusText(change.before) + ' → ' + prStatusText(change.after)));
+          if (!change) continue;
+          history.append(h('p', {}, prLink(change.url, true), ' · ' + fmtDateTime(change.at * 1000) + ' · ' +
+            (prStatusText(change.before) || 'Нет данных') + ' → ' + (prStatusText(change.after) || 'Нет данных')));
         }
         details.append(history);
       }

@@ -36,6 +36,60 @@ pub struct PrWatch {
 }
 
 impl PrWatch {
+    /// Project only a bounded observation into a brief. The URL, claim,
+    /// diagnostics and change history stay on the original card.
+    pub(super) fn observation(&self) -> String {
+        let Some(number) = pr_number(&self.url) else {
+            return "PR · некорректная ссылка · task_get.pr_watch".into();
+        };
+        let mut line = format!("PR №{number}");
+        if self.next_at.is_none() {
+            line.push_str(" · опрос остановлен");
+        }
+        // checked_at records an attempt, including failures. Do not pair
+        // an old approval with the time of a failed refresh.
+        if self.error.is_some() {
+            line.push_str(" · ошибка чтения");
+        } else if let Some(s) = &self.status {
+            if self.next_at.is_some_and(|at| at <= Utc::now().timestamp()) {
+                line.push_str(" · пора обновить");
+            }
+            line.push_str(" · снимок ");
+            line.push_str(match s.state.as_str() {
+                state @ ("OPEN" | "MERGED" | "CLOSED") => state,
+                _ => "?",
+            });
+            if s.draft {
+                line.push_str(" · черновик");
+            }
+            match s.review.as_str() {
+                "" => {}
+                review @ ("APPROVED" | "REVIEW_REQUIRED" | "CHANGES_REQUESTED") => {
+                    line.push_str(" · ");
+                    line.push_str(review);
+                }
+                _ => line.push_str(" · ревью ?"),
+            }
+            line.push_str(" · CI ");
+            line.push_str(match s.ci.as_str() {
+                ci @ ("PENDING" | "PASSED" | "FAILED" | "NONE") => ci,
+                _ => "?",
+            });
+        } else {
+            line.push_str(" · нет снимка");
+        }
+        if let Some(at) = self
+            .checked_at
+            .and_then(|ts| chrono::DateTime::from_timestamp(ts, 0))
+        {
+            line.push_str(&format!(" · попытка {}", at.format("%Y-%m-%d %H:%M UTC")));
+        } else if self.status.is_some() || self.error.is_some() {
+            line.push_str(" · время неизвестно");
+        }
+        line.push_str(" · task_get.pr_watch");
+        line
+    }
+
     pub(super) fn stop(&mut self) {
         self.claim = None;
         self.next_at = None;
@@ -86,10 +140,8 @@ pub enum Command {
     },
 }
 
-fn valid_url(url: &str) -> bool {
-    let Some(path) = url.strip_prefix("https://github.com/") else {
-        return false;
-    };
+fn pr_number(url: &str) -> Option<u64> {
+    let path = url.strip_prefix("https://github.com/")?;
     let mut parts = path.split('/');
     let segment = |s: &str| {
         !s.is_empty()
@@ -98,13 +150,14 @@ fn valid_url(url: &str) -> bool {
             && s.bytes()
                 .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
     };
-    parts.next().is_some_and(segment)
-        && parts.next().is_some_and(segment)
-        && parts.next() == Some("pull")
-        && parts.next().is_some_and(|s| {
-            s.bytes().all(|c| c.is_ascii_digit()) && s.parse::<u64>().is_ok_and(|n| n > 0)
-        })
-        && parts.next().is_none()
+    if !segment(parts.next()?) || !segment(parts.next()?) || parts.next()? != "pull" {
+        return None;
+    }
+    let digits = parts.next()?;
+    if parts.next().is_some() || !digits.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok().filter(|n| *n > 0)
 }
 
 impl Store {
@@ -137,7 +190,7 @@ impl Store {
         match command {
             Command::Schedule { url, minutes, .. } => {
                 let url = url.trim().trim_end_matches('/');
-                if !valid_url(url) || !(1..=10080).contains(&minutes) {
+                if pr_number(url).is_none() || !(1..=10080).contains(&minutes) {
                     return Err(StoreError::InvalidPrWatch);
                 }
                 let at = Utc::now().timestamp();
@@ -155,12 +208,12 @@ impl Store {
                 if watch.url != url || watch.next_at.is_none() {
                     watch.status = None;
                     watch.checked_at = None;
+                    watch.error = None;
                 }
                 watch.url = url.into();
                 watch.version = Uuid::new_v4().to_string();
                 watch.minutes = minutes;
                 watch.claim = None;
-                watch.error = None;
                 // Establish the baseline immediately; a reschedule retains the current baseline.
                 watch.next_at = Some(if watch.status.is_none() {
                     at
@@ -250,7 +303,7 @@ impl Store {
 }
 
 async fn read_pr(url: String) -> Result<PrStatus, String> {
-    if !valid_url(&url) {
+    if pr_number(&url).is_none() {
         return Err("Некорректная ссылка на GitHub PR".into());
     }
     // Only the aggregate CI outcome is part of the observed status. Job ordering and URLs
@@ -354,6 +407,159 @@ mod tests {
                 Some(())
             })
             .unwrap();
+    }
+
+    #[test]
+    fn observed_pr_is_bounded_read_only_and_independent_of_acceptance() {
+        let (dir, store, _) = setup();
+        let file = dir.path().join("p/tasks.json");
+        for i in 2..=5 {
+            store
+                .task_create("p", &format!("Other {i}"), "", None, None, None, None)
+                .unwrap();
+        }
+        store
+            .update_watch("p", 1, |w| {
+                w.record(
+                    Ok(PrStatus {
+                        review: "CHANGES_REQUESTED".into(),
+                        ci: "FAILED".into(),
+                        draft: true,
+                        ..status("OPEN")
+                    }),
+                    1_767_225_600,
+                );
+                Some(())
+            })
+            .unwrap();
+        let snapshot = std::fs::read(&file).unwrap();
+        let brief = store.team_view("p", None, Some(6000)).unwrap();
+        let packet = store.review_packet("p", 1, None).unwrap();
+        assert!(!packet.trusted);
+        for text in [
+            store.task_context("p", 1, None).unwrap().text,
+            packet.text,
+            brief["text"].as_str().unwrap().into(),
+        ] {
+            for value in [
+                "PR №42",
+                "OPEN",
+                "CHANGES_REQUESTED",
+                "FAILED",
+                "черновик",
+                "UTC",
+                "task_get.pr_watch",
+            ] {
+                assert!(text.contains(value), "{text}");
+            }
+            assert!(!text.contains("github.com") && !text.contains("acme"));
+        }
+        let focused = store
+            .focused_context("p", 1, None, Some("source"), &[])
+            .unwrap();
+        assert!(!focused.text.contains("task_get.pr_watch"));
+        let bundle = store
+            .focused_context("p", 1, Some(1750), None, &[2, 3, 4, 5])
+            .unwrap();
+        assert!(bundle.text.chars().count() <= 1750);
+        let small = store.review_packet("p", 1, Some(500)).unwrap();
+        assert!(small.chars <= 500);
+        let after = store.task_get("p", 1).unwrap().task;
+        assert_eq!(after.status, Status::Review);
+        assert!(!after.human_accepted);
+        assert_eq!(std::fs::read(&file).unwrap(), snapshot);
+    }
+
+    #[test]
+    fn observation_never_quotes_unknown_fields_or_confuses_a_stopped_check_with_a_merge() {
+        let (_dir, store, _) = setup();
+        let mut w = store.task_get("p", 1).unwrap().task.pr_watch.unwrap();
+        w.url = "https://github.com/acme/demo/pull/00042".into();
+        w.record(
+            Ok(PrStatus {
+                state: "OPEN\nAPPROVED".into(),
+                review: "private reviewer".into(),
+                ci: "PASSED".repeat(2000),
+                draft: false,
+            }),
+            0,
+        );
+        w.checked_at = Some(i64::MAX);
+        let summary = w.observation();
+        assert_eq!(
+            summary,
+            "PR №42 · пора обновить · снимок ? · ревью ? · CI ? · время неизвестно · task_get.pr_watch"
+        );
+        w.record(Err("secret diagnostic".into()), 123);
+        w.stop();
+        let stopped = w.observation();
+        assert!(stopped.contains("опрос остановлен · ошибка чтения"));
+        assert!(!stopped.contains("secret") && !stopped.contains("MERGED"));
+        for suffix in [
+            "0",
+            "+42",
+            "18446744073709551616",
+            "42\n",
+            "42/extra",
+            "42?private",
+        ] {
+            w.url = format!("https://github.com/acme/demo/pull/{suffix}");
+            assert_eq!(
+                w.observation(),
+                "PR · некорректная ссылка · task_get.pr_watch"
+            );
+        }
+    }
+
+    #[test]
+    fn rescheduling_after_failure_cannot_date_a_cached_success_as_fresh() {
+        let (_dir, store, version) = setup();
+        store
+            .update_watch("p", 1, |w| {
+                w.record(
+                    Ok(PrStatus {
+                        ci: "PASSED".into(),
+                        review: "APPROVED".into(),
+                        ..status("OPEN")
+                    }),
+                    100,
+                );
+                w.record(Err("secret diagnostic".into()), 200);
+                Some(())
+            })
+            .unwrap();
+        let schedule = |n, version| {
+            store
+                .edit_pr_watch(
+                    "p",
+                    1,
+                    Command::Schedule {
+                        url: format!("https://github.com/acme/demo/pull/{n}"),
+                        minutes: 3,
+                        version: Some(version),
+                    },
+                )
+                .unwrap()
+                .task
+                .pr_watch
+                .unwrap()
+        };
+        let same = schedule(42, version);
+        assert!(same.error.is_some());
+        assert_eq!(same.checked_at, Some(200));
+        assert_eq!(same.status.unwrap().review, "APPROVED");
+        let text = store.review_packet("p", 1, None).unwrap().text;
+        assert!(
+            text.contains("ошибка") && !text.contains("secret diagnostic"),
+            "{text}"
+        );
+        assert!(!text.contains("APPROVED") && !text.contains("PASSED"));
+        let changed = schedule(43, same.version);
+        assert!(
+            changed.status.is_none() && changed.checked_at.is_none() && changed.error.is_none()
+        );
+        let text = store.task_context("p", 1, None).unwrap().text;
+        assert!(text.contains("PR №43") && !text.contains("PR №42") && !text.contains("APPROVED"));
     }
 
     #[tokio::test]

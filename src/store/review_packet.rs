@@ -373,6 +373,11 @@ impl Store {
         if let Some(note) = team::latest_checkpoint(&data, id) {
             materials.field("Со слов автора (team_status)", &note, 900);
         }
+        if let Some(watch) = &task.pr_watch {
+            materials
+                .rows
+                .push(format!("{} · ревизия PR не сверена", watch.observation()));
+        }
         if !task.attachments.is_empty() {
             materials.rows.push(format!(
                 "Вложений task_get.attachments {} (содержимое не прочитано)",

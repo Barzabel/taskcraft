@@ -417,6 +417,18 @@ closed. Overdue checks resume after a server restart. Stopping observation, clos
 the task, or observing a closed or merged PR ends polling. The task keeps its ID and
 workflow stage when the PR changes. New recurring instances start without a PR watch.
 
+Each task watches one PR at a time. Changing the URL starts a new baseline and
+keeps the previous PR's history. A banner describes only the selected PR and
+must match the latest saved state. A failed read hides the banner and labels
+the saved state as previous, even after changing the polling interval.
+
+For a batch of issues, run `taskcraft-cli task context lab 2 --include 8,15`
+or pass `{"project":"lab","id":2,"include":[8,15]}` to MCP `task_context`.
+Unfocused briefs, `task_review_packet` and the project summary from
+`team_status` with `brief_chars` show a compact PR observation when space
+allows. These reads use local data. Check `task_get.pr_watch` for the URL and
+history, then verify the exact submitted revision separately.
+
 ### Review stage: `review` and the reviewer (#85)
 
 After development a task can go to review instead of straight to `completed`. There is no

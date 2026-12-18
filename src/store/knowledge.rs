@@ -1051,6 +1051,16 @@ fn brief_card(
             body,
         });
     }
+    // Keep exact source picks and the recovery/verification priorities intact.
+    if focus.is_default()
+        && let Some(watch) = &task.pr_watch
+    {
+        fragments.push(Fragment {
+            order: 4,
+            title: "Наблюдение за PR".into(),
+            body: watch.observation(),
+        });
+    }
     let result_in_handoff = focus.is_default()
         && fields
             .iter()

@@ -240,11 +240,15 @@ fn summarize(data: &TasksFile, agents: &AgentsFile, ts: &str, budget: usize) -> 
                 }
             }
         };
-        let label = if task.workflow.is_some() {
+        let mut label = if task.workflow.is_some() {
             format!("{label} · с проверкой")
         } else {
             label
         };
+        if let Some(watch) = &task.pr_watch {
+            label.push_str(" · ");
+            label.push_str(&watch.observation());
+        }
         group.push(Row { task, label, note });
         // An open question and the card's progress are separate facts.
         for action in pending.remove(&task.id).unwrap_or_default() {
