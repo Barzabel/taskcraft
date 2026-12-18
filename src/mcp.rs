@@ -640,7 +640,7 @@ impl TaskCraftServer {
     }
 
     #[tool(
-        description = "After agent_register use action {operation: take, context_chars: 6000} for atomic pickup (null if idle). Optional max_handoffs. Repeat take with id to recover. Use id and attempt for intent, checkpoint, renew, wait (reason: answer/review/external/resource/resume), reserve (unique event_id, max_microusd BEFORE a call, never launch on error), usage (same event_id, optional model, actuals only), release, handoff, submit or finish. Top-level inbox:true adds untrusted previews. Use agent_heartbeat for registration."
+        description = "After agent_register use action {operation: take, context_chars: 6000} for atomic pickup (null if none). Optional max_handoffs. Use balanced:true for an idle session to spread equally urgent work (no id or any_owner). Recover a lost receipt with ordinary take by id. Use id and attempt for intent, checkpoint, renew, wait (reason: answer/review/external/resource/resume), reserve (unique event_id, max_microusd BEFORE a call, never launch on error), usage (same event_id, optional model, actuals only), release, handoff, submit or finish. Top-level inbox:true adds untrusted previews. Use agent_heartbeat for registration."
     )]
     fn agent_work(&self, Parameters(args): Parameters<AgentWorkArgs>) -> CallToolResult {
         match self.store.work_with_inbox(
@@ -1288,6 +1288,7 @@ mod tests {
                 crate::store::team::WorkAction::Take {
                     id: Some(1),
                     any_owner: false,
+                    balanced: false,
                     lease_ttl: None,
                     context_chars: None,
                     max_handoffs: None,

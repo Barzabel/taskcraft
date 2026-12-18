@@ -264,6 +264,96 @@ fn capacity<'a>(data: &'a TasksFile, agents: &'a AgentsFile, ts: &str) -> Capaci
     }
 }
 
+impl<'a> Capacity<'a> {
+    fn idle(&self, names: Vec<&'a str>) -> Vec<Candidate<'a>> {
+        let mut seen = HashSet::new();
+        names
+            .into_iter()
+            .filter_map(|name| {
+                let session = self.sessions[name];
+                (!self.busy.contains(session) && seen.insert(session))
+                    .then_some(Candidate { name, session })
+            })
+            .collect()
+    }
+}
+
+fn task_rank(t: &Task) -> u8 {
+    if t.owner.is_some() {
+        0
+    } else if t.work_type == WorkType::Testing {
+        1
+    } else {
+        3 // Requests for help rank just before unassigned work.
+    }
+}
+
+/// Run under the pickup lock. Only displace the normal winner if another
+/// idle session can cover it and this exact agent can cover a peer task.
+pub(super) fn balanced_pick(
+    data: &TasksFile,
+    agents: &AgentsFile,
+    reg: &AgentRegistration,
+    ts: &str,
+    first: &Task,
+    allowed: impl Fn(&Task) -> bool,
+) -> Option<u64> {
+    let capacity = capacity(data, agents, ts);
+    if capacity.busy.contains(reg.session_id.as_str()) {
+        return None;
+    }
+    // No other free session can take the first card. Avoid building the graph
+    // in the common case of a runner polling on its own.
+    if !placement(data, agents, first, ts)
+        .available
+        .iter()
+        .any(|name| {
+            let session = capacity.sessions[name];
+            session != reg.session_id && !capacity.busy.contains(session)
+        })
+    {
+        return Some(first.id);
+    }
+    let mut choices = Vec::new();
+    for t in &data.tasks {
+        if t.priority != first.priority
+            || !matches!(t.status, Status::Pending | Status::InProgress)
+            || t.workflow.is_some()
+            || !allowed(t)
+        {
+            continue;
+        }
+        let mut place = placement(data, agents, t, ts);
+        if !matches!(place.reason, Reason::Ready | Reason::Expired) {
+            continue;
+        }
+        // Only the caller's own roles and ownership apply to its session.
+        // Filter before deduplication so an earlier alias cannot hide it.
+        place
+            .available
+            .retain(|name| *name == reg.agent_id || capacity.sessions[name] != reg.session_id);
+        let idle = capacity.idle(place.available);
+        if !idle.is_empty() {
+            choices.push((t, idle));
+        }
+    }
+    choices.sort_by_key(|(t, idle)| (task_rank(t), idle.len(), t.id));
+    let graph: Vec<_> = choices.iter().map(|c| c.1.as_slice()).collect();
+    let mut pick = first.id;
+    let mut covered = false;
+    for ((task, _), matched) in choices.iter().zip(match_sessions(&graph)) {
+        if let Some(candidate) = matched {
+            if task.id == first.id && candidate.session != reg.session_id {
+                covered = true;
+            }
+            if candidate.name == reg.agent_id {
+                pick = task.id;
+            }
+        }
+    }
+    Some(if covered { pick } else { first.id })
+}
+
 pub(super) struct Recommendations<'a> {
     pub roster: Vec<Value>,
     pub suggestions: BTreeMap<u64, String>,
@@ -278,24 +368,13 @@ pub(super) fn recommend<'a>(
     queue: &[(&Task, Placement<'_>)],
     ts: &str,
 ) -> Recommendations<'a> {
-    let Capacity {
-        mut held,
-        sessions,
-        busy,
-    } = capacity(data, agents, ts);
+    let mut capacity = capacity(data, agents, ts);
     let mut choices = Vec::new();
     for (t, place) in queue {
         let (rank, action, candidates) = if matches!(place.reason, Reason::Ready | Reason::Expired)
         {
-            let rank = if t.owner.is_some() {
-                0
-            } else if t.work_type == WorkType::Testing {
-                1
-            } else {
-                3
-            };
             (
-                rank,
+                task_rank(t),
                 if t.workflow.is_some() {
                     "task_claim"
                 } else {
@@ -326,15 +405,7 @@ pub(super) fn recommend<'a>(
         } else {
             continue;
         };
-        let mut seen = HashSet::new();
-        let idle: Vec<_> = candidates
-            .into_iter()
-            .filter_map(|name| {
-                let session = sessions[name];
-                (!busy.contains(session) && seen.insert(session))
-                    .then_some(Candidate { name, session })
-            })
-            .collect();
+        let idle = capacity.idle(candidates);
         if !idle.is_empty() {
             choices.push((
                 (priority_rank(t.priority), rank, idle.len(), t.id),
@@ -366,13 +437,13 @@ pub(super) fn recommend<'a>(
             json!({"agent":name,"roles":a.roles,"capabilities":a.capabilities,
             "state":if registration_expired(a,ts){"expired"}else{a.state.as_str()},
             "last_seen_at":a.last_seen_at,"expires_at":a.registration_expires_at,
-            "held":held.remove(name).unwrap_or_default(),"next":next.remove(name)})
+            "held":capacity.held.remove(name).unwrap_or_default(),"next":next.remove(name)})
         })
         .collect();
     Recommendations {
         roster,
         suggestions,
-        busy,
+        busy: capacity.busy,
     }
 }
 
@@ -426,6 +497,99 @@ mod tests {
     fn plan(id: u64, path: &str, topic: &str) -> Value {
         json!({"operation":"intent","id":id,"attempt":1,"summary":"Study shared checks",
                "paths":[path],"topics":[topic]})
+    }
+
+    #[test]
+    fn balanced_pick_uses_only_a_legal_pair_at_the_best_priority() {
+        let (root, store) = setup();
+        let dir = root.path().join("p");
+        let mut data = store.load_tasks(&dir, "p").unwrap();
+        let mut agents = store.load_agents(&dir, "p").unwrap();
+        agents
+            .agents
+            .retain(|a| matches!(a.agent_id.as_str(), "dev" | "qa"));
+        let dev = agents.agents.iter().find(|a| a.agent_id == "dev").unwrap();
+        let ts = now();
+        let pick =
+            |data: &TasksFile| balanced_pick(data, &agents, dev, &ts, &data.tasks[0], |_| true);
+        data.tasks[1].work_type = WorkType::Development;
+        // Only dev can take #2. The other session can pick up general work.
+        assert_eq!(pick(&data), Some(2));
+        assert_eq!(
+            balanced_pick(&data, &agents, dev, &ts, &data.tasks[0], |t| t.id != 2),
+            Some(1)
+        );
+        data.tasks[0].priority = Priority::High;
+        assert_eq!(pick(&data), Some(1));
+        data.tasks[0].priority = data.tasks[1].priority;
+        data.tasks[1].blocked_by.push(1);
+        assert_eq!(pick(&data), Some(1));
+        data.tasks[1].blocked_by.clear();
+        data.tasks[1].work_type = WorkType::Analysis;
+        assert_eq!(pick(&data), Some(1));
+        data.tasks[1].work_type = WorkType::General;
+        data.tasks[1].owner = Some("qa".into());
+        assert_eq!(pick(&data), Some(1));
+        data.tasks[1].owner = Some("dev".into());
+        assert_eq!(pick(&data), Some(2));
+        data.tasks[0].owner = Some("dev".into());
+        data.tasks[1].owner = None;
+        assert_eq!(pick(&data), Some(1));
+        store
+            .task_workflow(
+                "p",
+                2,
+                WorkflowAction::Start {
+                    expected: "proof".into(),
+                },
+            )
+            .unwrap();
+        let verified = store.load_tasks(&dir, "p").unwrap();
+        assert_eq!(pick(&verified), Some(1));
+    }
+
+    #[test]
+    fn balanced_pick_never_borrows_an_alias_or_a_busy_session() {
+        let (root, store) = setup();
+        let dir = root.path().join("p");
+        let mut data = store.load_tasks(&dir, "p").unwrap();
+        let mut agents = store.load_agents(&dir, "p").unwrap();
+        agents.agents.retain(|a| a.agent_id != "qa");
+        let ts = now();
+        let dev = agents.agents.iter().find(|a| a.agent_id == "dev").unwrap();
+        data.tasks[1].work_type = WorkType::Testing;
+        // Both dev and alias can test. Prefer the caller even when alias
+        // sorts first, but do not borrow its role after dev loses it.
+        assert_eq!(
+            balanced_pick(&data, &agents, dev, &ts, &data.tasks[0], |_| true),
+            Some(2)
+        );
+        agents
+            .agents
+            .iter_mut()
+            .find(|a| a.agent_id == "dev")
+            .unwrap()
+            .roles
+            .retain(|r| r != "tester");
+        let dev = agents.agents.iter().find(|a| a.agent_id == "dev").unwrap();
+        assert_eq!(
+            balanced_pick(&data, &agents, dev, &ts, &data.tasks[0], |_| true),
+            Some(1)
+        );
+        act(&store, "dev", json!({"operation":"take","id":2})).unwrap();
+        let data = store.load_tasks(&dir, "p").unwrap();
+        for a in &mut agents.agents {
+            if a.agent_id == "dev" {
+                a.session_id = "replacement".into();
+            }
+        }
+        for reg in &agents.agents {
+            let expected = (reg.agent_id == "other").then_some(1);
+            assert_eq!(
+                balanced_pick(&data, &agents, reg, &ts, &data.tasks[0], |_| true),
+                expected
+            );
+        }
     }
 
     #[test]

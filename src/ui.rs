@@ -1376,6 +1376,7 @@ mod tests {
                     id: Some(1),
                     lease_ttl: None,
                     any_owner: false,
+                    balanced: false,
                     context_chars: None,
                     max_handoffs: None,
                 },

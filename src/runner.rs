@@ -69,6 +69,7 @@ pub struct RunOptions {
     pub stream_recovery: bool,
     pub dry_run: bool,
     pub require_owner: bool,
+    pub balanced: bool,
     pub handoff_to: Option<String>,
     pub max_handoffs: Option<usize>,
     pub verify_output: Option<String>,
@@ -1556,6 +1557,7 @@ fn run_loop(run: &Run<'_>, session_id: &str, totals: &mut RunTotals) -> anyhow::
         let action = WorkAction::Take {
             id: opts.task_id,
             any_owner: !opts.require_owner,
+            balanced: opts.balanced,
             lease_ttl: Some(opts.lease_ttl),
             context_chars: Some(6000),
             max_handoffs: opts.max_handoffs,
@@ -1599,6 +1601,9 @@ fn run_loop(run: &Run<'_>, session_id: &str, totals: &mut RunTotals) -> anyhow::
 fn print_dry_run(opts: &RunOptions, plan: &ResolvedPlan, data_dir: &Path) -> anyhow::Result<()> {
     println!("role: {}", plan.role);
     println!("strict report: {}", opts.strict_report);
+    if opts.balanced {
+        println!("pickup: balanced");
+    }
     if let Some(limit) = opts.max_handoffs {
         println!("handoff limit: {limit}");
     }
@@ -1639,6 +1644,11 @@ fn print_dry_run(opts: &RunOptions, plan: &ResolvedPlan, data_dir: &Path) -> any
 }
 
 pub fn run(store: Store, data_dir: &Path, mut opts: RunOptions) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !opts.balanced
+            || (opts.task_id.is_none() && opts.require_owner && opts.resume_attempt.is_none()),
+        "balanced pickup cannot include task, resume_attempt or any_owner"
+    );
     anyhow::ensure!(
         opts.max_handoffs != Some(0),
         "max_handoffs must be positive"
@@ -1699,6 +1709,7 @@ pub fn run(store: Store, data_dir: &Path, mut opts: RunOptions) -> anyhow::Resul
             "task_id": opts.task_id,
             "strict_report": opts.strict_report,
             "stream_recovery": opts.stream_recovery,
+            "balanced": opts.balanced,
         }),
     );
     // Use one exit path after run_started, including a refused registration or resume.
@@ -1963,6 +1974,7 @@ print(json.dumps([{"type": "result", "subtype": "success", "is_error": False,
             stream_recovery: false,
             dry_run: false,
             require_owner: false,
+            balanced: false,
             handoff_to: None,
             max_handoffs: None,
             verify_output: None,
@@ -2230,6 +2242,7 @@ print(json.dumps([{"type": "result", "subtype": "success", "is_error": False,
                 WorkAction::Take {
                     id: Some(id),
                     any_owner: false,
+                    balanced: false,
                     lease_ttl: None,
                     context_chars: None,
                     max_handoffs: None,
@@ -2299,6 +2312,36 @@ print(json.dumps([{"type": "result", "subtype": "success", "is_error": False,
                 .attempts
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn balanced_runner_leaves_general_work_for_the_idle_analyst() {
+        let (dir, store) = test_store();
+        let general = create_task(&store, None).task.id;
+        let dev = create_task(&store, Some("development")).task.id;
+        let ana = store
+            .agent_register("p", "ana", None, vec!["analyst".into()], vec![], None)
+            .unwrap();
+        make_config(dir.path(), &["m1"], Vec::new());
+        let mut opts = make_opts(dir.path(), write_fake_qwen(dir.path()), general);
+        opts.balanced = true;
+        opts.require_owner = true;
+        assert!(run(store.clone(), dir.path(), opts.clone()).is_err());
+        assert_eq!(store.agent_list("p").unwrap().len(), 1);
+        assert!(!dir.path().join("capture").exists());
+        opts.task_id = None;
+        run(store.clone(), dir.path(), opts).unwrap();
+        assert_eq!(
+            store.task_get("p", dev).unwrap().task.status,
+            Status::Completed
+        );
+        let take = serde_json::from_value(serde_json::json!({"operation":"take","balanced":true}))
+            .unwrap();
+        let pickup = store
+            .agent_work("p", "ana", &ana.session_id, take)
+            .unwrap()
+            .unwrap();
+        assert_eq!((pickup.id, pickup.attempt), (general, 1));
     }
 
     #[test]
@@ -2582,6 +2625,7 @@ print(json.dumps([{"type": "result", "subtype": "success", "is_error": False,
                 WorkAction::Take {
                     id: Some(1),
                     any_owner: false,
+                    balanced: false,
                     lease_ttl: None,
                     context_chars: None,
                     max_handoffs: None,
@@ -2676,6 +2720,7 @@ print(json.dumps([{"type": "result", "subtype": "success", "is_error": False,
                 WorkAction::Take {
                     id: Some(id),
                     any_owner: false,
+                    balanced: false,
                     lease_ttl: None,
                     context_chars: None,
                     max_handoffs: None,

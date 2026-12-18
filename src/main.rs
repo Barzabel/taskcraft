@@ -354,6 +354,9 @@ enum AgentCmd {
         /// Allow taking work assigned to another owner (previous runner default).
         #[arg(long, conflicts_with = "require_owner")]
         any_owner: bool,
+        /// Spread equally urgent cards across idle sessions at pickup.
+        #[arg(long, conflicts_with_all = ["task", "any_owner", "resume_attempt"])]
+        balanced: bool,
         /// On success hand off to this work type instead of completing the task.
         #[arg(long)]
         handoff_to: Option<String>,
@@ -2425,6 +2428,7 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
                 dry_run,
                 require_owner,
                 any_owner,
+                balanced,
                 handoff_to,
                 max_handoffs,
                 verify_output,
@@ -2453,6 +2457,7 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
                     once,
                     dry_run,
                     require_owner: require_owner || !any_owner,
+                    balanced,
                     handoff_to,
                     max_handoffs,
                     verify_output,

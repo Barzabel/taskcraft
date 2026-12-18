@@ -80,6 +80,10 @@ pub enum WorkAction {
         #[arg(long)]
         #[serde(default)]
         any_owner: bool,
+        /// For an idle session, spread equally urgent work across the team.
+        #[arg(long, conflicts_with_all = ["id", "any_owner"])]
+        #[serde(default)]
+        balanced: bool,
         #[arg(long)]
         lease_ttl: Option<u64>,
         /// Include a Markdown context brief in this receipt (500..24000 characters).
@@ -624,6 +628,16 @@ impl Store {
     ) -> Result<Option<Receipt>> {
         validate_agent(agent)?;
         validate_session_id(session)?;
+        if let WorkAction::Take {
+            balanced: true,
+            id,
+            any_owner,
+            ..
+        } = &action
+            && (id.is_some() || *any_owner)
+        {
+            return Err(conflict("balanced pickup cannot include id or any_owner"));
+        }
         let worker = |attempt| Worker {
             agent: agent.into(),
             session: session.into(),
@@ -702,6 +716,7 @@ impl Store {
                 id,
                 lease_ttl,
                 any_owner,
+                balanced,
                 context_chars,
                 max_handoffs,
             } => {
@@ -715,23 +730,31 @@ impl Store {
                 if let Some(size) = context_chars {
                     knowledge::check_budget(*size)?;
                 }
-                let pick = data
-                    .tasks
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, t)| {
-                        id.is_none_or(|n| n == t.id)
-                            && !skip.contains(&t.id)
-                            && !t
-                                .recurring_from
-                                .is_some_and(|parent| skip.contains(&parent))
-                            && t.workflow.is_none()
-                            && compatible(t, reg)
-                            && independent(&data, t, agent, Some(session))
-                            && eligible_without_role(&data, t, agent, !any_owner, &ts)
-                            && !limit_reached(&data, t.id, *max_handoffs)
-                    })
+                let allowed = |t: &Task| {
+                    t.workflow.is_none()
+                        && !skip.contains(&t.id)
+                        && !t
+                            .recurring_from
+                            .is_some_and(|parent| skip.contains(&parent))
+                        && !limit_reached(&data, t.id, *max_handoffs)
+                };
+                let eligible = |t: &Task| {
+                    id.is_none_or(|n| n == t.id)
+                        && allowed(t)
+                        && compatible(t, reg)
+                        && independent(&data, t, agent, Some(session))
+                        && eligible_without_role(&data, t, agent, !any_owner, &ts)
+                };
+                let mut candidates = data.tasks.iter().enumerate().filter(|(_, t)| eligible(t));
+                let mut pick = candidates
+                    .clone()
                     .min_by_key(|(_, t)| (priority_rank(t.priority), t.id));
+                if *balanced && let Some((_, first)) = pick {
+                    // A recommendation never grants a claim. Re-check the exact
+                    // same eligibility predicate inside this transaction.
+                    pick = coordination::balanced_pick(&data, &agents, reg, &ts, first, allowed)
+                        .and_then(|selected| candidates.find(|(_, t)| t.id == selected));
+                }
                 let Some((idx, t)) = pick else {
                     if let Some(id) = id {
                         let t = data
@@ -1201,6 +1224,7 @@ mod tests {
         Take {
             id: Some(1),
             any_owner: false,
+            balanced: false,
             lease_ttl: Some(90),
             context_chars: None,
             max_handoffs: None,
@@ -1315,6 +1339,7 @@ mod tests {
                     id: Some(1),
                     lease_ttl: None,
                     any_owner: false,
+                    balanced: false,
                     context_chars: Some(2000),
                     max_handoffs: None,
                 },
@@ -1636,6 +1661,7 @@ mod tests {
         let next = Take {
             id: None,
             any_owner: false,
+            balanced: false,
             lease_ttl: None,
             context_chars: None,
             max_handoffs: None,

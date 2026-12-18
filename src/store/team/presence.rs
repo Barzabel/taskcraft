@@ -78,6 +78,7 @@ mod tests {
                 WorkAction::Take {
                     id: Some(1),
                     any_owner: false,
+                    balanced: false,
                     lease_ttl: None,
                     context_chars: None,
                     max_handoffs: None,
