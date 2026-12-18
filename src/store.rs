@@ -1528,16 +1528,14 @@ fn acquire_lock(dir: &Path) -> Result<ProjectLock> {
                 if e.kind() == std::io::ErrorKind::AlreadyExists
                     || e.kind() == std::io::ErrorKind::PermissionDenied =>
             {
-                if let Ok(meta) = fs::metadata(&path) {
-                    if let Ok(modified) = meta.modified() {
-                        if modified
-                            .elapsed()
-                            .is_ok_and(|age| age > Duration::from_secs(10))
-                        {
-                            let _ = fs::remove_file(&path);
-                            continue;
-                        }
-                    }
+                if let Ok(meta) = fs::metadata(&path)
+                    && let Ok(modified) = meta.modified()
+                    && modified
+                        .elapsed()
+                        .is_ok_and(|age| age > Duration::from_secs(10))
+                {
+                    let _ = fs::remove_file(&path);
+                    continue;
                 }
                 if Instant::now() >= deadline {
                     return Err(StoreError::Busy(dir.display().to_string()));
@@ -2538,10 +2536,10 @@ impl Store {
         work_type: Option<&str>,
         reviewer: Option<Option<String>>,
     ) -> Result<TaskView> {
-        if let Some(s) = subject {
-            if s.trim().is_empty() {
-                return Err(StoreError::EmptySubject);
-            }
+        if let Some(s) = subject
+            && s.trim().is_empty()
+        {
+            return Err(StoreError::EmptySubject);
         }
         let new_status = match status {
             None => None,
@@ -2615,10 +2613,10 @@ impl Store {
                 "use task workflow to change a routed task".into(),
             ));
         }
-        if updated.status == Status::Deleted {
-            if let Some(flow) = &mut updated.workflow {
-                flow.close(workflow::Outcome::Deleted, &now());
-            }
+        if updated.status == Status::Deleted
+            && let Some(flow) = &mut updated.workflow
+        {
+            flow.close(workflow::Outcome::Deleted, &now());
         }
         Self::validate_assignment_change(&original, &updated, &now())?;
         self.validate_task_owner(&dir, project, &updated)?;
@@ -2739,10 +2737,10 @@ impl Store {
                 "use task workflow to change a routed task".into(),
             ));
         }
-        if updated.status == Status::Deleted {
-            if let Some(flow) = &mut updated.workflow {
-                flow.close(workflow::Outcome::Deleted, &now());
-            }
+        if updated.status == Status::Deleted
+            && let Some(flow) = &mut updated.workflow
+        {
+            flow.close(workflow::Outcome::Deleted, &now());
         }
         Self::validate_assignment_change(&original, &updated, &now())?;
         self.validate_task_owner(&dir, project, &updated)?;
@@ -3344,7 +3342,7 @@ impl Store {
         if let Some(session_id) = session_id {
             validate_session_id(session_id)?;
         }
-        if poll_ms < 50 || poll_ms > 5000 {
+        if !(50..=5000).contains(&poll_ms) {
             return Err(StoreError::InvalidPollMs);
         }
         if timeout_ms == 0 || timeout_ms > 300000 {

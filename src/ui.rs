@@ -418,22 +418,24 @@ fn write_route_for(path: &str) -> Option<WriteRoute<'_>> {
         return Some(WriteRoute::Create);
     }
     let mut parts = path.split('/');
-    if parts.next() == Some("") && parts.next() == Some("api") && parts.next() == Some("tasks") {
-        if let (Some(id), Some(action), None) = (parts.next(), parts.next(), parts.next()) {
-            return match action {
-                "queue" => Some(WriteRoute::Queue(id)),
-                "sources" => Some(WriteRoute::Sources(id)),
-                "workflow" => Some(WriteRoute::Workflow(id)),
-                "transfer" => Some(WriteRoute::Transfer(id)),
-                "accept" => Some(WriteRoute::Accept(id)),
-                "status" => Some(WriteRoute::Status(id)),
-                "edit" => Some(WriteRoute::Edit(id)),
-                "comments" => Some(WriteRoute::Comment(id)),
-                "review" => Some(WriteRoute::Review(id)),
-                "pr-watch" => Some(WriteRoute::PrWatch(id)),
-                _ => None,
-            };
-        }
+    if parts.next() == Some("")
+        && parts.next() == Some("api")
+        && parts.next() == Some("tasks")
+        && let (Some(id), Some(action), None) = (parts.next(), parts.next(), parts.next())
+    {
+        return match action {
+            "queue" => Some(WriteRoute::Queue(id)),
+            "sources" => Some(WriteRoute::Sources(id)),
+            "workflow" => Some(WriteRoute::Workflow(id)),
+            "transfer" => Some(WriteRoute::Transfer(id)),
+            "accept" => Some(WriteRoute::Accept(id)),
+            "status" => Some(WriteRoute::Status(id)),
+            "edit" => Some(WriteRoute::Edit(id)),
+            "comments" => Some(WriteRoute::Comment(id)),
+            "review" => Some(WriteRoute::Review(id)),
+            "pr-watch" => Some(WriteRoute::PrWatch(id)),
+            _ => None,
+        };
     }
     None
 }
@@ -476,12 +478,11 @@ fn write_security(req: &Request) -> Option<Vec<u8>> {
     if media != "application/json" {
         return Some(json_response(415, &error_body(ERR_MEDIA_TYPE)));
     }
-    if let Some(origin) = header_value(req, "origin") {
-        if origin != format!("http://127.0.0.1:{port}")
-            && origin != format!("http://localhost:{port}")
-        {
-            return Some(json_response(403, &error_body(&err_origin(port))));
-        }
+    if let Some(origin) = header_value(req, "origin")
+        && origin != format!("http://127.0.0.1:{port}")
+        && origin != format!("http://localhost:{port}")
+    {
+        return Some(json_response(403, &error_body(&err_origin(port))));
     }
     let host = header_value(req, "host").unwrap_or("");
     if host == format!("127.0.0.1:{port}") || host == format!("localhost:{port}") {
@@ -915,53 +916,53 @@ fn tasks_payload(store: &Store, project: &str) -> Result<Vec<u8>, (u16, String)>
 }
 
 fn route(req: &Request, store: &Store) -> Vec<u8> {
-    if req.method == "POST" {
-        if let Some(wr) = write_route_for(&req.path) {
-            // §11 security runs before any payload parsing; on refusal no file mutates.
-            if let Some(denied) = write_security(req) {
-                return denied;
-            }
-            return match wr {
-                WriteRoute::Context => match serde_json::from_slice(&req.body) {
-                    Ok(query) => {
-                        process_json(store.collect_context(query).map(|v| serde_json::json!(v)))
-                    }
-                    Err(e) => json_response(400, &error_body(&e.to_string())),
-                },
-                WriteRoute::Processes => process_response(req, store, true),
-                WriteRoute::Queue(id) => handle_queue(req, store, id),
-                WriteRoute::Sources(id) => handle_sources(req, store, id),
-                WriteRoute::Create => handle_create(req, store),
-                WriteRoute::ProjectCreate => handle_project_create(req, store),
-                WriteRoute::ProjectEdit => handle_project_edit(req, store),
-                WriteRoute::Workflow(id) => handle_start_workflow(req, store, id),
-                WriteRoute::PrWatch(id) => handle_pr_watch(req, store, id),
-                WriteRoute::Transfer(id) => match id.parse::<u64>() {
-                    Ok(n) => handle_transfer(req, store, n),
-                    Err(_) => json_response(400, &error_body(&format!("invalid task id: '{id}'"))),
-                },
-                WriteRoute::Accept(id) => match id.parse::<u64>() {
-                    Ok(n) => handle_accept(req, store, n),
-                    Err(_) => json_response(400, &error_body(&format!("invalid task id: '{id}'"))),
-                },
-                WriteRoute::Status(id) => match id.parse::<u64>() {
-                    Ok(n) => handle_status(req, store, n),
-                    Err(_) => json_response(400, &error_body(&format!("invalid task id: '{id}'"))),
-                },
-                WriteRoute::Edit(id) => match id.parse::<u64>() {
-                    Ok(n) => handle_edit(req, store, n),
-                    Err(_) => json_response(400, &error_body(&format!("invalid task id: '{id}'"))),
-                },
-                WriteRoute::Comment(id) => match id.parse::<u64>() {
-                    Ok(n) => handle_comment_post(req, store, n),
-                    Err(_) => json_response(400, &error_body(&format!("invalid task id: '{id}'"))),
-                },
-                WriteRoute::Review(id) => match id.parse::<u64>() {
-                    Ok(n) => handle_review(req, store, n),
-                    Err(_) => json_response(400, &error_body(&format!("invalid task id: '{id}'"))),
-                },
-            };
+    if req.method == "POST"
+        && let Some(wr) = write_route_for(&req.path)
+    {
+        // §11 security runs before any payload parsing; on refusal no file mutates.
+        if let Some(denied) = write_security(req) {
+            return denied;
         }
+        return match wr {
+            WriteRoute::Context => match serde_json::from_slice(&req.body) {
+                Ok(query) => {
+                    process_json(store.collect_context(query).map(|v| serde_json::json!(v)))
+                }
+                Err(e) => json_response(400, &error_body(&e.to_string())),
+            },
+            WriteRoute::Processes => process_response(req, store, true),
+            WriteRoute::Queue(id) => handle_queue(req, store, id),
+            WriteRoute::Sources(id) => handle_sources(req, store, id),
+            WriteRoute::Create => handle_create(req, store),
+            WriteRoute::ProjectCreate => handle_project_create(req, store),
+            WriteRoute::ProjectEdit => handle_project_edit(req, store),
+            WriteRoute::Workflow(id) => handle_start_workflow(req, store, id),
+            WriteRoute::PrWatch(id) => handle_pr_watch(req, store, id),
+            WriteRoute::Transfer(id) => match id.parse::<u64>() {
+                Ok(n) => handle_transfer(req, store, n),
+                Err(_) => json_response(400, &error_body(&format!("invalid task id: '{id}'"))),
+            },
+            WriteRoute::Accept(id) => match id.parse::<u64>() {
+                Ok(n) => handle_accept(req, store, n),
+                Err(_) => json_response(400, &error_body(&format!("invalid task id: '{id}'"))),
+            },
+            WriteRoute::Status(id) => match id.parse::<u64>() {
+                Ok(n) => handle_status(req, store, n),
+                Err(_) => json_response(400, &error_body(&format!("invalid task id: '{id}'"))),
+            },
+            WriteRoute::Edit(id) => match id.parse::<u64>() {
+                Ok(n) => handle_edit(req, store, n),
+                Err(_) => json_response(400, &error_body(&format!("invalid task id: '{id}'"))),
+            },
+            WriteRoute::Comment(id) => match id.parse::<u64>() {
+                Ok(n) => handle_comment_post(req, store, n),
+                Err(_) => json_response(400, &error_body(&format!("invalid task id: '{id}'"))),
+            },
+            WriteRoute::Review(id) => match id.parse::<u64>() {
+                Ok(n) => handle_review(req, store, n),
+                Err(_) => json_response(400, &error_body(&format!("invalid task id: '{id}'"))),
+            },
+        };
     }
     if req.method != "GET" {
         if write_route_for(&req.path).is_some() {

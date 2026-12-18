@@ -167,21 +167,47 @@ pub struct ResolvedPlan {
 #[derive(Debug)]
 pub enum ModelConfigError {
     NoHome,
-    Io { path: PathBuf, source: std::io::Error },
-    Json { path: PathBuf, message: String },
+    Io {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    Json {
+        path: PathBuf,
+        message: String,
+    },
     UnsupportedVersion(u32),
-    InvalidProvider { provider: String, reason: String },
-    InvalidModel { model: String, reason: String },
-    UnknownProvider { model: String, provider: String },
-    EmptyChain { role: String },
-    DuplicateModelInChain { role: String, alias: String },
-    UnknownModel { role: String, alias: String },
+    InvalidProvider {
+        provider: String,
+        reason: String,
+    },
+    InvalidModel {
+        model: String,
+        reason: String,
+    },
+    UnknownProvider {
+        model: String,
+        provider: String,
+    },
+    EmptyChain {
+        role: String,
+    },
+    DuplicateModelInChain {
+        role: String,
+        alias: String,
+    },
+    UnknownModel {
+        role: String,
+        alias: String,
+    },
     InvalidMaxAttempts {
         role: String,
         max_attempts: u32,
         chain_len: usize,
     },
-    LocalNotLoopback { alias: String, base_url: String },
+    LocalNotLoopback {
+        alias: String,
+        base_url: String,
+    },
 }
 
 impl fmt::Display for ModelConfigError {
@@ -198,7 +224,10 @@ impl fmt::Display for ModelConfigError {
                 write!(f, "invalid model config '{}': {message}", path.display())
             }
             ModelConfigError::UnsupportedVersion(version) => {
-                write!(f, "unsupported model config version: {version} (expected 1)")
+                write!(
+                    f,
+                    "unsupported model config version: {version} (expected 1)"
+                )
             }
             ModelConfigError::InvalidProvider { provider, reason } => {
                 write!(f, "invalid provider '{provider}': {reason}")
@@ -213,10 +242,9 @@ impl fmt::Display for ModelConfigError {
             ModelConfigError::EmptyChain { role } => {
                 write!(f, "role '{role}': chain must not be empty")
             }
-            ModelConfigError::DuplicateModelInChain { role, alias } => write!(
-                f,
-                "role '{role}': duplicate model '{alias}' in chain"
-            ),
+            ModelConfigError::DuplicateModelInChain { role, alias } => {
+                write!(f, "role '{role}': duplicate model '{alias}' in chain")
+            }
             ModelConfigError::UnknownModel { role, alias } => {
                 write!(f, "role '{role}' references unknown model '{alias}'")
             }
@@ -251,10 +279,10 @@ pub fn resolve_config_path(explicit: Option<&Path>) -> Result<PathBuf, ModelConf
     if let Some(path) = explicit {
         return Ok(path.to_path_buf());
     }
-    if let Some(path) = std::env::var_os(CONFIG_ENV) {
-        if !path.is_empty() {
-            return Ok(PathBuf::from(path));
-        }
+    if let Some(path) = std::env::var_os(CONFIG_ENV)
+        && !path.is_empty()
+    {
+        return Ok(PathBuf::from(path));
     }
     default_config_path()
 }
@@ -285,11 +313,10 @@ pub fn is_loopback_url(url: &str) -> bool {
 
 impl ModelConfig {
     pub fn load(path: &Path) -> Result<Self, ModelConfigError> {
-        let text =
-            std::fs::read_to_string(path).map_err(|source| ModelConfigError::Io {
-                path: path.to_path_buf(),
-                source,
-            })?;
+        let text = std::fs::read_to_string(path).map_err(|source| ModelConfigError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
         let config: ModelConfig =
             serde_json::from_str(&text).map_err(|e| ModelConfigError::Json {
                 path: path.to_path_buf(),
@@ -318,13 +345,13 @@ impl ModelConfig {
                     reason: "timeout_s must be positive".into(),
                 });
             }
-            if let Some(env) = &provider.api_key_env {
-                if env.trim().is_empty() {
-                    return Err(ModelConfigError::InvalidProvider {
-                        provider: provider_id.clone(),
-                        reason: "api_key_env must not be empty".into(),
-                    });
-                }
+            if let Some(env) = &provider.api_key_env
+                && env.trim().is_empty()
+            {
+                return Err(ModelConfigError::InvalidProvider {
+                    provider: provider_id.clone(),
+                    reason: "api_key_env must not be empty".into(),
+                });
             }
         }
         for (alias, model) in &self.models {
@@ -392,13 +419,13 @@ impl ModelConfig {
             .chain
             .iter()
             .map(|alias| {
-                let model = self
-                    .models
-                    .get(alias)
-                    .ok_or_else(|| ModelConfigError::UnknownModel {
-                        role: role.to_string(),
-                        alias: alias.clone(),
-                    })?;
+                let model =
+                    self.models
+                        .get(alias)
+                        .ok_or_else(|| ModelConfigError::UnknownModel {
+                            role: role.to_string(),
+                            alias: alias.clone(),
+                        })?;
                 let provider = self.providers.get(&model.provider).ok_or_else(|| {
                     ModelConfigError::UnknownProvider {
                         model: alias.clone(),
@@ -429,7 +456,7 @@ impl ModelConfig {
             max_attempts: policy.max_attempts as usize,
             fallback_on: policy.fallback_on.clone(),
             max_wall_time: policy.max_wall_time.clone(),
-            max_tool_calls: policy.max_tool_calls.clone(),
+            max_tool_calls: policy.max_tool_calls,
         })
     }
 }
@@ -594,7 +621,7 @@ pub fn sanitized_json(
             let api_key_present = provider
                 .api_key_env
                 .as_deref()
-                .and_then(|env| lookup(env))
+                .and_then(&lookup)
                 .map(|value| !value.is_empty())
                 .unwrap_or(false);
             (
@@ -702,8 +729,7 @@ mod tests {
         ));
 
         let mut config = valid_config();
-        config.roles.get_mut("developer").unwrap().chain =
-            vec!["strong".into(), "strong".into()];
+        config.roles.get_mut("developer").unwrap().chain = vec!["strong".into(), "strong".into()];
         assert!(matches!(
             config.validate(),
             Err(ModelConfigError::DuplicateModelInChain { .. })
