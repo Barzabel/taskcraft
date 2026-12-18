@@ -173,7 +173,12 @@ impl Store {
                 .intent
         };
         if target.as_ref() != Some(&plan) {
+            let resumed =
+                target.as_ref().is_some_and(|i| i.help_role.is_some()) && plan.help_role.is_none();
             *target = Some(plan);
+            if resumed {
+                progress::resume(&mut data.tasks[idx], &mut data.work.assignments);
+            }
             project_work::save(&dir, &mut data)?;
         }
         drop(lock);
@@ -273,6 +278,14 @@ fn capacity<'a>(data: &'a TasksFile, agents: &'a AgentsFile, ts: &str) -> Capaci
 }
 
 impl<'a> Capacity<'a> {
+    fn ordinary(&self, queue: &[(&Task, Placement<'_>)]) -> HashSet<&'a str> {
+        queue
+            .iter()
+            .filter(|(t, _)| t.workflow.is_none())
+            .flat_map(|(_, p)| p.available.iter().map(|name| self.sessions[name]))
+            .collect()
+    }
+
     fn idle(&self, names: Vec<&'a str>) -> Vec<Candidate<'a>> {
         let mut seen = HashSet::new();
         names
@@ -365,19 +378,91 @@ pub(super) fn balanced_pick(
 pub(super) struct Recommendations<'a> {
     pub roster: Vec<Value>,
     pub suggestions: BTreeMap<u64, String>,
+    pub offers: BTreeMap<u64, offers::Delegation>,
+    pub offerable: BTreeMap<u64, Vec<u64>>,
     // Internal only. Session identifiers must never enter the public view.
     pub busy: HashSet<&'a str>,
 }
 
-/// One suggestion per idle agent and per task. Queue order and claim semantics are unchanged.
-pub(super) fn recommend<'a>(
+fn can_help(
+    data: &TasksFile,
+    task: &Task,
+    offer: &offers::Delegation,
+    reg: &AgentRegistration,
+    ts: &str,
+) -> bool {
+    reg.agent_id != offer.agent
+        && active_for(task, reg, ts)
+        && offer.capability.as_ref().is_none_or(|c| reg.capabilities.contains(c))
+        && independent(data, task, &reg.agent_id, Some(&reg.session_id))
+        // The only exception to ordinary eligibility is this named owner's
+        // explicit, still-valid permission for the exact child.
+        && eligible_without_role(data, task, &reg.agent_id, false, ts)
+}
+
+/// Lower priority than every ordinary pickup. Advice is never a reservation,
+/// so an eligible helper can arrive before the recommended peer.
+pub(super) fn offered_pick(
+    data: &TasksFile,
+    agents: &AgentsFile,
+    reg: &AgentRegistration,
+    ts: &str,
+    allowed: impl Fn(&Task) -> bool,
+) -> Option<(usize, offers::Delegation)> {
+    let mut open = offers::open(data, agents, ts);
+    if open.is_empty() {
+        return None;
+    }
+    let capacity = capacity(data, agents, ts);
+    if capacity.busy.contains(reg.session_id.as_str()) {
+        return None;
+    }
+    let mut queue = placements(data, agents, ts);
+    queue.retain(|(t, _)| t.workflow.is_some() || allowed(t));
+    let mut pick = None;
+    for (choice, matched) in match_work(data, agents, &queue, ts, &capacity, &open) {
+        let t = choice.task;
+        let eligible = open.get(&t.id).is_some_and(|o| {
+            choice.idle.iter().any(|c| c.session == reg.session_id) && can_help(data, t, o, reg, ts)
+        });
+        if matched.is_some_and(|c| c.session == reg.session_id) {
+            // Do not steal a second slot from this session's other identity
+            // or displace independent verification / an explicit help request.
+            pick = eligible.then_some(t.id);
+            break;
+        }
+        if eligible && pick.is_none() {
+            pick = Some(t.id);
+        }
+    }
+    let id = pick?;
+    Some((
+        data.tasks.iter().position(|t| t.id == id)?,
+        open.remove(&id)?,
+    ))
+}
+
+struct Choice<'a> {
+    task: &'a Task,
+    action: &'static str,
+    idle: Vec<Candidate<'a>>,
+}
+
+/// Use the same graph when showing a recommendation and inside the pickup lock.
+fn match_work<'a>(
     data: &'a TasksFile,
     agents: &'a AgentsFile,
-    queue: &[(&Task, Placement<'_>)],
+    queue: &[(&'a Task, Placement<'a>)],
     ts: &str,
-) -> Recommendations<'a> {
-    let mut capacity = capacity(data, agents, ts);
+    capacity: &Capacity<'a>,
+    offers: &BTreeMap<u64, offers::Delegation>,
+) -> impl Iterator<Item = (Choice<'a>, Option<Candidate<'a>>)> {
     let mut choices = Vec::new();
+    let ordinary = if offers.is_empty() {
+        HashSet::new()
+    } else {
+        capacity.ordinary(queue)
+    };
     for (t, place) in queue {
         let (rank, action, candidates) = if matches!(place.reason, Reason::Ready | Reason::Expired)
         {
@@ -424,19 +509,86 @@ pub(super) fn recommend<'a>(
         }
     }
     choices.sort_by_key(|c| c.0);
+    // Match offered work last, for sessions that have no regular pickup.
+    // Keep the existing "available" list specific to ordinary claims.
+    let mut help = Vec::new();
+    for (t, _) in queue {
+        let Some(offer) = offers.get(&t.id) else {
+            continue;
+        };
+        let idle = capacity.idle(
+            agents
+                .agents
+                .iter()
+                .filter(|a| {
+                    !ordinary.contains(a.session_id.as_str()) && can_help(data, t, offer, a, ts)
+                })
+                .map(|a| a.agent_id.as_str())
+                .collect(),
+        );
+        if !idle.is_empty() {
+            help.push((
+                (priority_rank(t.priority), 0, idle.len(), t.id),
+                "agent_work",
+                idle,
+                t,
+            ));
+        }
+    }
+    help.sort_by_key(|c| c.0);
+    choices.extend(help);
+    let graph: Vec<_> = choices.iter().map(|c| c.2.as_slice()).collect();
+    let matched = match_sessions(&graph);
+    choices
+        .into_iter()
+        .map(|(_, action, idle, task)| Choice { task, action, idle })
+        .zip(matched)
+}
+
+/// One suggestion per idle session and per task. Queue order is unchanged.
+pub(super) fn recommend<'a>(
+    data: &'a TasksFile,
+    agents: &'a AgentsFile,
+    queue: &[(&'a Task, Placement<'a>)],
+    ts: &str,
+) -> Recommendations<'a> {
+    let mut capacity = capacity(data, agents, ts);
+    let offers = offers::open(data, agents, ts);
     let mut suggestions = BTreeMap::new();
     let mut next = BTreeMap::new();
-    let graph: Vec<_> = choices.iter().map(|c| c.2.as_slice()).collect();
-    for ((_, action, _, t), matched) in choices.iter().zip(match_sessions(&graph)) {
+    for (choice, matched) in match_work(data, agents, queue, ts, &capacity, &offers) {
         if let Some(Candidate { name, .. }) = matched {
+            let Choice {
+                task: t, action, ..
+            } = choice;
             let mut advice = json!({"id":t.id,"action":action});
-            if *action == "task_comment_add" {
+            if action == "task_comment_add" {
                 advice["recipient"] = json!(t.claimed_by);
+            }
+            if let Some(offer) = offers.get(&t.id) {
+                advice["balanced"] = json!(true);
+                advice["accept_offers"] = json!(true);
+                advice["offer"] = json!(offer);
             }
             next.insert(name, advice);
             suggestions.insert(t.id, name.to_owned());
         }
     }
+    let offerable = if data.work.parents.is_empty() {
+        BTreeMap::new()
+    } else {
+        let mut taken = capacity.ordinary(queue);
+        taken.extend(next.keys().map(|name| capacity.sessions[name]));
+        let spare: Vec<_> = agents
+            .agents
+            .iter()
+            .filter(|a| {
+                let session = a.session_id.as_str();
+                !capacity.busy.contains(session) && !taken.contains(session)
+            })
+            .collect();
+        offers::suggest(data, agents, queue, ts, &spare)
+    };
     let roster = agents
         .agents
         .iter()
@@ -451,6 +603,8 @@ pub(super) fn recommend<'a>(
     Recommendations {
         roster,
         suggestions,
+        offers,
+        offerable,
         busy: capacity.busy,
     }
 }

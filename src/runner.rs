@@ -71,6 +71,8 @@ pub struct RunOptions {
     pub dry_run: bool,
     pub require_owner: bool,
     pub balanced: bool,
+    pub accept_offers: bool,
+    pub capabilities: Vec<String>,
     pub handoff_to: Option<String>,
     pub max_handoffs: Option<usize>,
     pub verify_output: Option<String>,
@@ -1653,6 +1655,7 @@ fn run_loop(run: &Run<'_>, session_id: &str, totals: &mut RunTotals) -> anyhow::
             id: opts.task_id,
             any_owner: !opts.require_owner,
             balanced: opts.balanced,
+            accept_offers: opts.accept_offers,
             lease_ttl: Some(opts.lease_ttl),
             context_chars: Some(6000),
             max_handoffs: opts.max_handoffs,
@@ -1696,8 +1699,14 @@ fn run_loop(run: &Run<'_>, session_id: &str, totals: &mut RunTotals) -> anyhow::
 fn print_dry_run(opts: &RunOptions, plan: &ResolvedPlan, data_dir: &Path) -> anyhow::Result<()> {
     println!("role: {}", plan.role);
     println!("strict report: {}", opts.strict_report);
+    if !opts.capabilities.is_empty() {
+        println!("capabilities: {}", opts.capabilities.join(", "));
+    }
     if opts.balanced {
         println!("pickup: balanced");
+        if opts.accept_offers {
+            println!("accept offers: true");
+        }
     }
     if let Some(limit) = opts.max_handoffs {
         println!("handoff limit: {limit}");
@@ -1739,6 +1748,15 @@ fn print_dry_run(opts: &RunOptions, plan: &ResolvedPlan, data_dir: &Path) -> any
 }
 
 pub fn run(store: Store, data_dir: &Path, mut opts: RunOptions) -> anyhow::Result<()> {
+    opts.capabilities = crate::store::normalize_capabilities(opts.capabilities)?;
+    anyhow::ensure!(
+        opts.resume_attempt.is_none() || opts.capabilities.is_empty(),
+        "resume uses the existing registration's capabilities"
+    );
+    anyhow::ensure!(
+        !opts.accept_offers || opts.balanced,
+        "accept_offers requires balanced pickup"
+    );
     anyhow::ensure!(
         !opts.balanced
             || (opts.task_id.is_none() && opts.require_owner && opts.resume_attempt.is_none()),
@@ -1831,6 +1849,7 @@ pub fn run(store: Store, data_dir: &Path, mut opts: RunOptions) -> anyhow::Resul
             "strict_report": opts.strict_report,
             "stream_recovery": opts.stream_recovery,
             "balanced": opts.balanced,
+            "accept_offers": opts.accept_offers,
         }),
     );
     // Use one exit path after run_started, including a refused registration or resume.
@@ -1882,7 +1901,7 @@ fn run_registered(run: &Run<'_>, totals: &mut RunTotals) -> anyhow::Result<()> {
         &opts.agent_id,
         None,
         vec![opts.role.clone()],
-        Vec::new(),
+        opts.capabilities.clone(),
         Some(opts.registration_ttl),
     )?;
     store
@@ -2096,6 +2115,8 @@ print(json.dumps([{"type": "result", "subtype": "success", "is_error": False,
             dry_run: false,
             require_owner: false,
             balanced: false,
+            accept_offers: false,
+            capabilities: vec![],
             handoff_to: None,
             max_handoffs: None,
             verify_output: None,
@@ -2364,6 +2385,7 @@ print(json.dumps([{"type": "result", "subtype": "success", "is_error": False,
                     id: Some(id),
                     any_owner: false,
                     balanced: false,
+                    accept_offers: false,
                     lease_ttl: None,
                     context_chars: None,
                     max_handoffs: None,
@@ -2757,6 +2779,7 @@ print(json.dumps([{"type": "result", "subtype": "success", "is_error": False,
                     id: Some(1),
                     any_owner: false,
                     balanced: false,
+                    accept_offers: false,
                     lease_ttl: None,
                     context_chars: None,
                     max_handoffs: None,
@@ -2852,6 +2875,7 @@ print(json.dumps([{"type": "result", "subtype": "success", "is_error": False,
                     id: Some(id),
                     any_owner: false,
                     balanced: false,
+                    accept_offers: false,
                     lease_ttl: None,
                     context_chars: None,
                     max_handoffs: None,

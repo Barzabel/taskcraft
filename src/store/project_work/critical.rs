@@ -103,6 +103,46 @@ impl Claim {
     }
 }
 
+pub(in crate::store) fn awaiting_input(data: &TasksFile, task: &Task) -> bool {
+    data.work
+        .timing
+        .events
+        .get(&task.id)
+        .and_then(|events| events.last())
+        .is_some_and(|event| event.question || event.material)
+}
+
+/// A manual close, a block or a request for input ends the series of returns.
+/// Count distinct attempts, not event timestamps (several can share a second).
+pub(in crate::store) fn release_window(data: &TasksFile, t: &Task) -> usize {
+    let Some(events) = data.work.timing.events.get(&t.id) else {
+        return usize::MAX;
+    };
+    let mut prior = None;
+    let mut count = 0;
+    for e in events.iter().rev() {
+        if !matches!(e.status, Status::Pending | Status::InProgress)
+            || e.work_type != t.work_type
+            || e.wait.is_some()
+            || e.question
+            || e.material
+        {
+            return count;
+        }
+        if e.status == Status::InProgress {
+            let Some((false, number)) = e.claim.as_ref().and_then(|c| c.attempt) else {
+                return count;
+            };
+            if prior != Some(number) {
+                prior = Some(number);
+                count += 1;
+            }
+        }
+    }
+    // No observed break. Preserve pre-timeline assignment history.
+    usize::MAX
+}
+
 pub(in crate::store) fn current_wait(data: &TasksFile, t: &Task, ts: &str) -> Option<&'static str> {
     let event = data.work.timing.events.get(&t.id)?.last()?;
     let at = timestamp(ts)?;
@@ -125,7 +165,7 @@ pub(super) fn observe(data: &mut TasksFile, at: i64) {
     let materials: BTreeSet<_> = data.work.pending_materials().map(|s| s.task).collect();
     let history = &mut data.work.timing;
     let pending = history.pending.take();
-    for t in &data.tasks {
+    for t in &mut data.tasks {
         let events = history.events.entry(t.id).or_default();
         let mut next = Event {
             at,
@@ -160,6 +200,13 @@ pub(super) fn observe(data: &mut TasksFile, at: i64) {
             next.at = last.at;
             if *last == next {
                 continue;
+            }
+            if next.status == Status::InProgress
+                && ((last.wait.is_some() && next.wait.is_none())
+                    || (last.question && !next.question)
+                    || (last.material && !next.material))
+            {
+                team::progress::resume(t, &mut data.work.assignments);
             }
             next.at = at;
         }

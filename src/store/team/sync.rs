@@ -68,6 +68,8 @@ impl Store {
             roster,
             suggestions: suggested,
             busy,
+            offers,
+            offerable,
         } = coordination::recommend(&data, &agents, &queue, &ts);
         let mut registrations =
             BTreeMap::from([("active", 0usize), ("draining", 0), ("expired", 0)]);
@@ -94,7 +96,7 @@ impl Store {
             }
         }
         let busy = active.intersection(&busy).count();
-        let mut blockers_cut = false;
+        let mut nested_cut = false;
         let mut held = Vec::new();
         let mut attention = Vec::new();
         let mut suggestions = Vec::new();
@@ -107,6 +109,7 @@ impl Store {
                 .get(&task.id)
                 .and_then(|items| items.last());
             let reason = json!(place.reason);
+            let alert = progress::alert(&data, task, &ts, &place);
             *counts
                 .entry(reason.as_str().expect("queue reason").to_owned())
                 .or_default() += 1;
@@ -132,6 +135,30 @@ impl Store {
                         "verified":task.workflow.is_some(),"subject":knowledge::shorten(&task.subject,120)});
                     if let Some(a) = last {
                         a.show_runner_call(&mut item);
+                        let children = a
+                            .offers
+                            .iter()
+                            .filter(|o| offers.get(&o.id).is_some_and(|d| d.parent == task.id))
+                            .map(|o| o.id)
+                            .collect::<Vec<_>>();
+                        if !children.is_empty() {
+                            nested_cut |= children.len() > limit;
+                            item["offered_child_count"] = json!(children.len());
+                            item["offered_children"] =
+                                json!(&children[..children.len().min(limit)]);
+                        }
+                        if a.matches_claim(task)
+                            && let Some(delegation) = &a.delegation
+                        {
+                            item["delegation"] = json!(delegation);
+                        }
+                    }
+                    if let Some(alert) = &alert {
+                        item["progress_alert"] = alert.clone();
+                    }
+                    if let Some(ids) = offerable.get(&task.id) {
+                        nested_cut |= ids.len() > limit;
+                        item["offerable_children"] = json!(&ids[..ids.len().min(limit)]);
                     }
                     held.push(item);
                 }
@@ -148,6 +175,7 @@ impl Store {
             let signal = match place.reason {
                 Reason::Working if help.is_some() => json!("help"),
                 Reason::Working if wait.is_some() => json!("wait"),
+                _ if alert.is_some() => json!("progress"),
                 Reason::Ready if task.work_type == WorkType::Testing => json!("testing"),
                 Reason::Ready | Reason::Working => continue,
                 _ => reason,
@@ -155,6 +183,9 @@ impl Store {
             attention_count += 1;
             if attention.len() < limit {
                 let mut item = json!({"id":task.id,"reason":signal,"work_type":task.work_type});
+                if let Some(alert) = alert {
+                    item["progress_alert"] = alert;
+                }
                 if let Some(a) = last {
                     a.show_runner_call(&mut item);
                     if let Some(report) = a.report_recovery.as_ref().filter(|r| r.pending()) {
@@ -166,7 +197,7 @@ impl Store {
                 }
                 if matches!(place.reason, Reason::Dependencies) {
                     let count = place.blockers.len();
-                    blockers_cut |= count > limit;
+                    nested_cut |= count > limit;
                     item["blocker_count"] = json!(count);
                     item["blockers"] = json!(&place.blockers[..count.min(limit)]);
                 }
@@ -180,7 +211,7 @@ impl Store {
                 attention.push(item);
             }
         }
-        let truncated = blockers_cut
+        let truncated = nested_cut
             || [
                 held_count,
                 attention_count,
@@ -380,6 +411,7 @@ mod tests {
                     id: Some(1),
                     any_owner: false,
                     balanced: false,
+                    accept_offers: false,
                     lease_ttl: Some(90),
                     context_chars: None,
                     max_handoffs: None,

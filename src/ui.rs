@@ -1377,6 +1377,7 @@ mod tests {
                     lease_ttl: None,
                     any_owner: false,
                     balanced: false,
+                    accept_offers: false,
                     context_chars: None,
                     max_handoffs: None,
                 },

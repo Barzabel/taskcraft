@@ -101,6 +101,7 @@ fn summarize(data: &TasksFile, agents: &AgentsFile, ts: &str, budget: usize) -> 
     let mut queue = Vec::new();
     let mut done = Vec::new();
     let mut planning = Vec::new();
+    let offers = offers::open(data, agents, ts);
     for task in tasks {
         let stage = stage(task.work_type);
         let assigned = task
@@ -176,6 +177,24 @@ fn summarize(data: &TasksFile, agents: &AgentsFile, ts: &str, budget: usize) -> 
             Status::Testing => (&mut working, format!("Тестирование{assigned}")),
             _ => {
                 let place = placement(data, agents, task, ts);
+                if let Some(alert) = progress::alert(data, task, ts, &place) {
+                    let label = match alert["kind"].as_str() {
+                        Some("repeated_checkpoint") => "Одинаковые заметки",
+                        Some("failed_calls") => "Ошибки вызовов подряд",
+                        Some("calls_without_checkpoint") => "Вызовы без новой заметки",
+                        Some("repeated_release") => "Возвраты с одной причиной",
+                        Some("repeated_check") => "Повторные отказы на той же ревизии",
+                        _ => "Повторы",
+                    };
+                    attention.push(Row {
+                        task,
+                        label: format!(
+                            "{label} · {} · попытка {}",
+                            alert["count"], alert["attempt"]
+                        ),
+                        note: Some(String::new()),
+                    });
+                }
                 match place.reason {
                     Reason::Blocked => (&mut attention, format!("Заблокировано{assigned}")),
                     Reason::Dependencies => {
@@ -201,11 +220,26 @@ fn summarize(data: &TasksFile, agents: &AgentsFile, ts: &str, budget: usize) -> 
                         (&mut queue, format!("{stage}{assigned} · нет исполнителя"))
                     }
                     Reason::Ready => {
-                        let who = place.available.join(", ");
-                        (
-                            &mut queue,
-                            format!("{stage} · могут взять {}", knowledge::shorten(&who, 64)),
-                        )
+                        if let Some(offer) = offers.get(&task.id) {
+                            let skill = offer
+                                .capability
+                                .as_ref()
+                                .map(|s| format!(" · {s}"))
+                                .unwrap_or_default();
+                            (
+                                &mut queue,
+                                format!(
+                                    "{stage} · {} предлагает подзадачу из #{}{skill}",
+                                    offer.agent, offer.parent
+                                ),
+                            )
+                        } else {
+                            let who = place.available.join(", ");
+                            (
+                                &mut queue,
+                                format!("{stage} · могут взять {}", knowledge::shorten(&who, 64)),
+                            )
+                        }
                     }
                 }
             }
@@ -380,6 +414,7 @@ mod tests {
                 lease_ttl: None,
                 any_owner: false,
                 balanced: false,
+                accept_offers: false,
                 context_chars: None,
                 max_handoffs: None,
             },

@@ -221,6 +221,10 @@ impl AgentState {
 pub struct AgentRegistration {
     pub agent_id: String,
     pub session_id: String,
+    // Clients may reuse a session ID after deregistering, even within one
+    // timestamp second. A fresh registration must not revive a previous offer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) registration_id: Option<String>,
     pub roles: Vec<String>,
     pub capabilities: Vec<String>,
     pub state: AgentState,
@@ -522,6 +526,7 @@ pub struct AttachmentView {
 #[derive(Debug, Clone)]
 pub struct TaskView {
     pub task: Task,
+    pub parent: Option<u64>,
     pub blocks: Vec<u64>,
     pub attachments: Vec<AttachmentView>,
 }
@@ -545,10 +550,14 @@ impl Serialize for TaskView {
                 if let Some(obj) = attempt.as_object_mut() {
                     obj.remove("session");
                     obj.remove("usage");
+                    obj.remove("progress");
                 }
             }
         }
         if let Some(obj) = value.as_object_mut() {
+            if let Some(parent) = self.parent {
+                obj.insert("parent".into(), parent.into());
+            }
             // #85: the FILE omits `reviewer` while unset (spec #83), but the read shape always
             // carries the key so clients can rely on `reviewer: null` (like claimed_*).
             obj.entry("reviewer".to_string())
@@ -1129,7 +1138,7 @@ fn normalize_agent_roles(mut roles: Vec<String>) -> Result<Vec<String>> {
     Ok(roles)
 }
 
-fn normalize_capabilities(mut capabilities: Vec<String>) -> Result<Vec<String>> {
+pub(crate) fn normalize_capabilities(mut capabilities: Vec<String>) -> Result<Vec<String>> {
     for capability in &capabilities {
         let ok = !capability.is_empty()
             && capability.len() <= 128
@@ -1928,6 +1937,7 @@ impl Store {
         }
         let registration = AgentRegistration {
             agent_id: agent_id.to_string(),
+            registration_id: Some(uuid::Uuid::new_v4().to_string()),
             session_id: session_id
                 .filter(|_| existing.is_none())
                 .map(str::to_string)
@@ -2133,6 +2143,7 @@ impl Store {
             .collect();
         TaskView {
             task: task.clone(),
+            parent: data.work.parents.get(&task.id).copied(),
             blocks,
             attachments,
         }
@@ -2173,6 +2184,32 @@ impl Store {
         blocked_by: Option<Vec<u64>>,
         work_type: Option<&str>,
     ) -> Result<TaskView> {
+        self.task_create_with_parent(
+            project,
+            subject,
+            description,
+            status,
+            priority,
+            owner,
+            blocked_by,
+            work_type,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn task_create_with_parent(
+        &self,
+        project: &str,
+        subject: &str,
+        description: &str,
+        status: Option<&str>,
+        priority: Option<&str>,
+        owner: Option<String>,
+        blocked_by: Option<Vec<u64>>,
+        work_type: Option<&str>,
+        parent: Option<u64>,
+    ) -> Result<TaskView> {
         if subject.trim().is_empty() {
             return Err(StoreError::EmptySubject);
         }
@@ -2212,6 +2249,9 @@ impl Store {
         self.validate_task_owner(&dir, project, &task)?;
         data.next_id += 1;
         data.tasks.push(task.clone());
+        if let Some(parent) = parent {
+            project_work::set_parent(&mut data, task.id, Some(parent))?;
+        }
         project_work::save(&dir, &mut data)?;
         Ok(self.view(&data, &task))
     }
@@ -4279,6 +4319,44 @@ mod tests {
     }
 
     #[test]
+    fn create_subtask_checks_the_tree_before_allocating_an_id() {
+        let (root, store) = setup();
+        store.project_create("p").unwrap();
+        create_task(&store, "p", "parent");
+        create_task(&store, "p", "removed");
+        store
+            .task_update("p", 2, None, None, None, Some("deleted"), None, None, None)
+            .unwrap();
+        let create = |id| {
+            store.task_create_with_parent(
+                "p",
+                "child",
+                "",
+                None,
+                None,
+                None,
+                None,
+                Some("development"),
+                Some(id),
+            )
+        };
+        let bytes = || fs::read(root.path().join("p/tasks.json")).unwrap();
+        let before = bytes();
+        for invalid in [2, 3, 99] {
+            assert!(create(invalid).is_err());
+            assert_eq!(bytes(), before);
+        }
+        let child = create(1).unwrap();
+        assert_eq!(child.task.id, 3);
+        assert!(child.task.blocked_by.is_empty());
+        assert_eq!(child.parent, Some(1));
+        assert_eq!(store.task_get("p", 3).unwrap().parent, Some(1));
+        let list = store.board_snapshot("p").unwrap();
+        assert!(list["tasks"][0].get("parent").is_none());
+        assert_eq!(list["tasks"][1]["parent"], 1);
+    }
+
+    #[test]
     fn status_rules() {
         let (_dir, store) = setup();
         store.project_create("p").unwrap();
@@ -6291,6 +6369,7 @@ mod tests {
                     id: Some(1),
                     any_owner: false,
                     balanced: false,
+                    accept_offers: false,
                     lease_ttl: None,
                     context_chars: None,
                     max_handoffs: None,

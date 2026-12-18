@@ -363,6 +363,12 @@ enum AgentCmd {
         /// Spread equally urgent cards across idle sessions at pickup.
         #[arg(long, conflicts_with_all = ["task", "any_owner", "resume_attempt"])]
         balanced: bool,
+        /// When idle, also take ready subtasks explicitly offered by their busy owner.
+        #[arg(long, requires = "balanced")]
+        accept_offers: bool,
+        /// Capability to register for this run. Repeat for additional skills.
+        #[arg(long = "capability", conflicts_with = "resume_attempt")]
+        capabilities: Vec<String>,
         /// On success hand off to this work type instead of completing the task.
         #[arg(long)]
         handoff_to: Option<String>,
@@ -524,6 +530,9 @@ enum TaskCmd {
         /// Comma-separated task ids, e.g. 1,2
         #[arg(long)]
         blocked_by: Option<String>,
+        /// Existing task in this project to put the new card under. Does not add a dependency.
+        #[arg(long)]
+        parent: Option<u64>,
         /// Recurrence (#80): <days>d (1..365) or off; completing the task spawns the next one
         #[arg(long)]
         repeat: Option<String>,
@@ -973,6 +982,9 @@ fn format_task_full(v: &TaskView) -> String {
     }
     if let Some(source) = t.recurring_from {
         let _ = writeln!(out, "  recurring_from: #{source}");
+    }
+    if let Some(parent) = v.parent {
+        let _ = writeln!(out, "  parent: #{parent}");
     }
     // #85: the reviewer line appears only when set.
     if let Some(reviewer) = &t.reviewer {
@@ -1549,6 +1561,7 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
                 description,
                 owner,
                 blocked_by,
+                parent,
                 repeat,
                 repeat_anchor,
             } => {
@@ -1556,7 +1569,7 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
                 // #91/D1: `--repeat`/`--repeat-anchor` валидируются ДО создания задачи, иначе
                 // опечатка в правиле оставляла бы полу-созданную таску без периодичности.
                 let rule = repeat_rule(repeat.as_deref(), repeat_anchor.as_deref())?;
-                let mut v = store.task_create_with_work_type(
+                let mut v = store.task_create_with_parent(
                     project
                         .as_deref()
                         .expect("project resolved before dispatch"),
@@ -1569,6 +1582,7 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
                     owner,
                     blocked_by,
                     work_type.as_deref(),
+                    parent,
                 )?;
                 if let Some(rule) = rule {
                     v = store.task_set_repeat(
@@ -2440,6 +2454,8 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
                 require_owner,
                 any_owner,
                 balanced,
+                accept_offers,
+                capabilities,
                 handoff_to,
                 max_handoffs,
                 verify_output,
@@ -2469,6 +2485,8 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
                     dry_run,
                     require_owner: require_owner || !any_owner,
                     balanced,
+                    accept_offers,
+                    capabilities,
                     handoff_to,
                     max_handoffs,
                     verify_output,
@@ -2572,6 +2590,7 @@ mod tests {
 
     fn view(human_accepted: bool) -> TaskView {
         TaskView {
+            parent: None,
             task: Task {
                 id: 7,
                 project: "p".into(),

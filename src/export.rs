@@ -79,6 +79,7 @@ mod tests {
         owner: Option<&str>,
     ) -> TaskView {
         TaskView {
+            parent: None,
             task: Task {
                 id,
                 project: "p".into(),

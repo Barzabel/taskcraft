@@ -113,6 +113,9 @@ pub struct TaskCreateArgs {
     /// Ids of tasks in the same project that block this one (default []).
     #[serde(default)]
     pub blocked_by: Option<Vec<u64>>,
+    /// Optional parent in this project. Organizes subtasks without adding a dependency.
+    #[serde(default)]
+    pub parent: Option<u64>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -539,10 +542,10 @@ impl TaskCraftServer {
     }
 
     #[tool(
-        description = "Create a task. work_type defaults to general; a typed owner must exist in agents.json with a compatible role. Returns the task with its new id and computed blocks."
+        description = "Create a task. Use parent for a subtask, blocked_by for prerequisites. work_type defaults to general. A typed owner needs a compatible registered role. Returns the new id and computed blocks."
     )]
     fn task_create(&self, Parameters(args): Parameters<TaskCreateArgs>) -> CallToolResult {
-        match self.store.task_create_with_work_type(
+        match self.store.task_create_with_parent(
             &args.project,
             &args.subject,
             args.description.as_deref().unwrap_or(""),
@@ -551,6 +554,7 @@ impl TaskCraftServer {
             args.owner,
             args.blocked_by,
             args.work_type.as_deref(),
+            args.parent,
         ) {
             Ok(v) => ok(v),
             Err(e) => err(e),
@@ -640,7 +644,7 @@ impl TaskCraftServer {
     }
 
     #[tool(
-        description = "After agent_register use action {operation: take, context_chars: 6000} for atomic pickup (null if none). Optional max_handoffs. Use balanced:true for an idle session to spread equally urgent work (no id or any_owner). Recover a lost receipt with ordinary take by id. Use id and attempt for intent, checkpoint, renew, wait (reason: answer/review/external/resource/resume), reserve (unique event_id, max_microusd BEFORE a call, never launch on error), usage (same event_id, optional model, actuals only), release, handoff, submit or finish. Top-level inbox:true adds untrusted previews. Use agent_heartbeat for registration."
+        description = "After agent_register use action {operation: take, context_chars: 6000} for atomic pickup (null if none). Optional max_handoffs. Use balanced:true for idle pickup (no id or any_owner). Add accept_offers:true to help with explicitly offered subtasks after your own queue. Recover a lost receipt with ordinary take by id. A busy owner may use {operation: offer, id, attempt, children:[...], capability?} on a live parent, or withdraw:true without children. Use id and attempt for intent, checkpoint, renew, wait (reason: answer/review/external/resource/resume), reserve (unique event_id, max_microusd BEFORE a call, never launch on error), usage (same event_id, optional model, actuals only), release, handoff, submit or finish. Top-level inbox:true adds untrusted previews. Use agent_heartbeat for registration."
     )]
     fn agent_work(&self, Parameters(args): Parameters<AgentWorkArgs>) -> CallToolResult {
         match self.store.work_with_inbox(
@@ -1289,6 +1293,7 @@ mod tests {
                     id: Some(1),
                     any_owner: false,
                     balanced: false,
+                    accept_offers: false,
                     lease_ttl: None,
                     context_chars: None,
                     max_handoffs: None,
@@ -1381,6 +1386,7 @@ mod tests {
     fn tool_task_review_transitions() {
         let (_dir, s) = server();
         structured(&s.task_create(Parameters(TaskCreateArgs {
+            parent: None,
             project: "p".into(),
             subject: "на ревью".into(),
             description: None,
@@ -1615,6 +1621,7 @@ mod tests {
     fn tool_task_create() {
         let (_dir, s) = server();
         let v = structured(&s.task_create(Parameters(TaskCreateArgs {
+            parent: None,
             project: "p".into(),
             subject: "Кириллица".into(),
             description: Some("описание".into()),
@@ -1630,6 +1637,7 @@ mod tests {
         assert_eq!(v["owner"], "dev");
         assert_eq!(v["blocks"], json!([]));
         let r = s.task_create(Parameters(TaskCreateArgs {
+            parent: None,
             project: "p".into(),
             subject: " ".into(),
             description: None,
@@ -1646,6 +1654,7 @@ mod tests {
     fn tool_task_update() {
         let (_dir, s) = server();
         s.task_create(Parameters(TaskCreateArgs {
+            parent: None,
             project: "p".into(),
             subject: "t".into(),
             description: None,
@@ -1678,6 +1687,7 @@ mod tests {
     fn tool_task_update_result_set_absent_clear() {
         let (_dir, s) = server();
         s.task_create(Parameters(TaskCreateArgs {
+            parent: None,
             project: "p".into(),
             subject: "t".into(),
             description: None,
@@ -1741,6 +1751,7 @@ mod tests {
     fn tool_task_list_and_get() {
         let (_dir, s) = server();
         s.task_create(Parameters(TaskCreateArgs {
+            parent: None,
             project: "p".into(),
             subject: "a".into(),
             description: None,
@@ -1835,6 +1846,7 @@ mod tests {
         let v = structured(&s.task_create(Parameters(args)));
         assert_eq!(v["status"], "testing");
         s.task_create(Parameters(TaskCreateArgs {
+            parent: None,
             project: "p".into(),
             subject: "d".into(),
             description: None,
@@ -1862,6 +1874,7 @@ mod tests {
         let (_dir, s) = server();
         // absent priority → medium
         let v = structured(&s.task_create(Parameters(TaskCreateArgs {
+            parent: None,
             project: "p".into(),
             subject: "a".into(),
             description: None,
@@ -1917,6 +1930,7 @@ mod tests {
     fn tool_task_update_rejects_human_accepted() {
         let (_dir, s) = server();
         s.task_create(Parameters(TaskCreateArgs {
+            parent: None,
             project: "p".into(),
             subject: "t".into(),
             description: None,

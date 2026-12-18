@@ -29,6 +29,25 @@ pub(super) struct ProjectWork {
 }
 
 impl ProjectWork {
+    /// Never volunteer a previously worked, reviewed or approved card.
+    pub(super) fn fresh_for_offer(&self, id: u64) -> bool {
+        self.timeline.get(&id).is_none_or(|history| {
+            history.iter().all(|stage| {
+                matches!(
+                    stage.status,
+                    Status::Backlog | Status::Refinement | Status::Pending
+                ) && matches!(
+                    stage.work_type,
+                    WorkType::General
+                        | WorkType::Analysis
+                        | WorkType::Design
+                        | WorkType::Development
+                )
+            })
+        }) && !self.decisions.iter().any(|d| d.task == id)
+            && !self.submissions.iter().any(|s| s.task == id)
+    }
+
     fn open_questions(&self) -> impl Iterator<Item = &Decision> {
         self.decisions
             .iter()
@@ -336,6 +355,7 @@ pub(super) fn save(dir: &Path, data: &mut TasksFile) -> Result<()> {
             });
         }
     }
+    team::offers::prune(data);
     critical::observe(data, at);
     write_json_atomic(dir, "tasks.json", data)
 }
@@ -444,7 +464,7 @@ fn next_time(first: i64, frequency: Frequency, after: i64) -> Option<i64> {
     None
 }
 
-fn set_parent(data: &mut TasksFile, task: u64, parent: Option<u64>) -> Result<()> {
+pub(super) fn set_parent(data: &mut TasksFile, task: u64, parent: Option<u64>) -> Result<()> {
     task_ref(data, task)?;
     if let Some(parent) = parent {
         task_ref(data, parent)?;
@@ -836,9 +856,11 @@ fn weekly_report(data: &TasksFile, end: i64) -> Value {
 }
 
 impl Store {
-    /// The board polls one file snapshot for both cards and actionable process records.
+    /// Cards and process records share one snapshot. An unreadable registry
+    /// suppresses advisory progress signals without making cards unavailable.
     pub fn board_snapshot(&self, project: &str) -> Result<Value> {
-        let data = self.load_tasks(&self.project_dir(project)?, project)?;
+        let dir = self.project_dir(project)?;
+        let data = self.load_tasks(&dir, project)?;
         let tasks: Vec<_> = data
             .tasks
             .iter()
@@ -847,12 +869,7 @@ impl Store {
             .collect();
         let visible: BTreeSet<_> = tasks.iter().map(|t| t.task.id).collect();
         let ts = now();
-        let activity: BTreeMap<_, _> = tasks
-            .iter()
-            .filter_map(|view| {
-                team::board_activity(&data, &view.task, &ts).map(|a| (view.task.id, a))
-            })
-            .collect();
+        let activity = team::board_activity(&data, &ts, || self.load_agents(&dir, project).ok());
         let questions: Vec<_> = data.work.open_questions()
             .filter(|d| visible.contains(&d.task))
             .map(|d| json!({"task": d.task, "id": d.id, "assignee": d.assignee, "question": d.question}))

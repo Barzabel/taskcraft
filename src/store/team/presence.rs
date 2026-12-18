@@ -79,6 +79,7 @@ mod tests {
                     id: Some(1),
                     any_owner: false,
                     balanced: false,
+                    accept_offers: false,
                     lease_ttl: None,
                     context_chars: None,
                     max_handoffs: None,

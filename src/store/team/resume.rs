@@ -103,9 +103,17 @@ impl Store {
         let Some(reg) = agents.agents.iter().find(|r| r.agent_id == old.agent) else {
             return Ok(false);
         };
+        let capability = data
+            .work
+            .assignments
+            .get(&t.id)
+            .and_then(|h| h.last())
+            .filter(|a| a.matches_claim(t))
+            .and_then(|a| a.delegation.as_ref()?.capability.as_ref());
         Ok(!has_runner_call(data, t.id)
             && reg.state == AgentState::Active
             && compatible(t, reg)
+            && capability.is_none_or(|c| reg.capabilities.contains(c))
             && independent(data, t, old.agent, Some(&reg.session_id))
             && blockers_done(&data.tasks, t)
             && self.has_marker(project, old.agent, old.session, None)?
@@ -195,7 +203,7 @@ impl Store {
         }
         if !self.can_resume(project, &data, &agents, t, &old)? {
             return Err(conflict(
-                "restart requires a matching local registration, role and resolved dependencies",
+                "restart requires a matching local registration, role, capability and resolved dependencies",
             ));
         }
         if limit_reached(&data, id, max_handoffs) {
@@ -220,6 +228,7 @@ impl Store {
         let registration_ttl = current_registration_ttl(reg).max(DEFAULT_REGISTRATION_TTL_SECS);
         if registration_expired(reg, &ts) {
             reg.session_id = uuid::Uuid::new_v4().to_string();
+            reg.registration_id = Some(uuid::Uuid::new_v4().to_string());
             reg.registered_at = ts.clone();
             self.remember_local(project, reg)?;
         }
@@ -258,6 +267,7 @@ impl Store {
             previous.outcome = Some(if expired { "expired" } else { "resumed" }.into());
             previous.ended_at = Some(until);
             let ttl = previous.ttl;
+            let delegation = previous.delegation.clone();
             let number = items.len() as u64 + 1;
             items.push(Assignment {
                 number,
@@ -274,6 +284,9 @@ impl Store {
                 usage: vec![],
                 report_recovery: None,
                 runner_call: None,
+                delegation,
+                offers: vec![],
+                progress: Default::default(),
                 intent: None,
             });
             (number, ttl)

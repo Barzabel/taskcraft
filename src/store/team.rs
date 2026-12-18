@@ -12,7 +12,9 @@ mod coordination;
 mod fence_tests;
 mod inbox;
 pub(crate) mod journal;
+pub(in crate::store) mod offers;
 mod presence;
+pub(in crate::store) mod progress;
 pub(crate) mod reports;
 mod resume;
 mod stats;
@@ -66,6 +68,25 @@ pub enum WorkAction {
         #[serde(flatten)]
         plan: Intent,
     },
+    /// Replace the set of ready subtasks offered to idle peers by this parent attempt.
+    Offer {
+        /// The parent card currently held by the owner of the subtasks.
+        #[arg(long)]
+        id: u64,
+        #[arg(long)]
+        attempt: u64,
+        /// Direct subtask. Repeat to offer more than one.
+        #[arg(long = "child", required_unless_present = "withdraw")]
+        #[serde(default)]
+        children: Vec<u64>,
+        /// Require this additional registered capability from helpers.
+        #[arg(long)]
+        capability: Option<String>,
+        /// Stop offering subtasks. Does not affect an existing claim.
+        #[arg(long, conflicts_with_all = ["children", "capability"])]
+        #[serde(default)]
+        withdraw: bool,
+    },
     /// Record one provider call. The event id is unique within this attempt.
     Usage {
         #[arg(long)]
@@ -88,6 +109,10 @@ pub enum WorkAction {
         #[arg(long, conflicts_with_all = ["id", "any_owner"])]
         #[serde(default)]
         balanced: bool,
+        /// Take an offered subtask only when there is no ordinary work for this session.
+        #[arg(long, requires = "balanced")]
+        #[serde(default)]
+        accept_offers: bool,
         #[arg(long)]
         lease_ttl: Option<u64>,
         /// Include a Markdown context brief in this receipt (500..24000 characters).
@@ -178,6 +203,12 @@ pub(super) struct Assignment {
     report_recovery: Option<reports::ReportRecovery>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     runner_call: Option<journal::PendingCall>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    offers: Vec<offers::Offer>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    delegation: Option<offers::Delegation>,
+    #[serde(default, skip_serializing_if = "progress::Boundary::is_empty")]
+    progress: progress::Boundary,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     intent: Option<Intent>,
 }
@@ -192,6 +223,10 @@ pub struct Receipt {
     pub lease_until: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub context: Option<knowledge::Context>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    delegation: Option<offers::Delegation>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    offered_children: Option<Vec<u64>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     inbox: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -233,6 +268,9 @@ impl Assignment {
             "to": to, "note_count": self.notes.len(),
         });
         self.show_runner_call(&mut view);
+        if let Some(from) = &self.delegation {
+            view["delegation"] = json!(from);
+        }
         if let Some(recovery) = &self.report_recovery {
             view["report_recovery"] = recovery.public_view(with_notes);
         }
@@ -313,14 +351,48 @@ pub(super) fn interruption(history: &History, t: &Task) -> Option<String> {
     })
 }
 
-pub(super) fn board_activity(data: &TasksFile, t: &Task, ts: &str) -> Option<Value> {
+pub(super) fn board_activity(
+    data: &TasksFile,
+    ts: &str,
+    registry: impl FnOnce() -> Option<AgentsFile>,
+) -> BTreeMap<u64, Value> {
+    let needs_registry = data
+        .work
+        .assignments
+        .values()
+        .any(|h| h.last().is_some_and(|a| !a.offers.is_empty()))
+        || data.tasks.iter().any(|t| progress::candidate(data, t));
+    let agents = needs_registry.then(registry).flatten();
+    let offers = agents
+        .as_ref()
+        .map(|a| offers::open(data, a, ts))
+        .unwrap_or_default();
+    data.tasks
+        .iter()
+        .filter(|t| t.status != Status::Deleted)
+        .filter_map(|t| {
+            task_activity(data, t, ts, agents.as_ref(), offers.get(&t.id)).map(|item| (t.id, item))
+        })
+        .collect()
+}
+
+fn task_activity(
+    data: &TasksFile,
+    t: &Task,
+    ts: &str,
+    agents: Option<&AgentsFile>,
+    offer: Option<&offers::Delegation>,
+) -> Option<Value> {
     let history = data.work.assignments.get(&t.id);
     let last = history.and_then(|items| items.last());
     let book = data.work.sources.get(&t.id);
-    if last.is_none() && book.is_none() {
+    let alert = agents
+        .filter(|_| progress::candidate(data, t))
+        .and_then(|agents| progress::alert(data, t, ts, &placement(data, agents, t, ts)));
+    if last.is_none() && book.is_none() && alert.is_none() && offer.is_none() {
         return None;
     }
-    Some(json!({
+    let mut activity = json!({
         "latest": last.map(|a| a.public_view(t, ts, false)),
         "managed": last.is_some_and(|a| a.outcome.is_none()
             || a.report_recovery.as_ref().is_some_and(|r| r.pending())),
@@ -328,7 +400,14 @@ pub(super) fn board_activity(data: &TasksFile, t: &Task, ts: &str) -> Option<Val
         "last_note": history.and_then(|items| last_note(items)),
         "source_revision": book.map(|b| b.revision),
         "source_ids": book.into_iter().flat_map(|b| b.items.iter().map(|item| item.id)).collect::<Vec<_>>(),
-    }))
+    });
+    if let Some(alert) = alert {
+        activity["progress_alert"] = alert;
+    }
+    if let Some(offer) = offer {
+        activity["offer"] = json!(offer);
+    }
+    Some(activity)
 }
 
 fn last_note(items: &[Assignment]) -> Option<String> {
@@ -487,6 +566,8 @@ fn receipt(task: &Task, attempt: u64) -> Receipt {
         work_type: task.work_type,
         lease_until: task.lease_until.clone(),
         context: None,
+        delegation: None,
+        offered_children: None,
         inbox: None,
         intent: None,
         overlaps: Vec::new(),
@@ -660,6 +741,16 @@ impl Store {
     ) -> Result<Option<Receipt>> {
         validate_agent(agent)?;
         validate_session_id(session)?;
+        if matches!(
+            action,
+            WorkAction::Take {
+                accept_offers: true,
+                balanced: false,
+                ..
+            }
+        ) {
+            return Err(conflict("accept_offers requires balanced pickup"));
+        }
         if let WorkAction::Take {
             balanced: true,
             id,
@@ -696,6 +787,54 @@ impl Store {
         } = action
         {
             return self.reserve(project, worker(attempt), id, event_id, Some(max_microusd));
+        }
+        if let WorkAction::Offer {
+            id,
+            attempt,
+            children,
+            capability,
+            withdraw,
+        } = action
+        {
+            if withdraw != children.is_empty() || (withdraw && capability.is_some()) {
+                return Err(conflict(
+                    "offer requires children or an explicit withdrawal",
+                ));
+            }
+            let dir = self.project_dir(project)?;
+            let _lock = acquire_lock(&dir)?;
+            let mut data = self.load_tasks(&dir, project)?;
+            let agents = self.load_agents(&dir, project)?;
+            let reg = &agents.agents[Self::agent_session_index(&agents, agent, session)?];
+            let changed = offers::publish(
+                &mut data,
+                &agents,
+                reg,
+                &now(),
+                id,
+                attempt,
+                &children,
+                capability.as_deref(),
+            )?;
+            let parent = data
+                .tasks
+                .iter()
+                .find(|t| t.id == id)
+                .ok_or_else(|| StoreError::TaskNotFound(id, project.into()))?;
+            let mut response = receipt(parent, attempt);
+            if changed {
+                project_work::save(&dir, &mut data)?;
+            }
+            response.offered_children = Some(
+                data.work.assignments[&id]
+                    .last()
+                    .expect("published attempt")
+                    .offers
+                    .iter()
+                    .map(|o| o.id)
+                    .collect(),
+            );
+            return Ok(Some(response));
         }
         if let WorkAction::Wait {
             id,
@@ -763,6 +902,7 @@ impl Store {
                 lease_ttl,
                 any_owner,
                 balanced,
+                accept_offers,
                 context_chars,
                 max_handoffs,
             } => {
@@ -795,11 +935,18 @@ impl Store {
                 let mut pick = candidates
                     .clone()
                     .min_by_key(|(_, t)| (priority_rank(t.priority), t.id));
+                let mut delegation = None;
                 if *balanced && let Some((_, first)) = pick {
                     // A recommendation never grants a claim. Re-check the exact
                     // same eligibility predicate inside this transaction.
                     pick = coordination::balanced_pick(&data, &agents, reg, &ts, first, allowed)
                         .and_then(|selected| candidates.find(|(_, t)| t.id == selected));
+                } else if *accept_offers
+                    && let Some((idx, from)) =
+                        coordination::offered_pick(&data, &agents, reg, &ts, allowed)
+                {
+                    pick = Some((idx, &data.tasks[idx]));
+                    delegation = Some(from);
                 }
                 let Some((idx, t)) = pick else {
                     if let Some(id) = id {
@@ -861,6 +1008,9 @@ impl Store {
                     usage: vec![],
                     report_recovery: None,
                     runner_call: None,
+                    offers: vec![],
+                    delegation,
+                    progress: Default::default(),
                     intent: None,
                 });
                 let t = &mut data.tasks[idx];
@@ -880,6 +1030,7 @@ impl Store {
                 )));
             }
             WorkAction::Usage { .. }
+            | WorkAction::Offer { .. }
             | WorkAction::Intent { .. }
             | WorkAction::Wait { .. }
             | WorkAction::Reserve { .. } => unreachable!(),
@@ -928,6 +1079,7 @@ impl Store {
         let t = &mut data.tasks[idx];
         match action {
             WorkAction::Take { .. }
+            | WorkAction::Offer { .. }
             | WorkAction::Usage { .. }
             | WorkAction::Intent { .. }
             | WorkAction::Wait { .. }
@@ -936,6 +1088,17 @@ impl Store {
             }
             WorkAction::Checkpoint { note, .. } => {
                 required(&note)?;
+                if snapshot.as_ref().is_some_and(|next| {
+                    a.evidence
+                        .as_ref()
+                        .is_none_or(|prev| !prev.same_content(next))
+                }) || !a
+                    .notes
+                    .last()
+                    .is_some_and(|prev| prev.trim() == note.trim())
+                {
+                    a.progress.checkpoint(a.notes.len() + 1, a.usage.len());
+                }
                 a.notes.push(note);
             }
             WorkAction::Renew { .. } => {}
@@ -1030,6 +1193,13 @@ impl Store {
 
     fn pickup(&self, data: &TasksFile, task: &Task, attempt: u64, chars: Option<usize>) -> Receipt {
         let mut result = receipt(task, attempt);
+        result.delegation = data
+            .work
+            .assignments
+            .get(&task.id)
+            .and_then(|h| h.last())
+            .filter(|a| a.number == attempt && a.matches_claim(task))
+            .and_then(|a| a.delegation.clone());
         result.context =
             chars.map(|budget| self.context_for_cards(data, &[(task, Default::default())], budget));
         result.with_intent(data, task, &now())
@@ -1065,6 +1235,9 @@ impl Store {
                     view.as_object_mut()
                         .expect("workflow attempt")
                         .remove("usage");
+                    view.as_object_mut()
+                        .expect("workflow attempt")
+                        .remove("progress");
                     view["calls"] = json!(a.usage.len());
                     view.as_object_mut()
                         .expect("workflow attempt")
@@ -1072,20 +1245,39 @@ impl Store {
                     view
                 })
                 .collect();
-            return Ok(json!({"project":project, "id":id, "attempts":attempts, "checks":checks}));
+            let mut report =
+                json!({"project":project, "id":id, "attempts":attempts, "checks":checks});
+            if progress::candidate(&data, task)
+                && let Ok(agents) = self.load_agents(&dir, project)
+                && let Some(alert) =
+                    progress::alert(&data, task, &ts, &placement(&data, &agents, task, &ts))
+            {
+                report["progress_alert"] = alert;
+            }
+            return Ok(report);
         }
         let agents = self.load_agents(&dir, project)?;
         let placements = placements(&data, &agents, &ts);
         let coordination::Recommendations {
             roster,
             suggestions,
+            offers,
+            offerable,
             ..
         } = coordination::recommend(&data, &agents, &placements, &ts);
         let queue: Vec<_> = placements
             .into_iter()
             .map(|(t, place)| {
                 let mut entry = queue_entry(&data, &agents, t, &ts, place);
-                if let Some(name) = suggestions.get(&t.id) {
+                if let Some(ids) = offerable.get(&t.id) {
+                    entry["offerable_children"] = json!(ids);
+                }
+                if let Some(offer) = offers.get(&t.id) {
+                    entry["offer"] = json!(offer);
+                    if let Some(name) = suggestions.get(&t.id) {
+                        entry["offer"]["suggested_agent"] = json!(name);
+                    }
+                } else if let Some(name) = suggestions.get(&t.id) {
                     entry["suggested_agent"] = json!(name);
                 }
                 entry
@@ -1193,6 +1385,7 @@ fn queue_entry(
     ts: &str,
     place: Placement<'_>,
 ) -> Value {
+    let alert = progress::alert(data, t, ts, &place);
     let Placement {
         reason,
         blockers,
@@ -1211,6 +1404,18 @@ fn queue_entry(
         "verified":t.workflow.is_some(), "reason":reason, "blockers":blockers, "available":available,
         "attempt":active_attempt.map(|a|a.id).or_else(||last.map(|a|a.number)), "last_note":note
     });
+    if let Some(alert) = alert {
+        entry["progress_alert"] = alert;
+    }
+    if let Some(parent) = data.work.parents.get(&t.id) {
+        entry["parent"] = json!(parent);
+    }
+    if let Some(from) = last
+        .filter(|a| a.matches_claim(t))
+        .and_then(|a| a.delegation.as_ref())
+    {
+        entry["delegation"] = json!(from);
+    }
     if t.claimed_by.is_some() {
         entry["session_binding"] = json!(presence::binding(data, agents, t, ts));
         entry["lease_expired"] = json!(lease_expired(t, ts));
@@ -1293,6 +1498,7 @@ mod tests {
             id: Some(1),
             any_owner: false,
             balanced: false,
+            accept_offers: false,
             lease_ttl: Some(90),
             context_chars: None,
             max_handoffs: None,
@@ -1408,6 +1614,7 @@ mod tests {
                     lease_ttl: None,
                     any_owner: false,
                     balanced: false,
+                    accept_offers: false,
                     context_chars: Some(2000),
                     max_handoffs: None,
                 },
@@ -1730,6 +1937,7 @@ mod tests {
             id: None,
             any_owner: false,
             balanced: false,
+            accept_offers: false,
             lease_ttl: None,
             context_chars: None,
             max_handoffs: None,

@@ -189,12 +189,16 @@ impl Snapshot {
         text
     }
 
-    pub fn matches(&self, other: &Self) -> bool {
+    /// Capture times alone are not a new revision or new build output.
+    pub(super) fn same_content(&self, other: &Self) -> bool {
         self.revision == other.revision
-            && !self.dirty
-            && !other.dirty
+            && self.dirty == other.dirty
             && self.artifacts == other.artifacts
             && self.missing == other.missing
+    }
+
+    pub fn matches(&self, other: &Self) -> bool {
+        !self.dirty && self.same_content(other)
     }
 }
 

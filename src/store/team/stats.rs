@@ -43,6 +43,12 @@ pub(super) const MAX_EVENTS: usize = 1024;
 pub(super) const MAX_USAGE: u64 = 1_000_000_000_000;
 
 impl Usage {
+    pub(super) fn recovered_reservation(&self) -> bool {
+        self.usage_before_reconcile
+            .as_ref()
+            .is_some_and(|prior| prior.pending)
+    }
+
     pub(super) fn reconcile(
         &mut self,
         receipt: budget::ProviderReceipt,
@@ -205,17 +211,17 @@ impl Store {
             return Err(conflict("invalid interrupted runner report"));
         }
         let failed = event.failed;
-        let records = if verified {
+        let (records, progress, has_notes) = if verified {
             if nonce.is_some() {
                 return Err(conflict("stale runner call"));
             }
             self.validate_workflow_worker(&dir, project, task, &worker, &ts)?;
-            &mut task
+            let a = task
                 .workflow
                 .as_mut()
                 .and_then(|flow| flow.attempts.last_mut())
-                .expect("validated attempt")
-                .usage
+                .expect("validated attempt");
+            (&mut a.usage, &mut a.progress, !a.checkpoints.is_empty())
         } else {
             let agents = self.load_agents(&dir, project)?;
             let reg =
@@ -241,7 +247,7 @@ impl Store {
             if failed {
                 a.runner_call = None;
             }
-            &mut a.usage
+            (&mut a.usage, &mut a.progress, !a.notes.is_empty())
         };
         budget::settle(
             &mut data.work.budget,
@@ -254,7 +260,11 @@ impl Store {
         let recovery = interrupted.map(|(source, report)| {
             reports::ReportRecovery::new(event.event_id.clone(), source, report)
         });
+        let prior = records.len();
         let changed = record(records, event)?;
+        if changed {
+            progress.before_call(has_notes, prior);
+        }
         if let Some(recovery) = recovery {
             if !changed {
                 return Err(conflict("call already recorded"));

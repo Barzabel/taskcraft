@@ -35,6 +35,8 @@ pub struct Attempt {
     pub evidence: Option<workspace::Snapshot>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) usage: Vec<team::Usage>,
+    #[serde(default, skip_serializing_if = "team::progress::Boundary::is_empty")]
+    pub(super) progress: team::progress::Boundary,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) intent: Option<team::Intent>,
 }
@@ -207,6 +209,7 @@ impl Workflow {
             from_team: false,
             evidence: None,
             usage: vec![],
+            progress: Default::default(),
             intent: None,
             checkpoints: Vec::new(),
         });
@@ -452,6 +455,15 @@ impl Store {
                 match action {
                     WorkflowAction::Checkpoint { note, .. } => {
                         required(&note, "note")?;
+                        if !attempt
+                            .checkpoints
+                            .last()
+                            .is_some_and(|p| p.trim() == note.trim())
+                        {
+                            attempt
+                                .progress
+                                .checkpoint(attempt.checkpoints.len() + 1, attempt.usage.len());
+                        }
                         if attempt.checkpoints.last() != Some(&note) {
                             attempt.checkpoints.push(note);
                         }
