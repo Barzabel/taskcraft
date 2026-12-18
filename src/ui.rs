@@ -985,7 +985,8 @@ fn route(req: &Request, store: &Store) -> Vec<u8> {
         return process_response(req, store, false);
     }
     if req.path == "/api/decisions" {
-        return process_json(store.decisions_inbox());
+        let materials = query_param(&req.query, "materials").as_deref() == Some("1");
+        return process_json(store.decisions_inbox(materials));
     }
     if req.path == "/api/team" {
         let Ok(id) = query_param(&req.query, "id")

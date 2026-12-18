@@ -908,8 +908,9 @@ impl Store {
         )
     }
 
-    pub fn decisions_inbox(&self) -> Result<Value> {
+    pub fn decisions_inbox(&self, include_materials: bool) -> Result<Value> {
         let mut open = Vec::new();
+        let mut materials = Vec::new();
         let mut unavailable = Vec::new();
         for p in self.project_list()? {
             let Ok(data) = self
@@ -919,17 +920,30 @@ impl Store {
                 unavailable.push(p.name);
                 continue;
             };
-            for d in &data.work.decisions {
-                if d.answer.is_none()
-                    && d.cancelled_at.is_none()
-                    && let Ok(t) = task_ref(&data, d.task)
-                {
+            for d in data.work.open_questions() {
+                if let Ok(t) = task_ref(&data, d.task) {
                     open.push(json!({"project":p.name,"subject":t.subject,"decision":d}));
+                }
+            }
+            if include_materials {
+                for s in data.work.pending_materials() {
+                    if let Ok(t) = task_ref(&data, s.task) {
+                        // Keep content and attachments on the original project.
+                        materials.push(json!({
+                            "project": p.name, "task": t.id, "subject": t.subject,
+                            "version": s.version, "author": s.author, "at": s.at,
+                        }));
+                    }
                 }
             }
         }
         open.sort_by_key(|v| v["decision"]["asked_at"].as_i64());
-        Ok(json!({"open":open, "unavailable":unavailable}))
+        let mut inbox = json!({"open":open, "unavailable":unavailable});
+        if include_materials {
+            materials.sort_by_key(|v| v["at"].as_i64());
+            inbox["materials"] = Value::Array(materials);
+        }
+        Ok(inbox)
     }
 
     fn tick_processes(&self, project: &str, at: i64) -> Result<()> {
@@ -1123,7 +1137,8 @@ mod tests {
         store.project_create("broken").unwrap();
         fs::write(dir.path().join("broken/tasks.json"), b"{").unwrap();
         let id = action(&store,json!({"action":"ask","task":1,"question":"Proceed?","assignee":"Ed","choices":["Yes","No"]})).unwrap()["id"].clone();
-        let inbox = store.decisions_inbox().unwrap();
+        let inbox = store.decisions_inbox(false).unwrap();
+        assert!(inbox.get("materials").is_none());
         assert_eq!(inbox["open"][0]["decision"]["id"], id);
         assert_eq!(inbox["unavailable"], json!(["broken"]));
         for (actor, reply) in [("Other", "Yes"), ("Ed", "Unknown")] {
@@ -1146,11 +1161,73 @@ mod tests {
             .is_err()
         );
         let reopened = Store::new(dir.path());
-        assert_eq!(reopened.decisions_inbox().unwrap()["open"], json!([]));
+        assert_eq!(reopened.decisions_inbox(false).unwrap()["open"], json!([]));
         assert_eq!(
             reopened.process_overview("p").unwrap()["decisions"][0]["answer"]["text"],
             "Yes"
         );
+    }
+
+    #[test]
+    fn inbox_combines_pending_versions_with_questions_without_exposing_files_or_drafts() {
+        let (root, store) = setup();
+        store.project_create("other").unwrap();
+        store
+            .task_create("other", "Second", "", None, None, None, None)
+            .unwrap();
+        store.project_create("unreadable").unwrap();
+        fs::write(root.path().join("unreadable/tasks.json"), b"{").unwrap();
+        action(
+            &store,
+            json!({"action":"ask","task":1,"assignee":"Ed","question":"Ready?"}),
+        )
+        .unwrap();
+        for project in ["p", "other"] {
+            for previous in [0, 1] {
+                let submit = json!({"action":"submit","task":1,"author":"Sam","summary":"Private draft","files":[],"previous":previous});
+                store
+                    .process_action(project, serde_json::from_value(submit).unwrap())
+                    .unwrap();
+            }
+        }
+        let file = root.path().join("p/tasks.json");
+        let before = fs::read(&file).unwrap();
+        let basic = store.decisions_inbox(false).unwrap();
+        let full = store.decisions_inbox(true).unwrap();
+        assert_eq!(fs::read(&file).unwrap(), before);
+        assert!(basic.get("materials").is_none());
+        assert_eq!(full["unavailable"], json!(["unreadable"]));
+        assert_eq!(full["open"], basic["open"]);
+        assert_eq!(full["open"][0]["project"], "p");
+        let rows = full["materials"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        for (project, subject) in [("p", "Source"), ("other", "Second")] {
+            let row = rows.iter().find(|r| r["project"] == project).unwrap();
+            assert_eq!(
+                row,
+                &json!({"project":project,"task":1,"subject":subject,
+                "version":2,"author":"Sam","at":row["at"].as_i64().unwrap()})
+            );
+        }
+        action(&store, json!({"action":"judge","task":1,"actor":"Ed","version":2,"accepted":false,"note":"Revise"})).unwrap();
+        let after = store.decisions_inbox(true).unwrap();
+        assert_eq!(after["open"], basic["open"]);
+        assert_eq!(after["materials"].as_array().unwrap().len(), 1);
+        assert_eq!(after["materials"][0]["project"], "other");
+        store
+            .task_update(
+                "other",
+                1,
+                None,
+                None,
+                None,
+                Some("deleted"),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(store.decisions_inbox(true).unwrap()["materials"], json!([]));
     }
 
     #[test]

@@ -164,60 +164,71 @@ window.TaskCraftProcesses = (() => {
   function decisions() {
     const search = input(filter, "search"),
       list = node("div");
+    function question(d, source) {
+      const value = d.choices.length
+        ? select([["", "Выберите ответ"], ...d.choices.map((x) => [x, x])])
+        : area();
+      value.required = true;
+      const who = identity(target ? target.recipient : actor);
+      return [
+        target ? title(d.question) : node("strong", { text: d.question }),
+        p((target ? source + " · " + taskName(d.task) + " · " : "") +
+          "для " + d.assignee + " · " + when(d.asked_at)),
+        form(
+          "Ответить",
+          [label("Ваше имя", who), label("Ответ", value)],
+          () => write({
+            action: "answer",
+            decision: d.id,
+            actor: who.value.trim(),
+            text: value.value,
+          }, source),
+        ),
+      ];
+    }
     function renderQueue() {
       list.replaceChildren();
-      if (!target && inbox.unavailable.length)
-        list.append(
-          p(
-            "Не удалось загрузить вопросы проектов: " +
-              inbox.unavailable.join(", "),
-          ),
-        );
-      const entries = target
-        ? data.decisions.filter((d) => d.id === target.decision && d.task === taskId &&
-            !d.answer && !d.cancelled_at && task(d.task))
-            .map((decision) => ({ project, subject: task(taskId).subject, decision }))
-        : inbox.open.filter((x) => x.decision.assignee.toLowerCase().includes(filter.toLowerCase()));
-      if (!entries.length)
-        list.append(p(target ? "Вопрос закрыт или больше недоступен." : "Открытых вопросов по этому фильтру нет."));
-      for (const row of entries) {
-        const d = row.decision;
-        const value = d.choices.length
-          ? select([["", "Выберите ответ"], ...d.choices.map((x) => [x, x])])
-          : area();
-        value.required = true;
-        const who = identity(target ? target.recipient : actor);
-        list.append(
-          item(
-            title(d.question),
-            p(
-              row.project +
-                " · #" +
-                d.task +
-                " " +
-                row.subject +
-                " · для " +
-                d.assignee +
-                " · " +
-                when(d.asked_at),
-            ),
-            form(
-              "Ответить",
-              [label("Ваше имя", who), label("Ответ", value)],
-              () =>
-                write(
-                  {
-                    action: "answer",
-                    decision: d.id,
-                    actor: who.value.trim(),
-                    text: value.value,
-                  },
-                  row.project,
-                ),
-            ),
-          ),
+      if (target) {
+        const d = data.decisions.find((d) => d.id === target.decision && d.task === taskId &&
+          !d.answer && !d.cancelled_at && task(d.task));
+        list.append(d ? item(question(d, project)) : p("Вопрос закрыт или больше недоступен."));
+        return;
+      }
+      if (!inbox) return list.append(p("Очередь решений временно недоступна."));
+      if (inbox.unavailable.length)
+        list.append(p("Не удалось загрузить проекты " + inbox.unavailable.join(", ")));
+      if (!inbox.materials) list.append(p("Доступны только вопросы."));
+      const recipient = filter.trim().toLowerCase();
+      if (recipient && inbox.materials)
+        list.append(p("По адресату показаны только вопросы."));
+      const questions = inbox.open.filter(({ decision }) =>
+        decision.assignee.toLowerCase().includes(recipient));
+      const materials = recipient ? [] : inbox.materials || [];
+      const groups = new Map();
+      function group(row, id) {
+        const key = JSON.stringify([row.project, id]);
+        if (!groups.has(key))
+          groups.set(key, item(title(row.project + " · #" + id + " " + row.subject)));
+        return groups.get(key);
+      }
+      for (const row of questions)
+        group(row, row.decision.task).append(...question(row.decision, row.project));
+      for (const row of materials) {
+        group(row, row.task).append(
+          p("На приёмку · версия " + row.version + " · автор " + row.author + " · " + when(row.at)),
+          node("a", {
+            class: "team-link",
+            href: "/?project=" + encodeURIComponent(row.project) + "&task=" + encodeURIComponent(row.task),
+            target: "_blank",
+            rel: "noopener noreferrer",
+            text: "Открыть карточку",
+          }),
         );
       }
+      list.append(p("Карточек " + groups.size + " · действий " + (questions.length + materials.length)),
+        ...groups.values());
+      if (!groups.size && !inbox.unavailable.length)
+        list.append(p(recipient ? "Открытых вопросов по этому фильтру нет." : "Нет открытых решений."));
     }
     if (target) {
       main.append(list);
@@ -229,11 +240,13 @@ window.TaskCraftProcesses = (() => {
       renderQueue();
     };
     main.append(
-      title("Открытые вопросы всех проектов"),
+      title("Решения по всем проектам"),
       label("Адресат", search),
       list,
     );
     renderQueue();
+    if (!data)
+      return main.append(p("Процессы текущего проекта недоступны. Запросить решение пока нельзя."));
     forTask((t) => {
       const who = input(),
         question = area(),
@@ -727,6 +740,7 @@ window.TaskCraftProcesses = (() => {
           if (tab === "decisions") return load();
           draw();
         });
+        if (!data && k !== "decisions") b.disabled = true;
         b.setAttribute("aria-pressed", String(tab === k));
         if (tab === k) b.classList.add("btn-primary");
         return b;
@@ -737,19 +751,17 @@ window.TaskCraftProcesses = (() => {
   }
   async function load() {
     const id = ++generation;
+    const globalQueue = tab === "decisions" && !target;
     try {
+      // The shared inbox and the local task form can be unavailable independently.
       const values = await Promise.all([
-        json(endpoint(project)),
-        tab === "decisions" && !target
-          ? json("/api/decisions").catch(() => ({
-              open: [],
-              unavailable: ["очередь временно недоступна"],
-            }))
-          : null,
+        globalQueue ? json(endpoint(project)).catch(() => null) : json(endpoint(project)),
+        globalQueue ? json("/api/decisions?materials=1").catch(() => null) : null,
       ]);
       if (id !== generation || !dialog.open) return;
       data = values[0];
-      if (values[1]) inbox = values[1];
+      inbox = values[1];
+      if (!data) tab = "decisions";
       draw();
     } catch (e) {
       if (id === generation) message(e);

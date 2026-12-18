@@ -653,6 +653,7 @@ python scripts/probe_review_packet.py # exact Git evidence, stale reports and re
 python scripts/probe_observed.py  # activity, unknown time and explicit waits
 python scripts/probe_plan_wait.py --real-expiry # plan visibility, release and registration replacement
 python scripts/probe_chain.py --real-expiry # two bounded workers over a dependency graph
+python scripts/probe_decisions.py  # cross-project inbox on eight temporary projects
 python scripts/probe_shift.py    # offline crash, transfer, changed requirement and independent check
 python scripts/probe_coordination.py # three MCP processes, inbox, overlap, help, retry and read comparison
 python scripts/probe_request_counts.py # CLI, MCP, Qwen results, late receipts and replays, offline
@@ -690,4 +691,6 @@ Each agent connects via stdio MCP to the same data directory, picks up its owned
 Design docs: [storage & tools spec](docs/storage-and-tools-spec.md) · [UI spec](docs/ui-spec.md) · [bus spec](docs/bus-spec.md) · [multi-agent architecture](docs/multi-agent-architecture.md).
 ## Процессы на доске
 
-Кнопка **Процессы** открывает общую очередь решений, шаблоны, приёмку версий, дерево подзадач, правила запуска и недельный отчёт. Для ответов из рабочего чата есть отдельный адаптер Slack. [Сценарии, метрики и подключение Slack](docs/project-workflows.md)
+В **Процессы → Решения** собраны открытые вопросы и материалы на приёмку из всех проектов. Если карточка требует и ответа, и проверки версии, она появится один раз с двумя действиями. Чтобы увидеть только свои вопросы, введите имя в поле «Адресат». Чтобы проверить результат, откройте исходную карточку.
+
+В разделе **Процессы** также доступны шаблоны, дерево подзадач, правила запуска и недельный отчёт. Для ответов из рабочего чата есть отдельный адаптер Slack. [Сценарии, метрики и подключение Slack](docs/project-workflows.md)

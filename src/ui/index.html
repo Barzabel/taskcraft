@@ -252,7 +252,8 @@ code { font-size: 12px; color: var(--text); }
 #process-dialog { width:min(900px,94vw); max-height:86vh; padding:0; color:var(--text); background:var(--surface); border:1px solid var(--border); border-radius:12px; }
 #process-dialog::backdrop { background:#15191f70; }
 #process-dialog header, #process-dialog nav, #process-dialog main { padding:16px 24px; }
-#process-dialog header { display:flex; align-items:center; justify-content:space-between; gap:12px; }
+#process-dialog header { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:12px; }
+#process-dialog h2, #process-dialog p { overflow-wrap:anywhere; }
 #process-dialog h2, #process-dialog h3, #process-dialog p { margin:4px 0 8px; }
 #process-dialog nav, .process-actions { display:flex; flex-wrap:wrap; gap:6px; }
 #process-dialog nav { padding-block:8px; border-block:1px solid var(--border); background:var(--bg); }
