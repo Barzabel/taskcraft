@@ -196,6 +196,12 @@ enum AgentCmd {
     },
     /// Per-agent time, verification outcomes, token usage and covered cost as JSON.
     Stats { project: Option<String> },
+    /// Quarantine answers left by stopped local runners. Never starts a model.
+    RecoverRuns {
+        project: Option<String>,
+        #[command(flatten)]
+        request: store::team::journal::Recovery,
+    },
     /// Inspect an interrupted answer. Only a local manager may confirm or discard it.
     RecoverReport {
         project: Option<String>,
@@ -1294,6 +1300,7 @@ fn resolve_command_project(
             | AgentCmd::Inbox { project, .. }
             | AgentCmd::Sync { project, .. }
             | AgentCmd::Stats { project }
+            | AgentCmd::RecoverRuns { project, .. }
             | AgentCmd::RecoverReport { project, .. }
             | AgentCmd::Resume { project, .. }
             | AgentCmd::Work { project, .. }
@@ -2173,6 +2180,10 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
                     "{}",
                     serde_json::to_string_pretty(&store.team_stats(&project.unwrap())?)?
                 );
+            }
+            AgentCmd::RecoverRuns { project, request } => {
+                let view = store.recover_runs(&project.unwrap(), request)?;
+                println!("{}", serde_json::to_string_pretty(&view)?);
             }
             AgentCmd::RecoverReport { project, review } => {
                 let view = store.recover_report(&project.unwrap(), review)?;

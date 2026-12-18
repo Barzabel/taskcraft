@@ -1360,6 +1360,7 @@ fn eligible_without_role(
     };
     team::independent(data, task, agent, None)
         && claim_free
+        && !team::has_runner_call(data, task.id)
         && (task.status == Status::Pending
             || (task.status == Status::InProgress && task.claimed_by.is_some()))
         && blockers_done(&data.tasks, task)
@@ -3127,7 +3128,7 @@ impl Store {
                 &mut data.work.assignments,
                 id,
                 original.lease_until.as_deref().unwrap_or(&ts),
-            );
+            )?;
         }
 
         let mut updated = original;
@@ -3200,7 +3201,7 @@ impl Store {
                 &mut data.work.assignments,
                 id,
                 original.lease_until.as_deref().unwrap_or(&now()),
-            );
+            )?;
         } else {
             team::guard(&data, id)?;
         }

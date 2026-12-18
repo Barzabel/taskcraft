@@ -2,26 +2,10 @@
 use super::{
     AttemptOutcome, ReportMode, ReportSource, RunOutcome, RunReport, parse_report, provider_usage,
 };
+use crate::store::team::journal::{Evidence, Journal};
 use serde_json::{Value, json};
 use std::fs::File;
-use std::path::Path;
-use std::process::Command;
-
-/// Read only the original file descriptor. Never follow a replacement file,
-/// symlink or a path reported by the child process.
-pub(super) fn adapter_file(home: &Path, command: &mut Command) -> std::io::Result<File> {
-    let path = home.join("report.json");
-    let mut options = File::options();
-    options.read(true).write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let file = options.open(&path)?;
-    command.env("TASKCRAFT_REPORT_PATH", path);
-    Ok(file)
-}
+use std::io::{self, BufRead};
 
 /// Only consult this channel on client failure, never instead of a model
 /// verdict. Partial data stops fallback but cannot become a reviewable draft.
@@ -43,70 +27,143 @@ pub(super) fn from_adapter(file: Option<&File>, usage: Option<&Value>) -> Option
     })
 }
 
+#[derive(Debug)]
 pub(super) enum Decoded {
     Final(Value),
     Draft(RunReport, Option<Value>),
     Conflict(Option<Value>),
 }
 
-/// Apply the same ordering rules to both wire formats. Child tools have a
-/// separate lifecycle. Only a single terminal root result can finish work.
-pub(super) fn decode(stdout: &str, stream: bool) -> Option<Decoded> {
-    let mut last = Value::Null;
-    let mut results = 0;
-    let mut result_usage = None;
-    let mut rejected = false;
-    let mut observe = |msg: Value| {
+#[derive(Default)]
+struct Messages {
+    last: Value,
+    results: usize,
+    result_usage: Option<Value>,
+    rejected: bool,
+}
+
+impl Messages {
+    /// Child tools have a separate lifecycle and cannot conclude root work.
+    fn observe(&mut self, msg: Value) -> Option<bool> {
         let kind = msg.get("type")?.as_str()?;
         if !msg["parent_tool_use_id"].is_null() {
-            return Some(());
+            return Some(false);
         }
         if kind == "result" {
-            results += 1;
-            result_usage = provider_usage(&msg);
+            self.results += 1;
+            self.result_usage = provider_usage(&msg);
         }
-        rejected |= matches!(kind, "error" | "failed" | "blocked")
+        self.rejected |= matches!(kind, "error" | "failed" | "blocked")
             || msg.get("is_error").is_some_and(|v| v != false)
             || msg.get("error").is_some_and(|v| !v.is_null())
             || msg["subtype"]
                 .as_str()
                 .is_some_and(|s| s.starts_with("error"));
-        last = msg;
-        Some(())
-    };
+        self.last = msg;
+        Some(true)
+    }
 
-    let open = !stream && stdout.trim_start().starts_with('[') && !stdout.trim_end().ends_with(']');
+    fn finish(self, open: bool) -> Option<Decoded> {
+        let Self {
+            last,
+            results,
+            result_usage,
+            rejected,
+        } = self;
+        if results > 1 {
+            return Some(Decoded::Conflict(None));
+        }
+        if results == 1 {
+            if last["type"] != "result" {
+                return Some(Decoded::Conflict(result_usage));
+            }
+            if !open {
+                return Some(Decoded::Final(last));
+            }
+        }
+        if let Some(report) = draft(&last) {
+            if report.outcome != RunOutcome::Done {
+                return Some(Decoded::Conflict(result_usage));
+            }
+            if !rejected {
+                return Some(Decoded::Draft(report, result_usage));
+            }
+        }
+        (results == 1).then_some(Decoded::Conflict(result_usage))
+    }
+
+    fn checkpoint(&self, journal: &mut Journal) -> io::Result<()> {
+        if self.results > 1 || (self.results == 1 && self.last["type"] != "result") {
+            return journal.snapshot(Evidence::Reject);
+        }
+        if let Some(report) = draft(&self.last) {
+            if report.outcome != RunOutcome::Done || self.rejected {
+                return journal.snapshot(Evidence::Reject);
+            }
+            return journal.snapshot(Evidence::Report(&report));
+        }
+        // A terminal verdict takes precedence over the adapter, including
+        // a refusal or disagreement between result and structured_result.
+        if self.results == 1 && contains_verdict(&self.last) {
+            return journal.snapshot(Evidence::Reject);
+        }
+        journal.snapshot(Evidence::Adapter)
+    }
+}
+
+/// Persist only normalized terminal answers as lines arrive. Waiting for
+/// wait_with_output would lose even a flushed answer on a parent crash.
+pub(super) fn read_stream(
+    mut reader: impl BufRead,
+    mut journal: Option<&mut Journal>,
+) -> io::Result<Option<Decoded>> {
+    let mut messages = Messages::default();
+    let mut line = Vec::new();
+    while reader.read_until(b'\n', &mut line)? > 0 {
+        let observed = serde_json::from_slice(&line)
+            .ok()
+            .and_then(|v| messages.observe(v));
+        if let Some(slot) = &mut journal {
+            match observed {
+                Some(true) => messages.checkpoint(slot)?,
+                Some(false) => {}
+                None => slot.snapshot(Evidence::Reject)?,
+            }
+        }
+        if observed.is_none() {
+            io::copy(&mut reader, &mut io::sink())?;
+            // A damaged envelope may hide a conflicting root verdict.
+            // Do not pick the adapter or launch a fallback on this input.
+            return Ok(Some(Decoded::Conflict(None)));
+        }
+        line.clear();
+    }
+    Ok(messages.finish(false))
+}
+
+pub(super) fn decode(stdout: &str, stream: bool) -> Option<Decoded> {
     if stream {
-        for line in stdout.lines() {
-            observe(serde_json::from_str(line).ok()?)?;
-        }
+        return read_stream(stdout.as_bytes(), None).ok()?;
+    }
+    // Only the closing bracket of the outer array may be missing.
+    let open = stdout.trim_start().starts_with('[') && !stdout.trim_end().ends_with(']');
+    let value: Value = if open {
+        serde_json::from_str(&format!("{stdout}]")).ok()?
     } else {
-        // Only the closing bracket of the outer array may be missing.
-        let value: Value = if open {
-            serde_json::from_str(&format!("{stdout}]")).ok()?
-        } else {
-            serde_json::from_str(stdout).ok()?
-        };
-        match value {
-            Value::Array(messages) => messages.into_iter().try_for_each(observe)?,
-            msg => observe(msg)?,
+        serde_json::from_str(stdout).ok()?
+    };
+    let mut messages = Messages::default();
+    match value {
+        Value::Array(items) => {
+            for msg in items {
+                messages.observe(msg)?;
+            }
+        }
+        msg => {
+            messages.observe(msg)?;
         }
     }
-    if results > 1 {
-        return Some(Decoded::Conflict(None));
-    }
-    if results == 1 {
-        if last["type"] != "result" {
-            return Some(Decoded::Conflict(result_usage));
-        }
-        if !open {
-            return Some(Decoded::Final(last));
-        }
-    }
-    if !rejected && let Some(report) = draft(&last) {
-        return Some(Decoded::Draft(report, result_usage));
-    }
-    (results == 1).then_some(Decoded::Conflict(result_usage))
+    messages.finish(open)
 }
 
 fn draft(last: &Value) -> Option<RunReport> {
@@ -143,7 +200,14 @@ fn draft(last: &Value) -> Option<RunReport> {
         }
         _ => return None,
     };
-    (report.outcome == RunOutcome::Done).then_some(report)
+    Some(report)
+}
+
+/// Even malformed combinations of structured and textual reports must not
+/// fall through to a second, unrelated adapter answer.
+pub(super) fn contains_verdict(result: &Value) -> bool {
+    parse_report(result, ReportMode::Handoff).is_ok()
+        || result["result"].as_str().and_then(text_report).is_some()
 }
 
 pub(super) fn text_report(text: &str) -> Option<RunReport> {
@@ -225,17 +289,6 @@ mod tests {
                 if usage["total_cost_usd"] == json!(0.000007))
             );
         }
-    }
-
-    #[test]
-    fn replacing_the_adapter_path_does_not_change_the_open_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut cmd = Command::new("unused");
-        let file = adapter_file(dir.path(), &mut cmd).unwrap();
-        let path = dir.path().join("report.json");
-        std::fs::rename(&path, dir.path().join("original")).unwrap();
-        std::fs::write(path, DONE).unwrap();
-        assert!(from_adapter(Some(&file), None).is_none());
     }
 
     #[test]

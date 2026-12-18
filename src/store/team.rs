@@ -8,7 +8,10 @@ use std::collections::{BTreeMap, HashSet};
 mod brief;
 pub(crate) mod budget;
 mod coordination;
+#[cfg(test)]
+mod fence_tests;
 mod inbox;
+pub(crate) mod journal;
 mod presence;
 pub(crate) mod reports;
 mod resume;
@@ -24,7 +27,8 @@ pub use sync::SyncRequest;
 pub(crate) enum Capture<'a> {
     Current,
     Verified(&'a workspace::Binding),
-    ReportDraft,
+    Delivery(Option<&'a workspace::Binding>, Option<&'a str>),
+    ReportDraft(Option<&'a str>),
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema, Subcommand)]
@@ -173,6 +177,8 @@ pub(super) struct Assignment {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     report_recovery: Option<reports::ReportRecovery>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    runner_call: Option<journal::PendingCall>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     intent: Option<Intent>,
 }
 
@@ -206,6 +212,12 @@ struct Recovery {
 }
 
 impl Assignment {
+    fn show_runner_call(&self, view: &mut Value) {
+        if let Some(call) = &self.runner_call {
+            view["runner_call"] = json!({"event_id":call.event_id,"model":call.model});
+        }
+    }
+
     // Never serialize the raw assignment outside the on-disk project file.
     fn public_view(&self, task: &Task, ts: &str, with_notes: bool) -> Value {
         let to = self.outcome.as_deref().and_then(|v| v.strip_prefix("→ "));
@@ -220,6 +232,7 @@ impl Assignment {
             "started_at": self.started_at, "ended_at": self.ended_at, "state": state,
             "to": to, "note_count": self.notes.len(),
         });
+        self.show_runner_call(&mut view);
         if let Some(recovery) = &self.report_recovery {
             view["report_recovery"] = recovery.public_view(with_notes);
         }
@@ -259,7 +272,7 @@ impl Assignment {
     }
 
     fn recovery(&self, t: &Task, ts: &str) -> Option<Recovery> {
-        if !self.matches_claim(t) || !lease_expired(t, ts) {
+        if self.runner_call.is_some() || !self.matches_claim(t) || !lease_expired(t, ts) {
             return None;
         }
         Some(Recovery {
@@ -346,10 +359,25 @@ fn limit_reached(data: &TasksFile, id: u64, max: Option<usize>) -> bool {
     max.is_some_and(|n| handoffs(data, id).take(n).count() == n)
 }
 
+pub(super) fn has_runner_call(data: &TasksFile, id: u64) -> bool {
+    data.work
+        .assignments
+        .get(&id)
+        .and_then(|h| h.last())
+        .is_some_and(|a| a.runner_call.is_some())
+}
+
+fn pending_call_error() -> StoreError {
+    conflict("pending runner call: check agent recover-runs before changing the assignment")
+}
+
 pub(super) fn guard(data: &TasksFile, id: u64) -> Result<()> {
     let Some(last) = data.work.assignments.get(&id).and_then(|a| a.last()) else {
         return Ok(());
     };
+    if last.runner_call.is_some() {
+        return Err(pending_call_error());
+    }
     if last.report_recovery.as_ref().is_some_and(|r| r.pending()) {
         return Err(conflict(
             "interrupted report awaiting manager review: use agent recover-report before requeueing",
@@ -363,15 +391,19 @@ pub(super) fn guard(data: &TasksFile, id: u64) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn expire(history: &mut History, id: u64, ts: &str) {
+pub(super) fn expire(history: &mut History, id: u64, ts: &str) -> Result<()> {
     if let Some(last) = history
         .get_mut(&id)
         .and_then(|v| v.last_mut())
         .filter(|a| a.outcome.is_none())
     {
+        if last.runner_call.is_some() {
+            return Err(pending_call_error());
+        }
         last.ended_at = Some(ts.into());
         last.outcome = Some("expired".into());
     }
+    Ok(())
 }
 
 pub(super) fn evidence(
@@ -638,6 +670,19 @@ impl Store {
         {
             return Err(conflict("balanced pickup cannot include id or any_owner"));
         }
+        // Only the runner can present delivery authority. An inner None
+        // denotes a legacy run, which must also match an absent marker.
+        let delivery = match (&action, &capture) {
+            (
+                WorkAction::Finish { .. } | WorkAction::Handoff { .. } | WorkAction::Submit { .. },
+                Capture::Delivery(_, nonce),
+            )
+            | (WorkAction::Checkpoint { .. }, Capture::ReportDraft(nonce)) => Some(*nonce),
+            (_, Capture::Delivery(..) | Capture::ReportDraft(..)) => {
+                return Err(conflict("invalid runner delivery action"));
+            }
+            _ => None,
+        };
         let worker = |attempt| Worker {
             agent: agent.into(),
             session: session.into(),
@@ -688,8 +733,9 @@ impl Store {
         let dir = self.project_dir(project)?;
         let snapshot = match (&action, capture) {
             // Never re-read a changed or unavailable checkout for a draft.
-            (WorkAction::Checkpoint { .. }, Capture::ReportDraft) => None,
-            (WorkAction::Take { .. } | WorkAction::Submit { .. }, Capture::Verified(binding)) => {
+            (WorkAction::Checkpoint { .. }, Capture::ReportDraft(_)) => None,
+            (WorkAction::Take { .. } | WorkAction::Submit { .. }, Capture::Verified(binding))
+            | (_, Capture::Delivery(Some(binding), _)) => {
                 self.check_binding(project, binding)?;
                 Some(self.snapshot_at(project, binding)?)
             }
@@ -767,6 +813,9 @@ impl Store {
                                 "verified task: use task_claim and task_workflow",
                             ));
                         }
+                        if has_runner_call(&data, t.id) {
+                            return Err(pending_call_error());
+                        }
                         if let Some(a) = data.work.assignments.get(id).and_then(|v| v.last())
                             && a.is_current(t, agent, session, a.number, &ts)
                             && compatible(t, reg)
@@ -794,7 +843,7 @@ impl Store {
                     &mut data.work.assignments,
                     id,
                     t.lease_until.as_deref().unwrap_or(&ts),
-                );
+                )?;
                 let items = data.work.assignments.entry(id).or_default();
                 let number = items.len() as u64 + 1;
                 items.push(Assignment {
@@ -811,6 +860,7 @@ impl Store {
                     evidence: None,
                     usage: vec![],
                     report_recovery: None,
+                    runner_call: None,
                     intent: None,
                 });
                 let t = &mut data.tasks[idx];
@@ -855,6 +905,18 @@ impl Store {
             .ok_or_else(|| conflict("stale or expired work attempt"))?;
         if !matches!(action, WorkAction::Release { .. }) && !compatible(t, reg) {
             return Err(conflict("the registered role no longer matches this task"));
+        }
+        if let Some(nonce) = delivery {
+            if nonce != a.runner_call.as_ref().map(|call| call.nonce.as_str()) {
+                return Err(conflict("stale runner delivery"));
+            }
+        } else if a.runner_call.is_some()
+            && !matches!(
+                action,
+                WorkAction::Renew { .. } | WorkAction::Checkpoint { .. }
+            )
+        {
+            return Err(pending_call_error());
         }
         if matches!(
             action,
@@ -934,6 +996,9 @@ impl Store {
                 a.outcome = Some("released".into());
                 a.notes.push(reason);
             }
+        }
+        if delivery.is_some() {
+            a.runner_call = None;
         }
         if snapshot.is_some() {
             a.evidence = snapshot;
@@ -1155,6 +1220,9 @@ fn queue_entry(
         entry["wait_reason"] = json!(wait);
     }
     if t.workflow.is_none() {
+        if let Some(a) = last {
+            a.show_runner_call(&mut entry);
+        }
         if let Some(report) = last.and_then(|a| a.report_recovery.as_ref()) {
             entry["report_recovery"] = report.public_view(false);
         }

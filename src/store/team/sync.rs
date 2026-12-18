@@ -101,6 +101,11 @@ impl Store {
         let (mut held_count, mut attention_count) = (0usize, 0usize);
         let mut counts = BTreeMap::<String, usize>::new();
         for (task, place) in queue {
+            let last = data
+                .work
+                .assignments
+                .get(&task.id)
+                .and_then(|items| items.last());
             let reason = json!(place.reason);
             *counts
                 .entry(reason.as_str().expect("queue reason").to_owned())
@@ -123,8 +128,12 @@ impl Store {
                                 .last()
                                 .map(|a| a.number)
                         });
-                    held.push(json!({"id":task.id,"attempt":attempt,"lease_until":task.lease_until,
-                        "verified":task.workflow.is_some(),"subject":knowledge::shorten(&task.subject,120)}));
+                    let mut item = json!({"id":task.id,"attempt":attempt,"lease_until":task.lease_until,
+                        "verified":task.workflow.is_some(),"subject":knowledge::shorten(&task.subject,120)});
+                    if let Some(a) = last {
+                        a.show_runner_call(&mut item);
+                    }
+                    held.push(item);
                 }
             }
             if suggestions.len() < limit
@@ -146,6 +155,15 @@ impl Store {
             attention_count += 1;
             if attention.len() < limit {
                 let mut item = json!({"id":task.id,"reason":signal,"work_type":task.work_type});
+                if let Some(a) = last {
+                    a.show_runner_call(&mut item);
+                    if let Some(report) = a.report_recovery.as_ref().filter(|r| r.pending()) {
+                        item["report_recovery"] = report.public_view(false);
+                    }
+                    if item.get("runner_call").is_some() || item.get("report_recovery").is_some() {
+                        item["attempt"] = json!(a.number);
+                    }
+                }
                 if matches!(place.reason, Reason::Dependencies) {
                     let count = place.blockers.len();
                     blockers_cut |= count > limit;

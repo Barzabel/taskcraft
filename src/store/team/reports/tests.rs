@@ -70,6 +70,7 @@ fn stage(s: &Store, w: Worker) -> Result<Option<Receipt>> {
         1,
         event(),
         Some((ReportSource::InterruptedStream, answer())),
+        None,
     )
 }
 
@@ -140,7 +141,8 @@ fn failed_writes_preserve_the_hold_and_budget_reconciliation_invalidates_the_pre
             worker(),
             1,
             event(),
-            Some((ReportSource::InterruptedJson, bad))
+            Some((ReportSource::InterruptedJson, bad)),
+            None
         )
         .is_err()
     );

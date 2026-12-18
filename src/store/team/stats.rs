@@ -162,7 +162,7 @@ impl Store {
         id: u64,
         event: Usage,
     ) -> Result<Option<Receipt>> {
-        self.record_call(project, worker, id, event, None)
+        self.record_call(project, worker, id, event, None, None)
     }
 
     /// Only the runner can attach an interrupted report. Settle usage and
@@ -174,6 +174,7 @@ impl Store {
         id: u64,
         event: Usage,
         interrupted: Option<(reports::ReportSource, reports::RunReport)>,
+        nonce: Option<&str>,
     ) -> Result<Option<Receipt>> {
         // MCP deserializes the same type as persisted history. Schema hiding
         // alone cannot prevent a client from submitting the audit field.
@@ -194,11 +195,20 @@ impl Store {
             && (verified
                 || !event.failed
                 || !report.recoverable()
-                || *source == reports::ReportSource::OperatorFile)
+                || !matches!(
+                    source,
+                    reports::ReportSource::InterruptedJson
+                        | reports::ReportSource::InterruptedStream
+                        | reports::ReportSource::Adapter
+                ))
         {
             return Err(conflict("invalid interrupted runner report"));
         }
+        let failed = event.failed;
         let records = if verified {
+            if nonce.is_some() {
+                return Err(conflict("stale runner call"));
+            }
             self.validate_workflow_worker(&dir, project, task, &worker, &ts)?;
             &mut task
                 .workflow
@@ -213,14 +223,25 @@ impl Store {
             if registration_expired(reg, &ts) || !compatible(task, reg) {
                 return Err(conflict("usage requires a live registration and role"));
             }
-            &mut data
+            let a = data
                 .work
                 .assignments
                 .get_mut(&id)
                 .and_then(|h| h.last_mut())
                 .filter(|a| a.is_current(task, &worker.agent, &worker.session, worker.attempt, &ts))
-                .ok_or_else(|| conflict("stale or expired work attempt"))?
-                .usage
+                .ok_or_else(|| conflict("stale or expired work attempt"))?;
+            if !a
+                .runner_call
+                .as_ref()
+                .map_or(nonce.is_none(), |call| call.matches(&event, nonce))
+            {
+                return Err(pending_call_error());
+            }
+            // Keep successful delivery fenced through finish/handoff/submit.
+            if failed {
+                a.runner_call = None;
+            }
+            &mut a.usage
         };
         budget::settle(
             &mut data.work.budget,
@@ -245,13 +266,7 @@ impl Store {
                 .and_then(|items| items.last_mut())
                 .expect("validated ordinary attempt");
             assignment.report_recovery = Some(recovery);
-            assignment.outcome = Some("released".into());
-            assignment.ended_at = Some(ts.clone());
-            task.status = Status::Blocked;
-            task.updated_at = ts;
-            task.claimed_by = None;
-            task.claimed_at = None;
-            task.lease_until = None;
+            reports::block(task, assignment, &ts);
         }
         let response = receipt(task, worker.attempt);
         if changed {

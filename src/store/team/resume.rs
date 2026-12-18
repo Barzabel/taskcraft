@@ -103,7 +103,8 @@ impl Store {
         let Some(reg) = agents.agents.iter().find(|r| r.agent_id == old.agent) else {
             return Ok(false);
         };
-        Ok(reg.state == AgentState::Active
+        Ok(!has_runner_call(data, t.id)
+            && reg.state == AgentState::Active
             && compatible(t, reg)
             && independent(data, t, old.agent, Some(&reg.session_id))
             && blockers_done(&data.tasks, t)
@@ -189,6 +190,9 @@ impl Store {
         let old = interrupted(&data, t)
             .filter(|a| a.agent == agent && a.number == attempt)
             .ok_or_else(|| conflict("stale restart request. Check agent resume again"))?;
+        if has_runner_call(&data, id) {
+            return Err(pending_call_error());
+        }
         if !self.can_resume(project, &data, &agents, t, &old)? {
             return Err(conflict(
                 "restart requires a matching local registration, role and resolved dependencies",
@@ -269,6 +273,7 @@ impl Store {
                 evidence: None,
                 usage: vec![],
                 report_recovery: None,
+                runner_call: None,
                 intent: None,
             });
             (number, ttl)

@@ -595,17 +595,29 @@ Review the full preview. Repeat the second command with `--confirm SHA256` to ke
 
 If only your relay received the answer, use the [adapter or manual file procedure](docs/agent-context.md#восстановление-ответа-после-обрыва-клиента). Drafts are stored in the local project file. Give access to that file only to trusted participants.
 
+### If TaskCraft itself stops
+
+With `--stream-recovery`, the runner also protects the current call across a parent process crash. Use a local filesystem with file locks and hard links. A new `agent run` checks for interrupted calls before pickup, even if the new launch omits the flag. To scan without starting a model, use the original worker's machine and local data directory.
+
+```sh
+taskcraft-cli agent recover-runs myproject --id 12
+```
+
+Omit `--id` to scan the project. A live process keeps its call. A complete answer goes to the manager as a pending draft. An incomplete or missing answer keeps the card protected even past lease expiry. Check `runner_call` in MCP `team_status` or `agent_sync` and follow the [recovery procedure](docs/agent-context.md#если-остановился-сам-taskcraft). Reconcile unreported usage separately against the provider receipt.
+
 ## Development
 
 ```sh
 cargo test                       # storage, MCP, runner and UI tests
 cargo build --release --locked   # build the binary used by the probes
 python scripts/probe_team.py     # two MCP processes, exclusive claim, role handoff and cited context
+python scripts/probe_balanced.py # compare ordinary and balanced claims across independent sessions
 python scripts/probe_coordination.py # three MCP processes, inbox, overlap, help, retry and read comparison
 python scripts/probe_continuity.py   # restart, verification of a Git revision and usage coverage
 python scripts/probe_mcp.py      # MCP stdio end-to-end probe → PROBE OK
 python scripts/probe_runner.py   # scoped MCP, stale writes, report handling and CLI exits, offline
 python scripts/probe_report_recovery.py  # interrupted answers, manager races and adapter, offline
+python scripts/probe_runner_crash.py --real-expiry  # kill a test runner and recover past the lease, offline
 python scripts/probe_runner.py --real-expiry  # also race a resumed runner past its first 60-second deadline
 python scripts/probe_parallel.py # concurrent writers: 2 processes × 5 creates × 10 rounds → PARALLEL OK
 python scripts/probe_ui.py       # board HTTP contract + human write actions → UI PROBE OK

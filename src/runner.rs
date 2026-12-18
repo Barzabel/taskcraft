@@ -4,6 +4,7 @@
 use crate::models::{self, ErrorClass, ResolvedModel, ResolvedPlan, Tier};
 #[cfg(test)]
 use crate::store::TaskView;
+use crate::store::team::journal::{Journal, Recovery};
 use crate::store::team::reports::{ReportSource, RunOutcome, RunReport};
 use crate::store::{
     Store, WorkType,
@@ -738,8 +739,15 @@ fn parse_qwen_output(
     mode: ReportMode,
     stream: bool,
 ) -> Result<ParsedOutput, &'static str> {
+    parse_decoded(interrupted::decode(stdout, stream), mode)
+}
+
+fn parse_decoded(
+    decoded: Option<interrupted::Decoded>,
+    mode: ReportMode,
+) -> Result<ParsedOutput, &'static str> {
     use interrupted::Decoded;
-    let result = match interrupted::decode(stdout, stream).ok_or("missing qwen result")? {
+    let result = match decoded.ok_or("missing qwen result")? {
         Decoded::Final(result) => result,
         Decoded::Draft(report, usage) => {
             return Ok(if report.recoverable() {
@@ -773,6 +781,13 @@ fn parse_qwen_output(
             .get("error")
             .is_some_and(|v| v.is_object() || v.as_str().is_some_and(|s| !s.is_empty()));
     if is_error {
+        if interrupted::contains_verdict(&result) {
+            return Ok(ParsedOutput::ProtocolError {
+                diagnostic: "conflicting client error and model verdict",
+                usage,
+                missing_report: false,
+            });
+        }
         let message = result
             .get("error")
             .and_then(|error| error.get("message").or(Some(error)))
@@ -803,7 +818,7 @@ fn parse_qwen_output(
         Err(diagnostic) => Ok(ParsedOutput::ProtocolError {
             diagnostic,
             usage,
-            missing_report: true,
+            missing_report: !interrupted::contains_verdict(&result),
         }),
     }
 }
@@ -891,6 +906,7 @@ fn run_attempt(
     task: &Receipt,
     model: &ResolvedModel,
     attempt_index: usize,
+    journal: &mut Option<Journal>,
 ) -> anyhow::Result<AttemptOutcome> {
     let Run {
         store,
@@ -928,37 +944,53 @@ fn run_attempt(
         prompt.push_str("\nThe developer result will be submitted for independent review. Finish only on a clean committed checkout. Keep unrelated changes intact.\n");
     }
     let mut command = build_qwen_command(opts, model, plan, temp.path(), attempt_index)?;
-    // A relay may have received a complete answer before Qwen lost the
-    // connection. The handle, like the temporary home, is unique to this call.
-    let adapter = if opts.stream_recovery {
-        Some(interrupted::adapter_file(temp.path(), &mut command)?)
-    } else {
-        None
-    };
     if let Some(binding) = &run.verified_checkout {
         store.check_binding(&opts.project, binding)?;
     }
     // Admission, including retries, is serialized with other processes on the project lock.
     // An interrupted launch keeps its hold until the provider's outcome is reconciled.
     let event_id = runner_event_id(attempt_index);
-    store.reserve(
+    let worker = crate::store::Worker {
+        agent: opts.agent_id.clone(),
+        session: session_id.into(),
+        attempt: task.attempt,
+    };
+    let slot = if opts.stream_recovery {
+        let slot = Journal::create(
+            store,
+            &opts.project,
+            task.id,
+            &worker,
+            event_id.clone(),
+            &model.alias,
+        )?;
+        command.env("TASKCRAFT_REPORT_PATH", slot.adapter_path());
+        Some(slot)
+    } else {
+        None
+    };
+    store.reserve_call(
         &opts.project,
-        crate::store::Worker {
-            agent: opts.agent_id.clone(),
-            session: session_id.into(),
-            attempt: task.attempt,
-        },
+        worker.clone(),
         task.id,
         event_id.clone(),
         opts.reserve_microusd,
+        slot.as_ref().map(|slot| slot.call.clone()),
     )?;
-    let output = match qwen_output(&mut command, &prompt) {
+    *journal = slot;
+    if let Some(slot) = journal {
+        slot.admitted();
+    }
+    let (output, stream) = match qwen_output(&mut command, &prompt, journal.as_mut()) {
         Ok(output) => output,
         Err(QwenIoError::Spawn(error)) => {
             // A successful reserve without a requested ceiling creates no hold.
             // The runner takes ordinary assignments only. Reconciliation checks
             // the exact key under lock and never cancels recorded usage.
-            if opts.reserve_microusd.is_some() {
+            if let Some(slot) = journal {
+                store.cancel_spawn(&opts.project, task.id, &worker, &slot.call.nonce)?;
+                slot.committed();
+            } else if opts.reserve_microusd.is_some() {
                 store.reconcile_budget(
                     &opts.project,
                     task.id,
@@ -975,9 +1007,19 @@ fn run_attempt(
                 usage: None,
             });
         }
+        Err(QwenIoError::Recovery) => {
+            anyhow::bail!(
+                "cannot record client output safely. Check agent recover-runs before retrying"
+            );
+        }
         Err(QwenIoError::Started(error)) => {
-            if let Some(draft) = interrupted::from_adapter(adapter.as_ref(), None) {
+            if let Some(draft) =
+                interrupted::from_adapter(journal.as_ref().map(Journal::adapter), None)
+            {
                 return Ok(draft);
+            }
+            if journal.is_some() {
+                anyhow::bail!("client I/O interrupted. Check agent recover-runs before retrying");
             }
             return Ok(AttemptOutcome::Failure {
                 started: true,
@@ -987,13 +1029,14 @@ fn run_attempt(
             });
         }
     };
+    let adapter = journal.as_ref().map(Journal::adapter);
     let stderr = String::from_utf8_lossy(&output.stderr);
     let stdout = std::str::from_utf8(&output.stdout)
         .ok()
         .filter(|text| !text.trim().is_empty());
     // A final result message is authoritative even if the CLI exits non-zero
     // afterwards (for example after a denied tool call): parse it first.
-    if let Some(stdout) = stdout {
+    if stdout.is_some() || stream.is_some() {
         let mode = if opts.strict_report {
             ReportMode::Strict
         } else if opts.handoff_to.is_some() || opts.verify_output.is_some() {
@@ -1003,7 +1046,12 @@ fn run_attempt(
         };
         // A complete result keeps the existing semantics (including explicit
         // failures). A stranded answer is never a successful result by itself.
-        match parse_qwen_output(stdout, mode, opts.stream_recovery) {
+        let parsed = if opts.stream_recovery {
+            parse_decoded(stream, mode)
+        } else {
+            parse_qwen_output(stdout.unwrap_or_default(), mode, false)
+        };
+        match parsed {
             Ok(ParsedOutput::Interrupted { report, usage }) => {
                 let source = if opts.stream_recovery {
                     ReportSource::InterruptedStream
@@ -1028,14 +1076,14 @@ fn run_attempt(
                 missing_report,
             }) => {
                 if missing_report
-                    && let Some(draft) = interrupted::from_adapter(adapter.as_ref(), usage.as_ref())
+                    && let Some(draft) = interrupted::from_adapter(adapter, usage.as_ref())
                 {
                     return Ok(draft);
                 }
                 return Ok(AttemptOutcome::ProtocolError { diagnostic, usage });
             }
             Ok(ParsedOutput::Error { message, usage }) => {
-                if let Some(draft) = interrupted::from_adapter(adapter.as_ref(), usage.as_ref()) {
+                if let Some(draft) = interrupted::from_adapter(adapter, usage.as_ref()) {
                     return Ok(draft);
                 }
                 let class =
@@ -1051,7 +1099,7 @@ fn run_attempt(
             Err(_) => {}
         }
     }
-    if let Some(draft) = interrupted::from_adapter(adapter.as_ref(), None) {
+    if let Some(draft) = interrupted::from_adapter(adapter, None) {
         return Ok(draft);
     }
     if !output.status.success() {
@@ -1080,29 +1128,55 @@ fn run_attempt(
 enum QwenIoError {
     Spawn(std::io::Error),
     Started(std::io::Error),
+    Recovery,
 }
 
 // A Windows npm .cmd launcher can discard everything after the first newline.
 // Keep untrusted task text out of shell arguments on all platforms. Drain both
 // output streams while writing the brief, even when a prompt exceeds pipe capacity.
-fn qwen_output(command: &mut Command, prompt: &str) -> Result<std::process::Output, QwenIoError> {
+fn qwen_output(
+    command: &mut Command,
+    prompt: &str,
+    mut journal: Option<&mut Journal>,
+) -> Result<(std::process::Output, Option<interrupted::Decoded>), QwenIoError> {
     let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(QwenIoError::Spawn)?;
+    // Establish that the client started before it receives the prompt.
+    if let Some(slot) = &mut journal
+        && slot.started().is_err()
+    {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(QwenIoError::Recovery);
+    }
     let mut stdin = child.stdin.take().expect("piped stdin");
     std::thread::scope(|scope| {
+        let reader = journal.map(|slot| {
+            let stdout = child.stdout.take().expect("piped stdout");
+            scope.spawn(move || {
+                interrupted::read_stream(std::io::BufReader::new(stdout), Some(slot))
+            })
+        });
         let writer = scope.spawn(move || stdin.write_all(prompt.as_bytes()));
         let output = child.wait_with_output().map_err(QwenIoError::Started)?;
+        let decoded = match reader {
+            Some(reader) => reader
+                .join()
+                .expect("stream reader")
+                .map_err(|_| QwenIoError::Recovery)?,
+            None => None,
+        };
         // Early argument/transport failures can close stdin before reading it.
         // Prefer the client's actual failure and any reported usage in that case.
         let sent = writer.join().expect("prompt writer");
-        if output.status.success() {
+        if output.status.success() && decoded.is_none() {
             sent.map_err(QwenIoError::Started)?;
         }
-        Ok(output)
+        Ok((output, decoded))
     })
 }
 
@@ -1152,6 +1226,7 @@ fn deliver_report(
     session_id: &str,
     task: &Receipt,
     result: &str,
+    journal: Option<&mut Journal>,
 ) -> anyhow::Result<()> {
     let Run {
         store, opts, trace, ..
@@ -1188,7 +1263,11 @@ fn deliver_report(
             capture,
         )
     };
-    if let Err(error) = write(action, run.capture()) {
+    let nonce = journal.as_ref().map(|j| j.call.nonce.as_str());
+    if let Err(error) = write(
+        action,
+        Capture::Delivery(run.verified_checkout.as_ref(), nonce),
+    ) {
         // A valid response can arrive after a dependency reopens, or before
         // the developer has a clean checkout. Keep the existing claim for
         // recovery. Never retry an ambiguous I/O failure or bypass fencing.
@@ -1199,10 +1278,13 @@ fn deliver_report(
                     attempt,
                     note: format!("Unaccepted model report. Review before submitting.\n{result}"),
                 },
-                Capture::ReportDraft,
+                Capture::ReportDraft(nonce),
             )
             .is_ok();
             let event = if saved {
+                if let Some(slot) = journal {
+                    slot.committed();
+                }
                 eprintln!("task #{id} attempt {attempt}: unaccepted report saved as a checkpoint");
                 "report_checkpointed"
             } else {
@@ -1217,6 +1299,9 @@ fn deliver_report(
             );
         }
         return Err(error.into());
+    }
+    if let Some(slot) = journal {
+        slot.committed();
     }
     Ok(())
 }
@@ -1284,8 +1369,12 @@ fn process_task(
             }),
         );
         let started = Instant::now();
-        let outcome = match run_attempt(run, session_id, task, model, index) {
+        // Hold the OS lock through settlement AND delivery. A successful
+        // provider call is not proof that the task result was saved.
+        let mut journal = None;
+        let outcome = match run_attempt(run, session_id, task, model, index, &mut journal) {
             Ok(outcome) => outcome,
+            Err(error) if journal.is_some() => return Err(error),
             Err(error) => {
                 let message = format!("runner error: {error}");
                 release(message.clone())?;
@@ -1312,17 +1401,23 @@ fn process_task(
             | AttemptOutcome::Rejected { usage, .. }
             | AttemptOutcome::Failure { usage, .. } => Some((usage, true)),
         };
+        let worker = crate::store::Worker {
+            agent: opts.agent_id.clone(),
+            session: session_id.into(),
+            attempt: task.attempt,
+        };
         if let Some((usage, failed)) = call {
-            store.agent_work(
+            store.record_call(
                 &opts.project,
-                &opts.agent_id,
-                session_id,
-                WorkAction::Usage {
-                    id: task_id,
-                    attempt: task.attempt,
-                    event: usage_event(index, &model.alias, usage.as_ref(), duration_ms, failed),
-                },
+                worker.clone(),
+                task_id,
+                usage_event(index, &model.alias, usage.as_ref(), duration_ms, failed),
+                None,
+                journal.as_ref().map(|slot| slot.call.nonce.as_str()),
             )?;
+            if failed && let Some(slot) = &mut journal {
+                slot.committed();
+            }
         }
         match outcome {
             AttemptOutcome::Interrupted {
@@ -1335,15 +1430,15 @@ fn process_task(
                 let event_id = event.event_id.clone();
                 store.record_call(
                     &opts.project,
-                    crate::store::Worker {
-                        agent: opts.agent_id.clone(),
-                        session: session_id.into(),
-                        attempt: task.attempt,
-                    },
+                    worker,
                     task_id,
                     event,
                     Some((source, report)),
+                    journal.as_ref().map(|slot| slot.call.nonce.as_str()),
                 )?;
+                if let Some(slot) = &mut journal {
+                    slot.committed();
+                }
                 totals.released += 1;
                 totals.reports_pending += 1;
                 trace.emit(
@@ -1415,7 +1510,7 @@ fn process_task(
                 );
                 let result = format_result(&report, model, &attempts);
                 heartbeat.stop();
-                deliver_report(run, session_id, task, &result)?;
+                deliver_report(run, session_id, task, &result, journal.as_mut())?;
                 let (event, verb) = if opts.handoff_to.is_some() || opts.verify_output.is_some() {
                     totals.handed_off += 1;
                     ("task_handed_off", "handed off")
@@ -1678,6 +1773,32 @@ pub fn run(store: Store, data_dir: &Path, mut opts: RunOptions) -> anyhow::Resul
     let plan = config.plan(&opts.role)?;
     if opts.dry_run {
         return print_dry_run(&opts, &plan, data_dir);
+    }
+    // Do not assume that a new launch uses the same flags as the lost one.
+    // Check even before registering, replacing an attempt or looking for keys.
+    let interrupted = store.recover_runs(
+        &opts.project,
+        Recovery {
+            id: opts.task_id,
+            ..Recovery::default()
+        },
+    )?;
+    for row in interrupted {
+        if opts.task_id.is_some() {
+            anyhow::bail!(
+                "task #{} attempt {} call {} is {}. Check agent recover-runs and agent recover-report before retrying",
+                row.id,
+                row.attempt,
+                row.event_id,
+                row.state
+            );
+        }
+        if row.state != "live" {
+            eprintln!(
+                "task #{} attempt {} call {}: {}",
+                row.id, row.attempt, row.event_id, row.state
+            );
+        }
     }
     for model in plan.chain.iter().take(plan.max_attempts) {
         if let Some(env_name) = &model.api_key_env
@@ -2251,7 +2372,7 @@ print(json.dumps([{"type": "result", "subtype": "success", "is_error": False,
             .unwrap()
             .unwrap();
         // The expected checkout is no longer bound when the answer arrives.
-        let error = deliver_report(&run, worker, &claimed, "unique draft").unwrap_err();
+        let error = deliver_report(&run, worker, &claimed, "unique draft", None).unwrap_err();
         assert!(error.to_string().contains("clean checkout"));
         let task = store.task_get("p", id).unwrap().task;
         assert_eq!(task.status, Status::InProgress);
@@ -2262,7 +2383,7 @@ print(json.dumps([{"type": "result", "subtype": "success", "is_error": False,
         assert!(resumed.context.unwrap().text.contains("unique draft"));
         let bytes = || std::fs::read(dir.path().join("p/tasks.json")).unwrap();
         let before = bytes();
-        assert!(deliver_report(&run, worker, &claimed, "stale draft").is_err());
+        assert!(deliver_report(&run, worker, &claimed, "stale draft", None).is_err());
         assert_eq!(bytes(), before);
         let log = trace_text(dir.path());
         assert_eq!(log.matches("report_checkpointed").count(), 1);
@@ -2447,7 +2568,13 @@ print(json.dumps([{"type": "result", "subtype": "success", "is_error": False,
         let mut cmd = command_for_binary(&write_fake_qwen(dir.path()));
         cmd.current_dir(dir.path()).env("TASKCRAFT_ATTEMPT", "1");
         let prompt = format!("Начало\n{}\nКОНЕЦ", "100% & | < > \"слово\"\n".repeat(9000));
-        assert!(qwen_output(&mut cmd, &prompt).unwrap().status.success());
+        assert!(
+            qwen_output(&mut cmd, &prompt, None)
+                .unwrap()
+                .0
+                .status
+                .success()
+        );
         assert_eq!(
             std::fs::read_to_string(dir.path().join("capture/brief-1.txt")).unwrap(),
             prompt
@@ -2456,10 +2583,13 @@ print(json.dumps([{"type": "result", "subtype": "success", "is_error": False,
 
     #[test]
     fn spawn_refusal_cancels_only_real_holds_for_each_fallback_without_usage() {
-        for (limit, reserve, strict) in [
-            (Some(10), Some(10), true),
-            (None, Some(10), false),
-            (None, None, true),
+        for (limit, reserve, strict, guarded) in [
+            (Some(10), Some(10), true, false),
+            (None, Some(10), false, false),
+            (None, None, true, false),
+            (Some(10), Some(10), true, true),
+            (None, Some(10), false, true),
+            (None, None, true, true),
         ] {
             let (dir, store) = test_store();
             let id = create_task(&store, None).task.id;
@@ -2467,6 +2597,7 @@ print(json.dumps([{"type": "result", "subtype": "success", "is_error": False,
             // A missing .cmd can still start a shell on Windows. Use a direct executable.
             let mut opts = make_opts(dir.path(), dir.path().join("absent.exe"), id);
             opts.strict_report = strict;
+            opts.stream_recovery = guarded;
             opts.reserve_microusd = reserve;
             store.set_team_budget("p", limit).unwrap();
             let result = run(store.clone(), dir.path(), opts);
@@ -2498,7 +2629,7 @@ print(json.dumps([{"type": "result", "subtype": "success", "is_error": False,
             // A racing cancellation can replay only the exact cancelled keys.
             for event_id in ["runner-1", "runner-2"] {
                 let replay = store.reconcile_budget("p", id, 1, false, event_id, None);
-                assert_eq!(replay.is_ok(), reserve.is_some());
+                assert_eq!(replay.is_ok(), guarded || reserve.is_some());
             }
             assert!(
                 store

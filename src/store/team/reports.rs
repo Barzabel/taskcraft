@@ -89,6 +89,31 @@ pub(crate) enum ReportSource {
     InterruptedStream,
     Adapter,
     OperatorFile,
+    RecoveredStream,
+    RecoveredAdapter,
+}
+
+pub(super) fn runner_id(id: &str) -> bool {
+    id.strip_prefix("runner-").is_some_and(|n| {
+        !n.starts_with('0') && n.bytes().all(|b| b.is_ascii_digit()) && n.parse::<usize>().is_ok()
+    })
+}
+
+pub(super) fn block(task: &mut Task, assignment: &mut Assignment, ts: &str) {
+    assignment.runner_call = None;
+    assignment.outcome = Some("released".into());
+    // A delayed recovery scan cannot turn an expired lease into working time.
+    assignment.ended_at = Some(
+        task.lease_until
+            .as_deref()
+            .map_or(ts, |end| end.min(ts))
+            .into(),
+    );
+    task.status = Status::Blocked;
+    task.updated_at = ts.into();
+    task.claimed_by = None;
+    task.claimed_at = None;
+    task.lease_until = None;
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -165,7 +190,7 @@ pub(crate) struct Review {
     id: u64,
     #[arg(long)]
     attempt: u64,
-    /// Last failed runner call within this assignment (e.g. runner-1).
+    /// Last interrupted or recovered runner call within this assignment (e.g. runner-1).
     #[arg(long)]
     event_id: String,
     /// Explicitly supply an unverified JSON report saved by a local relay.
@@ -180,6 +205,23 @@ pub(crate) struct Review {
 }
 
 impl Store {
+    pub(super) fn review_manager<'a>(
+        &self,
+        project: &str,
+        manager: &str,
+        agents: &'a AgentsFile,
+        ts: &str,
+    ) -> Result<&'a AgentRegistration> {
+        let reg = self.local_from_registry(project, manager, agents)?;
+        if reg.state != AgentState::Active
+            || registration_expired(reg, ts)
+            || !reg.roles.iter().any(|r| r == "manager")
+        {
+            return Err(conflict("report review requires an active local manager"));
+        }
+        Ok(reg)
+    }
+
     pub(crate) fn recover_report(&self, project: &str, review: Review) -> Result<Value> {
         let Review {
             manager,
@@ -196,17 +238,14 @@ impl Store {
         let _lock = acquire_lock(&dir)?;
         let mut data = self.load_tasks(&dir, project)?;
         let agents = self.load_agents(&dir, project)?;
-        let reg = self.local_from_registry(project, &manager, &agents)?;
         let ts = now();
-        if reg.state != AgentState::Active
-            || registration_expired(reg, &ts)
-            || !reg.roles.iter().any(|r| r == "manager")
-        {
-            return Err(conflict("report review requires an active local manager"));
-        }
+        let reg = self.review_manager(project, &manager, &agents, &ts)?;
 
-        let stale =
-            || conflict("expected the latest released attempt and its last failed runner call");
+        let stale = || {
+            conflict(
+                "expected the latest released attempt and its last failed or recovered runner call",
+            )
+        };
         let task = data
             .tasks
             .iter()
@@ -232,18 +271,20 @@ impl Store {
                 "report review requires a different manager and session",
             ));
         }
+        // The model result can have been accounted for successfully just
+        // before a parent crash. Only a matching captured call allows that
+        // success here. An operator file still needs a failed event.
+        let recovered = a.report_recovery.as_ref().is_some_and(|r| {
+            r.event_id == event_id
+                && matches!(
+                    r.source,
+                    ReportSource::RecoveredStream | ReportSource::RecoveredAdapter
+                )
+        });
         let event = a
             .usage
             .last()
-            .filter(|u| {
-                u.event_id == event_id
-                    && u.failed
-                    && event_id.strip_prefix("runner-").is_some_and(|n| {
-                        !n.starts_with('0')
-                            && n.bytes().all(|b| b.is_ascii_digit())
-                            && n.parse::<usize>().is_ok()
-                    })
-            })
+            .filter(|u| u.event_id == event_id && (u.failed || recovered) && runner_id(&event_id))
             .ok_or_else(stale)?;
 
         let approve = confirm.is_some();

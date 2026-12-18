@@ -45,6 +45,15 @@ if Path('adapter').is_file():
         print(json.dumps(dict(type='result', structured_result=json.loads(report),
                               result=json.dumps(dict(outcome='blocked', summary='pause')),
                               usage=usage, total_cost_usd=0.000007)), flush=True)
+    elif mode in ('noisy', 'extra-line', 'previous-error'):
+        if mode == 'noisy':
+            print('bad JSON')
+        if mode == 'previous-error':
+            print(json.dumps(dict(type='tool_result', is_error=True)))
+        print(json.dumps(dict(type='result', result=json.dumps(dict(outcome='blocked', summary='pause')))))
+        if mode == 'extra-line':
+            print()
+        sys.stdout.flush()
     elif mode in ('done', 'blocked', 'failed'):
         result = json.dumps(dict(outcome=mode, summary='actual verdict'))
         print(json.dumps(dict(type='result', result=result, usage=usage)), flush=True)
@@ -233,7 +242,8 @@ def probe_adapter(exe, root, board=None):
         subprocess.run([*cmd, "register", PROJECT, "--agent-id", "lead", "--role", "manager"],
                        cwd=root, timeout=15, capture_output=True, check=True)
         priced = 0
-        for mode in ("empty", "error", "done", "blocked", "failed", "partial", "blank", "truncated", "conflict"):
+        for mode in ("empty", "error", "done", "blocked", "failed", "partial", "blank", "truncated",
+                     "conflict", "noisy", "extra-line", "previous-error"):
             title = {"empty": "Проверить отчёт по расходам", "error": "Сверить результаты по журналу вызовов"}
             task = create(reader, title.get(mode, "Saved at the adapter · " + mode))["id"]
             card = dict(P, id=task)
@@ -268,7 +278,7 @@ def probe_adapter(exe, root, board=None):
                 assert row["status"] == ("completed" if mode == "done" else "pending")
                 if mode == "done":
                     assert "actual verdict" in row["result"] and run.returncode == 0
-                elif mode in ("partial", "conflict"):
+                elif mode in ("partial", "conflict", "noisy", "extra-line"):
                     assert b"protocol_error" in run.stderr
             print(f"ADAPTER OK {mode}: one call, status={row['status']}, no leaked text")
 
@@ -285,6 +295,28 @@ def prepare_board(exe, root):
         preview = json.loads(subprocess.check_output(cli, cwd=root, timeout=15))
         subprocess.run([*cli, "--" + decision, preview["sha256"]], cwd=root, check=True,
                        capture_output=True, timeout=15)
+    # Render an expired claim without waiting a minute on every browser check.
+    # This is a static fixture in the disposable project, before starting HTTP.
+    data = root / "data"
+    with connected(exe, data) as reader:
+        task = create(reader, "Проверить расходы после остановки исполнителя")["id"]
+        reader.call_tool("agent_register", dict(P, agent_id="dev", session_id="fixture",
+                                               roles=["developer"]))
+        reader.call_tool("agent_work", dict(P, agent="dev", session="fixture",
+                                           action=dict(operation="take", id=task)))
+    file = data / PROJECT / "tasks.json"
+    saved = json.loads(file.read_bytes())
+    card = next(t for t in saved["tasks"] if t["id"] == task)
+    card["lease_until"] = "2001-01-01T00:00:00Z"
+    saved["work"]["assignments"][str(task)][-1]["runner_call"] = dict(
+        event_id="runner-1", model="primary", nonce="a33b60b6-e807-44f1-9118-5d364fe1a099")
+    file.write_text(json.dumps(saved, ensure_ascii=False), encoding="utf8")
+    # Verify that CLI hints do not interpolate a project name containing shell metacharacters.
+    special = "Test R&D"
+    with connected(exe, data) as reader:
+        reader.call_tool("project_create", {"name": special})
+    saved["project"] = special
+    (data / special / "tasks.json").write_text(json.dumps(saved, ensure_ascii=False), encoding="utf8")
 
 
 if __name__ == "__main__":

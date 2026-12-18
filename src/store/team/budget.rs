@@ -29,6 +29,9 @@ struct Call {
 struct Hold {
     #[serde(flatten)]
     call: Call,
+    // A guarded call without a ceiling reserves no money. Keep its identity
+    // until the launch is accounted for, even if local files go missing.
+    // Ordinary and budgeted reservations always have a positive ceiling.
     max_microusd: u64,
 }
 
@@ -94,7 +97,10 @@ impl Totals {
         let mut pending = BTreeMap::new();
         for hold in &data.work.budget.holds {
             totals.reserved = totals.reserved.saturating_add(hold.max_microusd);
-            pending.insert(&hold.call, hold.max_microusd);
+            pending.insert(
+                &hold.call,
+                (hold.max_microusd > 0).then_some(hold.max_microusd),
+            );
         }
         let mut count = |id, attempt, verified, records: &[Usage]| {
             for event in records {
@@ -112,7 +118,7 @@ impl Totals {
                         verified,
                         event_id: event.event_id.clone(),
                     };
-                    let max = pending.remove(&call);
+                    let max = pending.remove(&call).flatten();
                     if details {
                         totals.unresolved.push(json!({
                             "id": id, "attempt": attempt, "verified": verified, "event_id": event.event_id,
@@ -210,7 +216,12 @@ pub(super) fn settle(
         }
         return budget.require_slot(&call, records);
     }
-    if event.cost_microusd.is_some() {
+    if event.cost_microusd.is_some()
+        || budget
+            .holds
+            .iter()
+            .any(|h| h.call == call && h.max_microusd == 0)
+    {
         budget.remove(&call);
     }
     Ok(())
@@ -228,6 +239,11 @@ impl Store {
         let mut data = self.load_tasks(&dir, project)?;
         let budget = &mut data.work.budget;
         if budget.limit_microusd != limit_microusd {
+            if limit_microusd.is_some() && budget.holds.iter().any(|h| h.max_microusd == 0) {
+                return Err(conflict(
+                    "reconcile calls without a ceiling before enabling a budget",
+                ));
+            }
             // Without a limit a running process may have no hold. Enabling
             // mid-call would make its ordinary usage impossible to commit.
             if budget.limit_microusd.is_none()
@@ -280,6 +296,16 @@ impl Store {
             verified,
             event_id: event_id.into(),
         };
+        if !verified
+            && data
+                .work
+                .assignments
+                .get(&id)
+                .and_then(|h| h.last())
+                .is_some_and(|a| a.number == attempt && a.runner_call.is_some())
+        {
+            return Err(pending_call_error());
+        }
         let budget = &mut data.work.budget;
         let records = if verified {
             data.tasks
@@ -339,6 +365,18 @@ impl Store {
         event_id: String,
         max_microusd: Option<u64>,
     ) -> Result<Option<Receipt>> {
+        self.reserve_call(project, worker, id, event_id, max_microusd, None)
+    }
+
+    pub(crate) fn reserve_call(
+        &self,
+        project: &str,
+        worker: Worker,
+        id: u64,
+        event_id: String,
+        max_microusd: Option<u64>,
+        pending: Option<journal::PendingCall>,
+    ) -> Result<Option<Receipt>> {
         let dir = self.project_dir(project)?;
         let _lock = acquire_lock(&dir)?;
         let mut data = self.load_tasks(&dir, project)?;
@@ -348,6 +386,14 @@ impl Store {
             .find(|t| t.id == id)
             .ok_or_else(|| StoreError::TaskNotFound(id, project.into()))?;
         let verified = task.workflow.is_some();
+        if has_runner_call(&data, id) {
+            return Err(pending_call_error());
+        }
+        if let Some(pending) = &pending
+            && (verified || pending.event_id != event_id || !reports::runner_id(&event_id))
+        {
+            return Err(conflict("invalid runner admission"));
+        }
         let records = if let Some(flow) = &task.workflow {
             self.validate_workflow_worker(&dir, project, task, &worker, &now())?;
             &flow.attempts.last().expect("validated attempt").usage
@@ -379,23 +425,82 @@ impl Store {
             return Err(conflict("event id already used, reserved or cancelled"));
         }
         budget.require_slot(&call, records)?;
-        if budget.limit_microusd.is_none() && max_microusd.is_none() {
+        if budget.limit_microusd.is_some() || max_microusd.is_some() {
+            let max_microusd = max_microusd
+                .filter(|n| (1..=stats::MAX_USAGE).contains(n))
+                .ok_or_else(|| conflict("budget requires a positive, bounded max_microusd"))?;
+            if let Some(limit) = budget.limit_microusd {
+                let remaining = Totals::read(&data, false).remaining(limit).ok_or_else(|| {
+                    conflict("project budget blocked by unpriced usage, reconcile first")
+                })?;
+                if max_microusd > remaining {
+                    return Err(conflict("insufficient remaining project budget"));
+                }
+            }
+            data.work.budget.holds.push(Hold { call, max_microusd });
+        } else if pending.is_some() {
+            data.work.budget.holds.push(Hold {
+                call,
+                max_microusd: 0,
+            });
+        } else {
             return Ok(response);
         }
-        let max_microusd = max_microusd
-            .filter(|n| (1..=stats::MAX_USAGE).contains(n))
-            .ok_or_else(|| conflict("budget requires a positive, bounded max_microusd"))?;
-        if let Some(limit) = budget.limit_microusd {
-            let remaining = Totals::read(&data, false).remaining(limit).ok_or_else(|| {
-                conflict("project budget blocked by unpriced usage, reconcile first")
-            })?;
-            if max_microusd > remaining {
-                return Err(conflict("insufficient remaining project budget"));
-            }
+        if let Some(pending) = pending {
+            data.work
+                .assignments
+                .get_mut(&id)
+                .and_then(|h| h.last_mut())
+                .expect("validated ordinary attempt")
+                .runner_call = Some(pending);
         }
-        data.work.budget.holds.push(Hold { call, max_microusd });
         project_work::save(&dir, &mut data)?;
         Ok(response)
+    }
+
+    /// A refusal by spawn is the only automatic proof of non-launch. Clear
+    /// both records in one write, including on projects without a budget.
+    pub(crate) fn cancel_spawn(
+        &self,
+        project: &str,
+        id: u64,
+        worker: &Worker,
+        nonce: &str,
+    ) -> Result<()> {
+        let dir = self.project_dir(project)?;
+        let _lock = acquire_lock(&dir)?;
+        let mut data = self.load_tasks(&dir, project)?;
+        let task = data
+            .tasks
+            .iter()
+            .find(|t| t.id == id)
+            .ok_or_else(|| StoreError::TaskNotFound(id, project.into()))?;
+        self.check_source_writer(&dir, &data, task, Some(worker))?;
+        let a = data
+            .work
+            .assignments
+            .get_mut(&id)
+            .and_then(|h| h.last_mut())
+            .ok_or_else(pending_call_error)?;
+        let pending = a
+            .runner_call
+            .take()
+            .filter(|c| c.nonce == nonce)
+            .ok_or_else(pending_call_error)?;
+        if a.usage.iter().any(|u| u.event_id == pending.event_id) {
+            return Err(conflict("cannot cancel recorded usage"));
+        }
+        let call = Call {
+            id,
+            verified: false,
+            attempt: worker.attempt,
+            event_id: pending.event_id,
+        };
+        if data.work.budget.pending(&call) {
+            data.work.budget.remove(&call);
+            data.work.budget.cancelled.push(call);
+        }
+        project_work::save(&dir, &mut data)
     }
 }
 
