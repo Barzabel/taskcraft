@@ -1004,7 +1004,24 @@ fn route(req: &Request, store: &Store) -> Vec<u8> {
         let Some(project) = query_param(&req.query, "project") else {
             return json_response(400, &error_body("missing query parameter: project"));
         };
-        let mut mode = None;
+        let Ok(risk_chars) = query_param(&req.query, "risk_chars")
+            .map(|s| s.parse::<usize>())
+            .transpose()
+        else {
+            return json_response(400, &error_body("invalid risk_chars"));
+        };
+        let Ok(risk_since) = query_param(&req.query, "risk_since")
+            .map(|s| s.parse::<i64>())
+            .transpose()
+        else {
+            return json_response(400, &error_body("invalid risk_since"));
+        };
+        if risk_chars.is_some() && (id.is_some() || brief_chars.is_some())
+            || risk_since.is_some() && risk_chars.is_none()
+        {
+            return json_response(400, &error_body("invalid combination of team views"));
+        }
+        let mut mode = risk_chars.map(|_| "risks");
         for field in ["stats", "timeline", "critical_path", "budget"] {
             if let Some(flag) = query_param(&req.query, field) {
                 if flag != "1"
@@ -1022,6 +1039,9 @@ fn route(req: &Request, store: &Store) -> Vec<u8> {
                 return json_response(400, &error_body("before requires timeline=1"));
             }
             return process_json(store.team_timeline_page(&project, id, Some(&before)));
+        }
+        if let Some(limit) = risk_chars {
+            return process_json(store.team_risks(&project, limit, risk_since));
         }
         return match mode {
             Some("timeline") => process_json(store.team_timeline(&project, id)),
@@ -1394,6 +1414,10 @@ mod tests {
         assert_eq!(summary.0, 200);
         assert_eq!(summary.2["ids"], serde_json::json!([1]));
         assert!(summary.2["text"].as_str().unwrap().contains("Metrics"));
+        let risks = get("/api/team", "project=p&risk_chars=500&risk_since=0");
+        assert_eq!(risks.0, 200);
+        assert_eq!(risks.2["counts"]["affected"], 0);
+        assert_eq!(risks.2["trusted"], false);
         let timeline = get("/api/team", "project=p&timeline=1&id=1");
         assert_eq!(timeline.0, 200);
         assert_eq!(timeline.2["entries"], serde_json::json!([]));
@@ -1422,6 +1446,18 @@ mod tests {
             "project=p&brief_chars=oops",
             "project=p&brief_chars=24001",
             "project=p&brief_chars=6000&id=1",
+            "project=p&risk_chars=499",
+            "project=p&risk_chars=24001",
+            "project=p&risk_chars=x",
+            "project=p&risk_since=0",
+            "project=p&risk_chars=6000&risk_since=invalid",
+            "project=p&risk_chars=6000&risk_since=-1",
+            "project=p&risk_chars=6000&risk_since=999999999999",
+            "project=p&risk_chars=6000&brief_chars=6000",
+            "project=p&risk_chars=6000&budget=1",
+            "project=p&risk_chars=6000&timeline=1",
+            "project=p&risk_chars=6000&id=1",
+            "project=p&risk_chars=6000&before=1:o:1",
         ] {
             assert_eq!(get("/api/team", invalid).0, 400);
         }

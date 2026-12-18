@@ -67,7 +67,7 @@ async (page) => {
   await page.locator('#team-nav').click();
   await page
     .locator('#team-queue')
-    .getByText(/Нет активного агента/)
+    .getByText('Нет подходящего исполнителя', { exact: true })
     .waitFor();
   for (const width of [320, 390, 840, 1366]) {
     await page.setViewportSize({ width, height: 800 });

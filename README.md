@@ -32,6 +32,13 @@ To share a view on the same machine, open a project and copy the browser address
 
 Open **Команда → Сводка проекта** for pending decisions, blockers, current assignments and recent results. Click a title to open its card, or copy the summary as Markdown. In a terminal run `taskcraft-cli agent team taskcraft --brief`. MCP clients can pass `{"project":"taskcraft","brief_chars":6000}` to `team_status`. Dates on completed cards reflect their last update.
 
+Open **Команда → Риски** for a [risk draft](docs/agent-context.md#риски-проекта)
+with sources. The browser remembers the last complete snapshot time per project.
+In a terminal, run `taskcraft-cli agent team lab --risks --json`. In MCP, call
+`team_status` with `{"project":"lab","risk_chars":6000}`. Use the returned `as_of`
+as `--since` or `risk_since` to include the latest recorded transitions. Copying
+creates a draft for human review. TaskCraft never posts this report automatically.
+
 Open **Команда → Статистика** to inspect busy time, handoffs, independent reviews and reported costs. `agent resume` previews interrupted work without launching anything. See the [Russian walkthrough](docs/agent-context.md#связать-задачу-с-коммитом-и-сборкой) for Git binding, build evidence, checks, metrics and recovery.
 
 On the board press **/** to open **Поиск**. Search task fields, comments, attachments, journal entries, decisions, checks and handoffs. **Исследования** also finds older research filed under general tasks. Select up to five cards across searches. Each card keeps its own query and source filter when you copy a combined Markdown brief.
@@ -128,7 +135,7 @@ taskcraft-cli agent heartbeat [<project>] --agent-id <id> --session-id <id> [--c
 taskcraft-cli agent drain [<project>] --agent-id <id> --session-id <id>
 taskcraft-cli agent deregister [<project>] --agent-id <id> --session-id <id>
 taskcraft-cli agent list [<project>]
-taskcraft-cli agent team [<project>] [--id <task-id> | --brief [--max-chars <n>]] [--json]
+taskcraft-cli agent team [<project>] [--id <task-id> | --brief | --risks [--since <unix-second>]] [--max-chars <n>] [--json]
 taskcraft-cli project bind <project> --repo <git-root> [--artifact <relative-file> ...]
 taskcraft-cli project build <project> -- <program> [args...]
 taskcraft-cli project unbind <project>
@@ -681,6 +688,7 @@ python scripts/probe_decisions.py  # cross-project inbox on eight temporary proj
 python scripts/probe_shift.py    # offline crash, transfer, changed requirement and independent check
 python scripts/probe_coordination.py # three MCP processes, inbox, overlap, help, retry and read comparison
 python scripts/probe_request_counts.py # CLI, MCP, Qwen results, late receipts and replays, offline
+python scripts/probe_risks.py        # 20 issues, CLI, HTTP and independent MCP readers
 python scripts/probe_telegram.py     # local answer retry and race, simulated Telegram, no token
 python scripts/probe_pr_links.py     # local gh fixture built with rustc, add --real-interval for a minute-long poll
 python scripts/probe_continuity.py   # restart, verification of a Git revision and usage coverage

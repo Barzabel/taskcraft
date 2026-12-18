@@ -49,9 +49,7 @@ impl ProjectWork {
     }
 
     fn open_questions(&self) -> impl Iterator<Item = &Decision> {
-        self.decisions
-            .iter()
-            .filter(|d| d.answer.is_none() && d.cancelled_at.is_none())
+        self.decisions.iter().filter(|d| d.open())
     }
 
     fn pending_materials(&self) -> impl Iterator<Item = &Submission> {
@@ -61,6 +59,18 @@ impl ProjectWork {
             .iter()
             .rev()
             .filter(move |s| seen.insert(s.task) && s.verdict.is_none())
+    }
+
+    pub(super) fn unanswered(&self) -> impl Iterator<Item = (usize, u64, &str, i64)> {
+        self.decisions
+            .iter()
+            .enumerate()
+            .filter(|(_, q)| q.open())
+            .map(|(index, q)| (index, q.task, q.assignee.as_str(), q.asked_at))
+    }
+
+    pub(super) fn undecided_versions(&self) -> impl Iterator<Item = (u64, u32, i64)> + '_ {
+        self.pending_materials().map(|s| (s.task, s.version, s.at))
     }
 
     pub(super) fn pending_actions(&self, mut add: impl FnMut(u64, String)) {
@@ -158,6 +168,12 @@ struct Decision {
     #[serde(default)]
     cancelled_at: Option<i64>,
     answer: Option<Answer>,
+}
+
+impl Decision {
+    fn open(&self) -> bool {
+        self.answer.is_none() && self.cancelled_at.is_none()
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1222,6 +1238,13 @@ mod tests {
         }
         let file = root.path().join("p/tasks.json");
         let before = fs::read(&file).unwrap();
+        let risks = store.team_risks("p", 6000, None).unwrap();
+        assert_eq!(risks["counts"]["decisions"], 2);
+        assert_eq!(risks["counts"]["affected"], 1);
+        assert!(risks["text"].as_str().unwrap().contains("версия 2"));
+        assert!(
+            !risks.to_string().contains("Private draft") && !risks.to_string().contains("Ready?")
+        );
         let basic = store.decisions_inbox(false).unwrap();
         let full = store.decisions_inbox(true).unwrap();
         assert_eq!(fs::read(&file).unwrap(), before);

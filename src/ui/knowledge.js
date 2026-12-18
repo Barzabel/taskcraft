@@ -58,6 +58,9 @@ window.TaskCraftKnowledge = function ({
     briefIds = [],
     briefPicks = [],
     briefSequence = 0,
+    briefMode = 'brief',
+    riskSince = null,
+    riskAt = null,
     markdown = '',
     destination = null;
   const sources = window.TaskCraftSources({
@@ -117,14 +120,30 @@ window.TaskCraftKnowledge = function ({
       loadContext();
     });
   }
-  function openProjectBrief() {
+  const riskKey = () => 'taskcraft:risks:seen:' + state.project;
+  function lastRiskView() {
+    try {
+      const saved = Number(localStorage.getItem(riskKey()));
+      if (Number.isSafeInteger(saved) && saved > 0 && saved <= Date.now() / 1000) return saved;
+    } catch { /* without storage we can still refresh in the current session */ }
+    return null;
+  }
+  function openProjectBrief(mode = 'brief') {
+    briefMode = mode;
+    riskSince = mode === 'risks' ? lastRiskView() : null;
+    riskAt = null;
     briefIds = [];
     briefPicks = [];
     dialog.showModal();
     updateAddress();
     loadContext();
   }
-  $('team-brief').onclick = openProjectBrief;
+  $('team-brief').onclick = () => openProjectBrief();
+  $('team-risks').onclick = () => openProjectBrief('risks');
+  $('risk-refresh').onclick = () => {
+    if (riskAt) riskSince = riskAt;
+    loadContext();
+  };
   function projectLink(id, title, current) {
     const link = button('#' + id + ' · ' + title, 'brief-task hit-title', async () => {
       if (!state.byId.has(id)) await refreshTasks();
@@ -134,10 +153,21 @@ window.TaskCraftKnowledge = function ({
         return;
       }
       dialog.close();
-      openDrawer(id, $('team-brief'));
+      openDrawer(id, $(briefMode === 'risks' ? 'team-risks' : 'team-brief'));
     });
     link.setAttribute('aria-label', 'Открыть задачу #' + id + ' · ' + title);
     return link;
+  }
+  function riskSource(line) {
+    const [source, ...times] = line.split(' · ');
+    let label = 'Карточка';
+    if (source.startsWith('task_get.pr_watch')) label = 'Проверка PR';
+    else if (source.startsWith('work.decisions')) label = 'Вопросы';
+    else if (source === 'work.submissions') label = 'Материалы';
+    else if (source === 'work.timing.events') label = 'История';
+    else if (source.startsWith('team_status.')) label = 'Команда';
+    return h('div', { class: 'brief-detail', title: source }, label,
+      times.length ? [h('br'), times.join(' · ')] : null);
   }
   function projectBody(data, current) {
     // The server folds user-entered line breaks before producing this Markdown.
@@ -154,9 +184,8 @@ window.TaskCraftKnowledge = function ({
         row = h('div', { class: 'brief-row' }, projectLink(Number(match[1]), match[2], current));
         nodes.push(row);
       } else if (row && line.startsWith('  ')) {
-        row.append(
-          h('div', { class: row.children.length === 1 ? 'hit-meta' : 'brief-detail', text: line.slice(2) }),
-        );
+        if (briefMode === 'risks' && row.children.length > 1) row.append(riskSource(line.slice(2)));
+        else row.append(h('div', { class: row.children.length === 1 ? 'hit-meta' : 'brief-detail', text: line.slice(2) }));
       } else {
         nodes.push(h('div', { class: nodes.length ? 'hit-meta' : 'brief-project', text: line }));
       }
@@ -175,9 +204,14 @@ window.TaskCraftKnowledge = function ({
   }
   async function loadContext() {
     const current = ++briefSequence;
+    const project = state.project;
     const projectBrief = !briefIds.length;
+    const risks = projectBrief && briefMode === 'risks';
+    $('risk-refresh').hidden = !risks;
+    $('risk-refresh').disabled = risks;
+    text.classList.toggle('is-risk', risks);
     $('brief-title').textContent = projectBrief
-      ? 'Сводка проекта'
+      ? (risks ? 'Риски проекта' : 'Сводка проекта')
       : (briefIds.length === 1 ? 'Контекст задачи ' : 'Контекст задач ') +
         briefIds.map((id) => '#' + id).join(', ');
     copy.disabled = true;
@@ -188,14 +222,16 @@ window.TaskCraftKnowledge = function ({
     try {
       const size = Number($('brief-size').value);
       const data = projectBrief
-        ? await getJson(url('team', { brief_chars: size }))
+        ? await getJson(url('team', risks
+          ? { risk_chars: size, ...(riskSince ? { risk_since: riskSince } : {}) }
+          : { brief_chars: size }))
         : await postJson('/api/context', {
             project: state.project,
             id: briefIds[0],
             picks: briefPicks,
             max_chars: size,
           });
-      if (current !== briefSequence) return;
+      if (current !== briefSequence || state.project !== project || !dialog.open) return;
       markdown = data.text;
       const body = projectBrief
         ? projectBody(data, current)
@@ -209,16 +245,25 @@ window.TaskCraftKnowledge = function ({
       text.scrollTop = 0;
       info.textContent = [
         data.chars + ' симв.',
-        data.truncated ? (projectBrief ? 'Сводка сокращена' : 'Выдержки сокращены') : '',
+        data.omitted ? 'Пропущено ' + data.omitted + ' · время просмотра не изменено'
+          : data.truncated ? (projectBrief ? 'Сводка сокращена' : 'Выдержки сокращены') : '',
         ...(data.warnings || []),
       ]
         .filter(Boolean)
         .join(' · ');
       copy.disabled = false;
+      if (risks && data.omitted === 0 && Number.isSafeInteger(data.as_of)) {
+        riskAt = data.as_of;
+        try {
+          if (riskAt > (lastRiskView() || 0)) localStorage.setItem(riskKey(), String(riskAt));
+        } catch { /* no persistent comparison point */ }
+      }
     } catch (e) {
       if (current === briefSequence)
         text.textContent =
           (projectBrief ? 'Не удалось собрать сводку. ' : 'Не удалось собрать контекст. ') + e.message;
+    } finally {
+      if (current === briefSequence) $('risk-refresh').disabled = false;
     }
   }
   $('brief-close').onclick = () => dialog.close();
@@ -437,6 +482,7 @@ window.TaskCraftKnowledge = function ({
   }
   function reset() {
     sequence++;
+    briefSequence++;
     clearTimeout(timer);
     form.reset();
     research.setAttribute('aria-pressed', 'false');
@@ -556,6 +602,6 @@ window.TaskCraftKnowledge = function ({
   return {
     reset, contextButton, types, tools, refreshOwners, openProjectBrief,
     pinComment: sources.pinComment,
-    projectBriefOpen: () => dialog.open && briefIds.length === 0,
+    openSummary: () => dialog.open && briefIds.length === 0 ? briefMode : null,
   };
 };

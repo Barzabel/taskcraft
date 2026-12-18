@@ -102,6 +102,17 @@ pub(in crate::store) fn resume(t: &mut Task, history: &mut History) {
     }
 }
 
+pub(super) fn label(alert: &Value) -> &'static str {
+    match alert["kind"].as_str() {
+        Some("repeated_checkpoint") => "Одинаковые заметки",
+        Some("failed_calls") => "Ошибки вызовов подряд",
+        Some("calls_without_checkpoint") => "Вызовы без новой заметки",
+        Some("repeated_release") => "Возвраты с одной причиной",
+        Some("repeated_check") => "Повторные отказы на той же ревизии",
+        _ => "Повторы",
+    }
+}
+
 fn signal(kind: &str, count: usize, attempt: u64) -> Value {
     json!({"kind":kind,"count":count,"attempt":attempt})
 }

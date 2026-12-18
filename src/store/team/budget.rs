@@ -845,6 +845,20 @@ mod tests {
         .unwrap();
         let v = s.set_team_budget("p", Some(90)).unwrap();
         assert_eq!(v["blocked"], true);
+        let risks = s.team_risks("p", 6000, None).unwrap();
+        assert_eq!(risks["counts"]["budget_blocked"], true);
+        assert!(
+            risks["text"]
+                .as_str()
+                .unwrap()
+                .contains("неизвестной стоимостью")
+        );
+        assert!(
+            !risks["text"]
+                .as_str()
+                .unwrap()
+                .contains("нет свободного остатка")
+        );
         assert_eq!(v["unresolved"][0]["event_id"], "free");
         assert!(v["unresolved"][0]["max_microusd"].is_null());
         let v = s

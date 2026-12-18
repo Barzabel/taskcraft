@@ -92,6 +92,8 @@ def run(exe, real_interval):
                              c.call_tool("team_status", dict(P, brief_chars=6000))["text"]):
                     assert "Слито обязательных PR 1 из 2 · связанных 1" in text, text
                     assert "aaaaaaaaaa" in text and "ошибка чтения" in text and "github.com" not in text
+                risks = c.call_tool("team_status", dict(P, risk_chars=6000))
+                assert risks["counts"]["pulls"] == 0  # only the informational PR failed
                 if real_interval:
                     status("web", "OPEN", head="b")
                     status("docs", "CLOSED", ci="FAILED")
@@ -99,8 +101,14 @@ def run(exe, real_interval):
                     assert changed["checked_at"] - web["checked_at"] >= 60
                     assert len(changed["changes"]) == 1 and changed["changes"][0]["after"]["head"] == "b" * 40
                     assert not recovered["changes"] and recovered["next_at"] is None
+                    history = c.call_tool("team_status", dict(P, risk_chars=6000, risk_since=risks["as_of"]))
+                    assert history["counts"]["changes"] == 1 and "новая ревизия" in history["text"]
+                    assert history["counts"]["pulls"] == 0
                 edit("stop", version=web["version"])
                 edit("remove", 409, version=web["version"])
+                warning = c.call_tool("team_status", dict(P, risk_chars=6000))
+                assert warning["counts"]["pulls"] == 1 and "опрос остановлен" in warning["text"]
+                assert "github.com" not in warning["text"]
                 edit("remove", version=api["version"])
                 task = read()
                 assert task["status"] == "pending" and not task["human_accepted"]

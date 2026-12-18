@@ -460,6 +460,15 @@ textarea.input.comment-input { min-height: 72px; }
 .brief-row + .brief-row { border-top:1px solid var(--border); }
 .brief-task.hit-title { font-size:14px; color:var(--accent); line-height:1.45; }
 .brief-detail { margin-top:5px; }
+.is-risk .brief-row { display:grid; grid-template-columns:minmax(0, 1fr) auto; align-items:baseline; gap:2px 16px; }
+.is-risk .brief-row .brief-task { min-width:0; grid-row:1; text-align:left; overflow-wrap:anywhere; }
+.is-risk .brief-detail { grid-column:2; grid-row:1 / span 2; text-align:right; color:var(--text-2); font-size:12px; line-height:1.6; margin:0; max-width:220px; }
+.is-risk .brief-row .hit-meta { color:var(--text); font-size:13px; grid-column:1; }
+@media (max-width:670px) {
+  .is-risk .brief-row { display:block; }
+  .is-risk .brief-detail { text-align:left; margin-top:4px; max-width:none; }
+  #brief:has(.is-risk) .brief-foot span { flex:1 1 100%; }
+}
 .source-dialog { width:min(580px,94vw); }
 .source-dialog form { display:flex; flex-direction:column; min-height:0; }
 .source-dialog .brief-head { border-bottom:1px solid var(--border); }
@@ -660,6 +669,7 @@ textarea.input.comment-input { min-height: 72px; }
           <h2>Очередь команды</h2>
           <div class="team-actions">
             <button type="button" class="btn btn-quiet" id="team-stats" aria-haspopup="dialog">Статистика</button>
+            <button type="button" class="btn btn-quiet" id="team-risks" aria-haspopup="dialog">Риски</button>
             <button type="button" class="btn btn-quiet" id="team-brief" aria-haspopup="dialog">Сводка проекта</button>
           </div>
         </div>
@@ -867,6 +877,7 @@ textarea.input.comment-input { min-height: 72px; }
   <div class="brief-text" id="brief-text" tabindex="0"></div>
   <footer class="brief-foot">
     <span id="brief-note" role="status"></span>
+    <button type="button" class="btn btn-quiet" id="risk-refresh" hidden>Обновить</button>
     <button type="button" class="btn btn-primary" id="brief-copy">Скопировать</button>
   </footer>
 </dialog>
@@ -1710,7 +1721,7 @@ textarea.input.comment-input { min-height: 72px; }
   function updateAddress() {
     if (!state.project) return;
     const url = new URL(location.href);
-    const view = knowledge.projectBriefOpen() ? 'brief' : state.view;
+    const view = knowledge.openSummary() || state.view;
     url.searchParams.set('project', state.project);
     const target = linkedComment || pendingLink;
     const linked = target?.project === state.project;
@@ -1758,10 +1769,10 @@ textarea.input.comment-input { min-height: 72px; }
       // Restore once, only for a project returned by the server, never on a poll.
       if (linked && !pendingLink) {
         const view = params.get('view');
-        if (view === 'team' || view === 'brief') {
+        if (view === 'team' || view === 'brief' || view === 'risks') {
           state.view = 'team';
           renderState();
-          if (view === 'brief') knowledge.openProjectBrief();
+          if (view !== 'team') knowledge.openProjectBrief(view);
         } else if (view === 'project') openProjectPage();
         else if (view === 'search') state.view = 'search';
       }

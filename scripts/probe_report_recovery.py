@@ -151,6 +151,10 @@ def probe(exe, root):
                 held = next(row for row in team["queue"] if row["id"] == task)
                 assert held["reason"] == "blocked" and held["report_recovery"]["state"] == state
                 assert not held.get("suggested_agent") and "report" not in held["report_recovery"]
+                risks = tool("team_status", dict(P, risk_chars=6000))
+                pending = [i for i in risks["items"] if i["id"] == task and i["kind"] == "recovery"]
+                assert len(pending) == int(state == "pending")
+                assert marker not in json.dumps(risks) and report["summary"] not in risks["text"]
                 public = [row, attempt["notes"], tool("task_comments_read", card), team]
                 if state == "confirmed":
                     assert recovery["report"]["summary"] == report["summary"] and report["summary"] in context
@@ -169,6 +173,7 @@ def probe(exe, root):
             assert budget["unknown_calls"] == int(stream) and budget["pending_calls"] == 0
             assert budget["reserved_microusd"] == (100 if stream else 0)
             assert budget["blocked"] == stream
+            assert tool("team_status", dict(P, risk_chars=6000))["counts"]["budget_blocked"] == stream
             identify = ["recover-report", PROJECT, "--manager", "lead", "--id", str(task),
                         "--attempt", "1", "--event-id", "runner-1"]
             preview = cli(*identify)

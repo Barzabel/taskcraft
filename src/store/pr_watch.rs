@@ -22,11 +22,14 @@ impl PrStatus {
             || self.draft != previous.draft
             || self.review != previous.review
             || self.ci != previous.ci
-            || self
-                .head
-                .as_ref()
-                .zip(previous.head.as_ref())
-                .is_some_and(|(a, b)| a != b)
+            || self.head_changed(previous)
+    }
+
+    fn head_changed(&self, previous: &Self) -> bool {
+        self.head
+            .as_deref()
+            .zip(previous.head.as_deref())
+            .is_some_and(|(a, b)| valid_head(a) && valid_head(b) && !a.eq_ignore_ascii_case(b))
     }
 }
 
@@ -56,7 +59,108 @@ pub struct PrWatch {
     additional: Vec<PrLink>,
 }
 
+fn link_source(index: usize) -> String {
+    if index == 0 {
+        "task_get.pr_watch".to_owned()
+    } else {
+        format!("task_get.pr_watch.additional[{}]", index - 1)
+    }
+}
+
 impl PrWatch {
+    /// Only required links raise project risks. A failed refresh supersedes
+    /// the cached result. Never echo a remote error, URL or repository name.
+    pub(super) fn risks(
+        &self,
+        at: i64,
+        since: Option<i64>,
+        mut add: impl FnMut(bool, String, Option<i64>, String),
+    ) {
+        for (index, w) in self
+            .links()
+            .enumerate()
+            .filter(|(_, w)| w.relation == Relation::Required)
+        {
+            let source = link_source(index);
+            let Some(number) = pr_number(&w.url) else {
+                add(
+                    false,
+                    "Некорректная ссылка на обязательный PR".into(),
+                    None,
+                    source,
+                );
+                continue;
+            };
+            let prefix = format!("PR №{number}");
+            let last = w.checked_at.filter(|&t| t <= at);
+            let mut issues = vec![];
+            if w.error.is_some() {
+                issues.push("ошибка чтения");
+            } else {
+                if let Some(s) = &w.status {
+                    if s.state == "CLOSED" {
+                        issues.push("закрыт без слияния");
+                    }
+                    if s.ci == "FAILED" {
+                        issues.push("CI не прошёл");
+                    }
+                    if s.review == "CHANGES_REQUESTED" {
+                        issues.push("запрошены изменения");
+                    }
+                }
+                if !w.merged() && !w.status.as_ref().is_some_and(|s| s.state == "CLOSED") {
+                    if w.next_at.is_none() {
+                        issues.push("опрос остановлен без подтверждения слияния");
+                    } else if w.next_at.is_some_and(|next| next.saturating_add(60) < at) {
+                        issues.push("просрочен опрос");
+                    }
+                }
+            }
+            if !issues.is_empty() {
+                add(
+                    false,
+                    format!("{prefix} · {}", issues.join(", ")),
+                    last,
+                    source.clone(),
+                );
+            }
+            if let Some(start) = since
+                && let Some((n, c)) = w
+                    .changes
+                    .iter()
+                    .enumerate()
+                    .skip(w.baseline)
+                    .rev()
+                    .find(|(_, c)| same_pr(&w.url, &c.url) && (start..=at).contains(&c.at))
+            {
+                let reason = if c.before.state != c.after.state {
+                    match c.after.state.as_str() {
+                        "MERGED" => "слит",
+                        "CLOSED" => "закрыт без слияния",
+                        "OPEN" => "открыт",
+                        _ => "изменился статус",
+                    }
+                } else if c.after.head_changed(&c.before) {
+                    "новая ревизия"
+                } else if c.before.ci != c.after.ci {
+                    "изменился результат CI"
+                } else if c.before.review != c.after.review {
+                    "изменилось ревью"
+                } else if c.before.draft != c.after.draft {
+                    "изменился статус черновика"
+                } else {
+                    "изменился снимок"
+                };
+                add(
+                    true,
+                    format!("{prefix} · {reason}"),
+                    Some(c.at),
+                    format!("{source}.changes[{n}]"),
+                );
+            }
+        }
+    }
+
     fn links(&self) -> impl Iterator<Item = &PrLink> + Clone {
         std::iter::once(&self.primary).chain(&self.additional)
     }
@@ -96,11 +200,7 @@ impl PrWatch {
             )
         });
         for (index, link) in items.iter().take(4) {
-            let source = if *index == 0 {
-                "task_get.pr_watch".to_owned()
-            } else {
-                format!("task_get.pr_watch.additional[{}]", index - 1)
-            };
+            let source = link_source(*index);
             summary.push_str(" | ");
             summary.push_str(&link.observation(&source));
         }
@@ -881,6 +981,45 @@ mod tests {
         assert_eq!(link.baseline, 1);
         assert!(link.status.is_none());
         assert_eq!(link.changes.len(), 1);
+    }
+
+    #[test]
+    fn risk_history_requires_two_known_heads_and_limits_to_the_current_period() {
+        let (_dir, store, _) = setup();
+        let mut watch = current_watch(&store);
+        let list = |w: &PrWatch| {
+            let mut rows = Vec::new();
+            w.risks(300, Some(0), |change, label, at, source| {
+                rows.push((change, label, at, source))
+            });
+            rows
+        };
+        watch.primary.record(Ok(status("OPEN")), 100);
+        watch.primary.record(
+            Ok(PrStatus {
+                head: Some("a".repeat(40)),
+                ci: "FAILED".into(),
+                ..status("OPEN")
+            }),
+            200,
+        );
+        let facts = list(&watch);
+        assert_eq!(facts.len(), 2);
+        assert!(facts[0].1.contains("CI не прошёл"));
+        assert!(facts[1].0 && facts[1].1.contains("изменился результат CI"));
+        assert_eq!(facts[1].2, Some(200));
+        assert_eq!(facts[1].3, "task_get.pr_watch.changes[0]");
+        watch.primary.record(Err("private".into()), 250);
+        let facts = list(&watch);
+        assert!(facts[0].1.contains("ошибка чтения"));
+        assert!(!facts[0].1.contains("private") && !facts[0].1.contains("CI"));
+        watch.primary.stop();
+        watch.primary.reschedule(watch.primary.url.clone(), 1, None);
+        assert!(list(&watch).is_empty());
+        watch.primary.next_at = Some(239);
+        assert!(list(&watch)[0].1.contains("просрочен опрос"));
+        watch.primary.relation = Relation::Related;
+        assert!(list(&watch).is_empty());
     }
 
     #[test]

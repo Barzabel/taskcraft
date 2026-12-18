@@ -270,6 +270,8 @@ def signal(observer, kind=None, count=0, attempt=1):
     expected = dict(kind=kind, count=count, attempt=attempt) if kind else None
     row = queue(observer)
     assert row.get("progress_alert") == expected, (expected, row)
+    risks = observer.call_tool("team_status", dict(P, risk_chars=6000))
+    assert any(i["id"] == 1 and i["kind"] == "progress" for i in risks["items"]) == bool(expected)
     detail = observer.call_tool("team_status", dict(P, id=1))
     assert detail.get("progress_alert") == expected, detail
     assert not any("progress" in item for item in detail["checks"] + detail["attempts"])

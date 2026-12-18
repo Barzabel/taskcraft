@@ -143,6 +143,52 @@ pub(in crate::store) fn release_window(data: &TasksFile, t: &Task) -> usize {
     usize::MAX
 }
 
+/// Last observed stage or input transition. Never infer a transition from
+/// the first event of a legacy task, a renewal, or its last edit time.
+pub(in crate::store) fn last_change(
+    data: &TasksFile,
+    id: u64,
+    since: i64,
+    at: i64,
+) -> Option<(i64, String)> {
+    let events = data.work.timing.events.get(&id)?;
+    for pair in events.windows(2).rev() {
+        let (old, new) = (&pair[0], &pair[1]);
+        if !(since..=at).contains(&new.at) {
+            continue;
+        }
+        let label = if old.status != new.status {
+            format!("Этап · {} → {}", old.status.as_str(), new.status.as_str())
+        } else if old.work_type != new.work_type {
+            format!(
+                "Вид работы · {} → {}",
+                old.work_type.as_str(),
+                new.work_type.as_str()
+            )
+        } else if old.question != new.question {
+            if new.question {
+                "Появился открытый вопрос"
+            } else {
+                "Больше нет открытых вопросов"
+            }
+            .to_owned()
+        } else if old.material != new.material {
+            if new.material {
+                "Поступили материалы"
+            } else {
+                "Материалы больше не ждут решения"
+            }
+            .to_owned()
+        } else if old.blocked_by != new.blocked_by {
+            "Изменились зависимости".to_owned()
+        } else {
+            continue;
+        };
+        return Some((new.at, label));
+    }
+    None
+}
+
 pub(in crate::store) fn current_wait(data: &TasksFile, t: &Task, ts: &str) -> Option<&'static str> {
     let event = data.work.timing.events.get(&t.id)?.last()?;
     let at = timestamp(ts)?;

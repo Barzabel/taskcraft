@@ -248,8 +248,14 @@ enum AgentCmd {
         #[arg(long)]
         id: Option<u64>,
         /// Summarize recent results, ongoing work, next tasks and outstanding decisions.
-        #[arg(long, conflicts_with = "id")]
+        #[arg(long, group = "summary", conflicts_with = "id")]
         brief: bool,
+        /// Read a draft of current project risks, decisions and evidence.
+        #[arg(long, group = "summary", conflicts_with_all = ["id","timeline","critical_path"])]
+        risks: bool,
+        /// With --risks, include last observed changes since this Unix second (inclusive).
+        #[arg(long, requires = "risks")]
+        since: Option<i64>,
         /// List the last 100 observed attempts and totals across all attempts. Optional --id.
         #[arg(long, conflicts_with = "brief")]
         timeline: bool,
@@ -259,8 +265,8 @@ enum AgentCmd {
         /// Trace observed dependencies and waits for the project or --id.
         #[arg(long, conflicts_with_all = ["brief", "timeline"])]
         critical_path: bool,
-        /// Maximum characters in the project brief (500..24000, default 6000).
-        #[arg(long, requires = "brief")]
+        /// Maximum characters in the project brief or risk draft (500..24000, default 6000).
+        #[arg(long, requires = "summary")]
         max_chars: Option<usize>,
         /// Include structured counts and shown task IDs with the Markdown brief.
         #[arg(long)]
@@ -2317,6 +2323,8 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
                 project,
                 id,
                 brief,
+                risks,
+                since,
                 timeline,
                 before,
                 critical_path,
@@ -2324,14 +2332,16 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
                 json,
             } => {
                 let project = project.unwrap();
-                let view = if critical_path {
+                let view = if risks {
+                    store.team_risks(&project, max_chars.unwrap_or(6000), since)?
+                } else if critical_path {
                     store.critical_path(&project, id)?
                 } else if timeline {
                     store.team_timeline_page(&project, id, before.as_deref())?
                 } else {
                     store.team_view(&project, id, brief.then_some(max_chars.unwrap_or(6000)))?
                 };
-                if brief && !json {
+                if (brief || risks) && !json {
                     println!("{}", view["text"].as_str().expect("project brief text"));
                 } else {
                     println!("{}", serde_json::to_string_pretty(&view)?);

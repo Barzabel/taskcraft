@@ -19,6 +19,7 @@ mod presence;
 pub(in crate::store) mod progress;
 pub(crate) mod reports;
 mod resume;
+mod risks;
 mod stats;
 mod sync;
 pub(super) use checkpoint::latest_checkpoint;

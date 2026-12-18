@@ -174,14 +174,7 @@ fn summarize(data: &TasksFile, agents: &AgentsFile, ts: &str, budget: usize) -> 
             _ => {
                 let place = placement(data, agents, task, ts);
                 if let Some(alert) = progress::alert(data, task, ts, &place) {
-                    let label = match alert["kind"].as_str() {
-                        Some("repeated_checkpoint") => "Одинаковые заметки",
-                        Some("failed_calls") => "Ошибки вызовов подряд",
-                        Some("calls_without_checkpoint") => "Вызовы без новой заметки",
-                        Some("repeated_release") => "Возвраты с одной причиной",
-                        Some("repeated_check") => "Повторные отказы на той же ревизии",
-                        _ => "Повторы",
-                    };
+                    let label = progress::label(&alert);
                     attention.push(Row {
                         task,
                         label: format!(
