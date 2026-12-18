@@ -700,6 +700,49 @@ mod tests {
     }
 
     #[test]
+    fn pending_price_keeps_its_origin_when_token_totals_arrive_later() {
+        let (root, s) = setup(Some(100));
+        s.reserve("p", worker(1), 1, "lost".into(), Some(50))
+            .unwrap();
+        let path = root.path().join("p/tasks.json");
+        let load = || {
+            let data = s.load_tasks(&root.path().join("p"), "p").unwrap();
+            let [call] = data.work.assignments[&1][0].usage.as_slice() else {
+                panic!("expected one charge");
+            };
+            call.clone()
+        };
+        let settle = |receipt| s.reconcile_budget("p", 1, 1, false, "lost", receipt);
+        let budget = settle(priced(7)).unwrap();
+        assert_eq!(budget["known_microusd"], 7);
+        assert_eq!(budget["reserved_microusd"], 0);
+        let before = fs::read(&path).unwrap();
+        let charge = load();
+        assert!(charge.failed && charge.recovered_reservation());
+        assert_eq!((charge.input_tokens, charge.output_tokens), (None, None));
+        assert_eq!(settle(priced(7)).unwrap(), budget);
+        assert!(settle(pair(8, 0, 3)).is_err());
+        assert_eq!(fs::read(&path).unwrap(), before);
+
+        assert_eq!(settle(pair(7, 0, 3)).unwrap(), budget);
+        let confirmed = load();
+        assert_eq!(
+            confirmed.usage_before_reconcile,
+            charge.usage_before_reconcile
+        );
+        assert_eq!(
+            (confirmed.input_tokens, confirmed.output_tokens),
+            (Some(0), Some(3))
+        );
+        let after = fs::read(&path).unwrap();
+        assert_eq!(settle(pair(7, 0, 3)).unwrap(), budget);
+        assert_eq!(settle(priced(7)).unwrap(), budget);
+        assert!(settle(pair(7, 1, 3)).is_err());
+        assert!(settle(None).is_err());
+        assert_eq!(fs::read(&path).unwrap(), after);
+    }
+
+    #[test]
     fn pending_receipt_with_zeros_is_final_and_cannot_be_cancelled() {
         let (root, s) = setup(Some(100));
         s.reserve("p", worker(1), 1, "pending".into(), Some(10))

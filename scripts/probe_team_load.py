@@ -181,6 +181,18 @@ def matching(exe):
         assert queue(a, 1)["offerable_children"] == [child]
         act(a, "a", "offer", **grant)
         assert pickup(c, "c")["id"] == child
+
+    with team(exe) as (a, b, c, cli):
+        act(a, "a", "take", id=create(a, owner="a"))
+        child = create(a, parent=1, owner="a")
+        act(a, "a", "offer", id=1, attempt=1, children=[child], capability="rust")
+        ordinary = create(a)
+        assert pickup(b, "b")["id"] == ordinary
+        # A live claim on an ownerless card cannot consume a free helper's slot.
+        row = queue(c, ordinary)
+        assert row["reason"] == "working" and row["owner"] is None and not row["available"]
+        assert c.call_tool("agent_sync", worker("c"))["next"]["id"] == child
+        assert pickup(c, "c")["id"] == child
     print("OK matching: specialists, other names in the same session, explicit re-offer on reconnect")
 
 
@@ -314,6 +326,39 @@ def progress(exe):
         print("OK progress: checkpoint and failure thresholds, retry deduplication and explicit waiting")
 
 
+def recovered_reservations(exe):
+    with team(exe) as (a, b, c, cli):
+        cli("agent", "budget", PROJECT, "--limit-microusd", "1000")
+        act(a, "a", "take", id=create(a))
+
+        def reserve(key):
+            act(a, "a", "reserve", id=1, attempt=1, event_id=key, max_microusd=50)
+
+        def call(key, failed):
+            reserve(key)
+            act(a, "a", "usage", id=1, attempt=1, event_id=key, cost_microusd=7, failed=failed)
+
+        reserve("lost")
+        for i in range(2):
+            call(f"error-{i}", True)
+        receipt = ("agent", "budget", PROJECT, "reconcile", "--id", "1", "--attempt", "1",
+                   "--event-id", "lost", "--cost-microusd", "5")
+        cli(*receipt)
+        signal(b)
+        for i in range(3):
+            call(f"retry-{i}", True)
+            if i == 1:
+                cli(*receipt)
+                cli(*receipt, "--input-tokens", "12", "--output-tokens", "0")
+            signal(b, "failed_calls" if i == 2 else None, 3)
+        for i in range(3):
+            call(f"ok-{i}", False)
+            signal(c, "calls_without_checkpoint" if i == 2 else None, 6)
+        budget = b.call_tool("team_status", dict(P, budget=True))
+        assert budget["known_microusd"] == 61 and not budget["unresolved"]
+        print("OK recovery: a price-only receipt ends the series, later token counts preserve it")
+
+
 def artifacts(exe):
     with team(exe) as (a, b, c, cli), tempfile.TemporaryDirectory(prefix="agent-evidence-") as directory:
         repo = Path(directory)
@@ -329,12 +374,10 @@ def artifacts(exe):
         git("commit", "-qm", "fixture")
         cli("project", "bind", PROJECT, "--repo", repo, "--artifact", "output.bin")
         act(a, "a", "take", id=create(a))
-        for contents in (b"1", b"2", b"3", b"3", b"3"):
+        for i, contents in enumerate((b"1", b"2", b"3", b"3", b"3")):
             (repo / "output.bin").write_bytes(contents)
             act(a, "a", "checkpoint", id=1, attempt=1, note="Rebuilt")
-            if contents != b"3":
-                signal(b)
-        signal(b, "repeated_checkpoint", 3)
+            signal(b, "repeated_checkpoint" if i == 4 else None, 3)
         git("commit", "--allow-empty", "-qm", "next revision")
         act(a, "a", "checkpoint", id=1, attempt=1, note="Rebuilt")
         signal(b)
@@ -457,7 +500,8 @@ if __name__ == "__main__":
     parser.add_argument("--board", type=int, help="Serve a disposable board until stopped")
     args = parser.parse_args()
     exe = args.exe.resolve()
-    for scenario in (offer_race, offer_scope, matching, reconnect, offer_runner, progress, artifacts, releases, checks):
+    for scenario in (offer_race, offer_scope, matching, reconnect, offer_runner, progress,
+                     recovered_reservations, artifacts, releases, checks):
         scenario(exe)
     if args.baseline:
         compare(exe, args.baseline.resolve())

@@ -58,8 +58,19 @@ impl Usage {
         if self.cost_microusd.is_some_and(|n| n != cost) {
             return Err(conflict("cannot change a confirmed cost"));
         }
+        // A price-only receipt can close a hold with no agent event. Keep that
+        // boundary across reloads and a later receipt supplying both counters.
+        let original = OriginalUsage {
+            input_tokens: self.input_tokens,
+            output_tokens: self.output_tokens,
+            cost_microusd: self.cost_microusd,
+            pending,
+        };
         if let Some((input, output)) = receipt.tokens {
-            if self.usage_before_reconcile.is_some() {
+            let price_only = self.recovered_reservation()
+                && self.input_tokens.is_none()
+                && self.output_tokens.is_none();
+            if self.usage_before_reconcile.is_some() && !price_only {
                 if self.input_tokens != Some(input) || self.output_tokens != Some(output) {
                     return Err(conflict("cannot change confirmed token counts"));
                 }
@@ -70,16 +81,13 @@ impl Usage {
                     return Err(conflict("receipt conflicts with recorded token counts"));
                 }
             }
-            self.usage_before_reconcile = Some(OriginalUsage {
-                input_tokens: self.input_tokens,
-                output_tokens: self.output_tokens,
-                cost_microusd: self.cost_microusd,
-                pending,
-            });
+            self.usage_before_reconcile.get_or_insert(original);
             self.input_tokens = Some(input);
             self.output_tokens = Some(output);
         } else if self.cost_microusd.is_some() {
             return Ok(false);
+        } else if pending {
+            self.usage_before_reconcile = Some(original);
         }
         self.cost_microusd = Some(cost);
         Ok(true)
