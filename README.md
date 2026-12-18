@@ -59,6 +59,8 @@ Use the same binary version for every writer sharing a data directory. Older bin
 
 When a job spans several people or restarts, keep the evidence on the task. The [board](docs/board-shift.md) shows the latest work, outstanding questions and review material. Upgrade all writers together before using new fields on shared storage.
 
+The [one-hour and three-hour trials](docs/long-shift.md) show what survived a restart, how many requests reached the provider and which costs are still unknown.
+
 | Goal | CLI | MCP |
 |---|---|---|
 | [Save the next step once](docs/structured-checkpoints.md) | `agent work … checkpoint --next … --client-checkpoint-id …` | `agent_work` with `operation=checkpoint` |

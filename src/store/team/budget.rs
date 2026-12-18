@@ -995,6 +995,63 @@ mod tests {
     }
 
     #[test]
+    fn a_filtered_or_deleted_task_is_still_charged_to_the_project_budget() {
+        let (root, s) = setup(Some(100));
+        s.reserve("p", worker(1), 1, "x".into(), Some(20)).unwrap();
+        s.usage("p", worker(1), 1, event("x", Some(20))).unwrap();
+        s.task_workflow(
+            "p",
+            2,
+            WorkflowAction::Start {
+                expected: "ok".into(),
+            },
+        )
+        .unwrap();
+        s.task_claim_with_session("p", 2, "dev", false, None, Some("private"))
+            .unwrap();
+        // Same event ID as task 1. Only task 2 is waiting for a receipt.
+        s.reserve("p", worker(1), 2, "x".into(), Some(80)).unwrap();
+        let first = s.team_timeline("p", Some(1)).unwrap();
+        assert_eq!(first["totals"]["pending_calls"], 0);
+        assert_eq!(first["totals"]["fully_reported"]["cost_microusd"], 20);
+        assert_eq!(
+            s.team_timeline("p", Some(2)).unwrap()["totals"]["pending_calls"],
+            1
+        );
+        let both = s.team_stats("p").unwrap();
+        assert_eq!(both["totals"]["pending_calls"], 1);
+        assert!(both["totals"]["fully_reported"]["cost_microusd"].is_null());
+
+        s.task_update("p", 2, None, None, None, Some("deleted"), None, None, None)
+            .unwrap();
+        let s = Store::new(root.path());
+        assert!(matches!(
+            s.team_timeline("p", Some(2)),
+            Err(StoreError::TaskNotFound(2, _))
+        ));
+        let visible = s.team_stats("p").unwrap();
+        assert_eq!(visible["totals"]["pending_calls"], 0);
+        assert_eq!(visible["budget"]["pending_calls"], 1);
+        assert_eq!(visible["budget"]["reserved_microusd"], 80);
+        assert_eq!(visible["budget"]["remaining_microusd"], 0);
+        assert!(
+            s.reserve("p", worker(1), 1, "next".into(), Some(1))
+                .is_err()
+        );
+        for _ in 0..2 {
+            let resolved = s
+                .reconcile_budget("p", 2, 1, true, "x", priced(12))
+                .unwrap();
+            assert_eq!(resolved["pending_calls"], 0);
+            assert_eq!(resolved["known_microusd"], 32);
+            assert_eq!(resolved["remaining_microusd"], 68);
+        }
+        assert_eq!(s.team_stats("p").unwrap()["totals"]["cost_microusd"], 20);
+        s.reserve("p", worker(1), 1, "next".into(), Some(68))
+            .unwrap();
+    }
+
+    #[test]
     fn pending_second_call_is_not_a_complete_cost_or_token_total() {
         let (_root, s) = setup(Some(100));
         s.reserve("p", worker(1), 1, "a".into(), Some(30)).unwrap();

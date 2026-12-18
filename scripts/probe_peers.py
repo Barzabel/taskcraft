@@ -13,6 +13,59 @@ from probe_mcp import DEFAULT_EXE
 from probe_runner import denied
 
 
+def restart_after_answer(exe, data, cli, peer):
+    """The typed answer is durable but the worker never marks the step done."""
+    cli("agent", "register", PROJECT, "--agent-id", "calc", "--role", "developer",
+        "--session-id", "s-calc", "--lease-ttl", "900")
+    task = create(peer, "Restart after answering")["id"]
+    card = dict(P, id=task)
+    question = dict(card, author="peer", role="developer", session="s-peer", recipient="calc",
+                    client_message_id="rounding", text="Round halves up", exchange="request")
+    with connected(exe, data) as calc:
+        calc.call_tool("agent_work", work("calc", "take", id=task))
+        request = peer.call_tool("task_comment_add", question)
+        ack = dict(task_id=task, comment_id=request["id"])
+        calc.call_tool("agent_inbox", dict(worker("calc"), ack=[ack]))
+        note = work("calc", "checkpoint", id=task, attempt=1, note="Rounding",
+                    client_checkpoint_id="started", done=question["text"],
+                    remaining="Check negative halves", next="Compare reply with the original request")
+        calc.call_tool("agent_work", note)
+        answer = dict(card, author="calc", role="developer", session="s-calc", recipient="peer",
+                      exchange="answer", reply_to=request["id"], client_message_id="example", text="0.5 -> 1")
+        calc.call_tool("task_comment_add", answer)  # Discard the receipt. No second checkpoint.
+        calc.proc.kill()
+        calc.proc.wait(timeout=5)
+
+    history = peer.call_tool("task_comments_read", card)["comments"]
+    assert len(history) == 2 and history[-1]["reply_to"] == request["id"]
+    # Expire only this registration in the disposable fixture. A live registration
+    # would keep the same session across resume, even though the attempt changes.
+    registry = data / PROJECT / "agents.json"
+    saved = json.loads(registry.read_bytes())
+    actor = next(a for a in saved["agents"] if a["agent_id"] == "calc")
+    actor["registration_expires_at"] = "2001-01-01T00:00:00Z"
+    registry.write_text(json.dumps(saved), encoding="utf8")
+    resumed = json.loads(cli("agent", "resume", PROJECT, "--agent", "calc", "--apply",
+                             "--id", str(task), "--attempt", "1"))
+    assert resumed["attempt"] == 2
+    for value in (question["text"], note["action"]["remaining"], note["action"]["next"]):
+        assert value in resumed["context"]["text"]
+    with connected(exe, data) as restarted:
+        denied(restarted, "agent_work", note)
+        denied(restarted, "task_comment_add", answer)
+        assert peer.call_tool("task_comment_add", question) == request
+        cli("task", "comment", "add", PROJECT, str(task), "--author", "calc", "--role", "developer",
+            "--local", "--recipient", "peer", "--exchange", "answer", "--reply-to", str(request["id"]),
+            "--client-message-id", answer["client_message_id"], "--text", answer["text"])
+        assert restarted.call_tool("task_comments_read", card)["comments"] == history
+        inbox = json.loads(cli("agent", "inbox", PROJECT, "--agent", "calc", "--local"))
+        assert inbox["unread"] == 0 and "requests" not in inbox
+        attempts = restarted.call_tool("team_status", card)["attempts"]
+        assert len(attempts) == 2
+        assert {a["attempt"]: a["notes"] for a in attempts} == {1: ["Rounding"], 2: []}
+    print("OK  reply survived crash before next checkpoint, one answer, unfinished check, old session fenced")
+
+
 def probe(exe, root):
     data = root / "data"
     data.mkdir()
@@ -105,6 +158,7 @@ def probe(exe, root):
         cli(*cmd, "--exchange", "withdraw", "--reply-to", str(item["comment_id"]), "--client-message-id", "undo")
         assert "requests" not in dev.call_tool(inbox, worker("dev"))
         assert b"s-peer" not in (data / PROJECT / "comments" / "1.json").read_bytes()
+        restart_after_answer(exe, data, cli, peer)
         print("Peer requests passed: two active workers, restart, retry, ACK, fencing, "
               "concurrent close and local CLI. No coordinator messages.")
 
