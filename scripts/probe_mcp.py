@@ -93,8 +93,8 @@ class ProbeError(Exception):
 class McpStdioClient:
     """Newline-delimited JSON-RPC over stdio; thread-safe request demux."""
 
-    def __init__(self, exe: str, data_dir: str | None, cwd: str | None = None, *, mcp_args=()):
-        env = dict(os.environ)
+    def __init__(self, exe: str, data_dir: str | None, cwd: str | None = None, *, mcp_args=(), env=None):
+        env = dict(os.environ if env is None else env)
         if data_dir is None:
             if not cwd:
                 raise ValueError("Implicit data discovery requires a disposable working directory")

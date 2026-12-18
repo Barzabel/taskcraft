@@ -2853,11 +2853,28 @@ mod tests {
     use super::*;
     use store::{Priority, Status, Task};
 
+    // Test commands run in parallel. Disable inherited options on this parser
+    // only, keeping explicit flags and the production parser unchanged.
+    fn test_command() -> clap::Command {
+        use clap::CommandFactory;
+        Cli::command().mut_args(|arg| arg.env(None))
+    }
+
+    fn parse_test_cli<I, T>(args: I) -> Result<Cli, clap::Error>
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<std::ffi::OsString> + Clone,
+    {
+        use clap::FromArgMatches;
+        let mut matches = test_command().try_get_matches_from(args)?;
+        Cli::from_arg_matches_mut(&mut matches)
+    }
+
     #[test]
     fn budget_reconcile_requires_a_complete_priced_token_pair() {
         let parse = |suffix: &str| {
             let args = "taskcraft-cli agent budget p reconcile --id 1 --attempt 1 --event-id a";
-            Cli::try_parse_from(args.split_whitespace().chain(suffix.split_whitespace()))
+            parse_test_cli(args.split_whitespace().chain(suffix.split_whitespace()))
         };
         for valid in [
             "--not-started",
@@ -2928,8 +2945,7 @@ mod tests {
 
     #[test]
     fn cli_help_has_no_human_accepted_flag() {
-        use clap::CommandFactory;
-        let mut cmd = Cli::command();
+        let mut cmd = test_command();
         let mut texts = vec![cmd.render_help().to_string()];
         if let Some(task) = cmd.find_subcommand_mut("task") {
             texts.push(task.render_help().to_string());
@@ -2947,8 +2963,7 @@ mod tests {
 
     #[test]
     fn cli_texts_have_no_read_only_wording() {
-        use clap::CommandFactory;
-        let mut cmd = Cli::command();
+        let mut cmd = test_command();
         let mut texts = vec![cmd.render_help().to_string()];
         for sub in ["ui", "task", "project", "journal", "mcp", "agent", "model"] {
             if let Some(sc) = cmd.find_subcommand_mut(sub) {
@@ -2979,7 +2994,7 @@ mod tests {
             "2",
         ];
         let parse = |args: &[&str]| {
-            Cli::try_parse_from(
+            parse_test_cli(
                 ["taskcraft-cli", "mcp"]
                     .into_iter()
                     .chain(args.iter().copied()),
@@ -3001,7 +3016,7 @@ mod tests {
 
     #[test]
     fn cli_parses_model_subcommands() {
-        let cli = Cli::try_parse_from([
+        let cli = parse_test_cli([
             "taskcraft-cli",
             "--model-config",
             "cfg.json",
@@ -3025,7 +3040,7 @@ mod tests {
             _ => panic!("expected model resolve"),
         }
 
-        let cli = Cli::try_parse_from(["taskcraft-cli", "model", "check"]).unwrap();
+        let cli = parse_test_cli(["taskcraft-cli", "model", "check"]).unwrap();
         assert!(matches!(
             cli.command,
             Command::Model {
@@ -3035,7 +3050,7 @@ mod tests {
     }
 
     fn normalized_project_operand(args: &[&str]) -> (Option<String>, Option<String>) {
-        let mut cli = Cli::try_parse_from(args.iter()).unwrap();
+        let mut cli = parse_test_cli(args.iter()).unwrap();
         normalize_omitted_project_args(&mut cli.command).unwrap();
         match &cli.command {
             Command::Task { cmd } => match cmd {
@@ -3267,7 +3282,7 @@ mod tests {
             &["taskcraft-cli", "journal", "append"][..],
         ] {
             assert!(
-                Cli::try_parse_from(args).is_err(),
+                parse_test_cli(args).is_err(),
                 "missing operand accepted: {args:?}"
             );
         }
@@ -3311,11 +3326,7 @@ mod tests {
         let other = data.join("repo/tasks.json");
         let unchanged = std::fs::read(&other).unwrap();
         let update = |subject| {
-            let mut cli =
-                Cli::try_parse_from(["taskcraft-cli", "task", "update", "1", "--subject", subject])
-                    .unwrap();
-            cli.data_dir = None;
-            cli
+            parse_test_cli(["taskcraft-cli", "task", "update", "1", "--subject", subject]).unwrap()
         };
         for (cwd, subject) in [(&root, "root"), (&nested, "nested")] {
             run_with_cwd(update(subject), cwd).await.unwrap();
@@ -3354,7 +3365,7 @@ mod tests {
             assert!(store.project_create("unexpected").is_err());
             assert!(!data.join("unexpected").exists());
             let mut cli =
-                Cli::try_parse_from(["taskcraft-cli", "project", "primary", "--clear"]).unwrap();
+                parse_test_cli(["taskcraft-cli", "project", "primary", "--clear"]).unwrap();
             cli.data_dir = Some(data.clone());
             run_with_cwd(cli, temp.path()).await.unwrap();
             assert!(!settings.exists());
@@ -3367,8 +3378,7 @@ mod tests {
     }
 
     fn implicit_root(cwd: &Path, args: &[&str]) -> anyhow::Result<PathBuf> {
-        let mut cli =
-            Cli::try_parse_from(std::iter::once("taskcraft-cli").chain(args.iter().copied()))?;
+        let mut cli = parse_test_cli(std::iter::once("taskcraft-cli").chain(args.iter().copied()))?;
         let mut root = cwd.join("data");
         resolve_command_project(&mut cli.command, &mut root, false, cwd)?;
         Ok(root)
@@ -3401,11 +3411,7 @@ mod tests {
             assert_eq!(implicit_root(&cwd, args).unwrap(), root, "{args:?}");
         }
         let command = |args: &[&str]| {
-            let mut cli =
-                Cli::try_parse_from(std::iter::once("taskcraft-cli").chain(args.iter().copied()))
-                    .unwrap();
-            cli.data_dir = None;
-            cli
+            parse_test_cli(std::iter::once("taskcraft-cli").chain(args.iter().copied())).unwrap()
         };
         run_with_cwd(command(&["task", "create", "first"]), &cwd)
             .await
@@ -3641,19 +3647,19 @@ mod tests {
         store.project_create("other").unwrap();
 
         run_with_cwd(
-            Cli::try_parse_from(["taskcraft-cli", "task", "create", "other", "explicit"]).unwrap(),
+            parse_test_cli(["taskcraft-cli", "task", "create", "other", "explicit"]).unwrap(),
             &root,
         )
         .await
         .unwrap();
         run_with_cwd(
-            Cli::try_parse_from(["taskcraft-cli", "task", "create", "root task"]).unwrap(),
+            parse_test_cli(["taskcraft-cli", "task", "create", "root task"]).unwrap(),
             &root,
         )
         .await
         .unwrap();
         run_with_cwd(
-            Cli::try_parse_from(["taskcraft-cli", "task", "create", "nested task"]).unwrap(),
+            parse_test_cli(["taskcraft-cli", "task", "create", "nested task"]).unwrap(),
             &nested,
         )
         .await
@@ -3673,7 +3679,7 @@ mod tests {
         assert_eq!(subjects("repo"), ["nested task", "root task"]);
 
         let err = run_with_cwd(
-            Cli::try_parse_from(["taskcraft-cli", "task", "get", "999"]).unwrap(),
+            parse_test_cli(["taskcraft-cli", "task", "get", "999"]).unwrap(),
             &nested,
         )
         .await
@@ -3681,7 +3687,7 @@ mod tests {
         assert_eq!(err.to_string(), "task not found: #999 in project 'repo'");
 
         let err = run_with_cwd(
-            Cli::try_parse_from(["taskcraft-cli", "task", "list", "ghost"]).unwrap(),
+            parse_test_cli(["taskcraft-cli", "task", "list", "ghost"]).unwrap(),
             &root,
         )
         .await
@@ -3712,7 +3718,7 @@ mod tests {
             // parser then rejects it, exactly like the other invalid rules.
             let arg = format!("--repeat={bad}");
             let err = run_with_cwd(
-                Cli::try_parse_from([
+                parse_test_cli([
                     "taskcraft-cli",
                     "task",
                     "create",
@@ -3738,7 +3744,7 @@ mod tests {
         }
         // a bad anchor is the same class of error and must not create the task either
         let err = run_with_cwd(
-            Cli::try_parse_from([
+            parse_test_cli([
                 "taskcraft-cli",
                 "task",
                 "create",
@@ -3759,7 +3765,7 @@ mod tests {
 
         // an anchor WITHOUT --repeat is refused before any create as well
         let err = run_with_cwd(
-            Cli::try_parse_from([
+            parse_test_cli([
                 "taskcraft-cli",
                 "task",
                 "create",
@@ -3786,7 +3792,7 @@ mod tests {
 
         // the valid case still creates exactly one persistent task
         run_with_cwd(
-            Cli::try_parse_from([
+            parse_test_cli([
                 "taskcraft-cli",
                 "task",
                 "create",
@@ -3811,7 +3817,7 @@ mod tests {
         let outside = temp.path().join("outside");
         std::fs::create_dir_all(&outside).unwrap();
         let err = run_with_cwd(
-            Cli::try_parse_from(["taskcraft-cli", "task", "list"]).unwrap(),
+            parse_test_cli(["taskcraft-cli", "task", "list"]).unwrap(),
             &outside,
         )
         .await
@@ -3823,7 +3829,7 @@ mod tests {
         store.project_create("alpha").unwrap();
         store.project_create("beta").unwrap();
         let err = run_with_cwd(
-            Cli::try_parse_from([
+            parse_test_cli([
                 "taskcraft-cli",
                 "--data-dir",
                 data.to_str().unwrap(),
@@ -3850,22 +3856,26 @@ mod tests {
         if std::env::var_os("TASKCRAFT_TEST_ENV_CHILD").is_none() {
             return;
         }
-        let cwd = PathBuf::from(std::env::var_os("TASKCRAFT_TEST_CWD").unwrap());
-        let data = PathBuf::from(std::env::var_os("TASKCRAFT_DATA_DIR").unwrap());
+        // This is the one test of real env resolution. Only accept the known
+        // relative path, then resolve it against a fresh child-owned directory.
         let cli = Cli::try_parse_from(["taskcraft-cli", "task", "create", "from env"]).unwrap();
-        assert_eq!(cli.data_dir.as_ref(), Some(&data));
-        run_with_cwd(cli, &cwd).await.unwrap();
-    }
-
-    #[test]
-    fn cli_e2e_uses_taskcraft_data_dir() {
+        assert_eq!(cli.data_dir.as_deref(), Some(Path::new("custom-data")));
+        assert!(cli.project_docs.is_none() && cli.model_config.is_none());
         let temp = tempfile::TempDir::new().unwrap();
         let root = temp.path().join("repo");
         let data = root.join("custom-data");
         std::fs::create_dir_all(&root).unwrap();
         let store = Store::new(&data);
         store.project_create("repo").unwrap();
+        run_with_cwd(cli, &root).await.unwrap();
+        let tasks = store.task_list("repo", None, None, None).unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].task.subject, "from env");
+        assert!(!root.join("data").exists());
+    }
 
+    #[test]
+    fn cli_e2e_uses_taskcraft_data_dir() {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "tests::cli_e2e_taskcraft_data_dir_child",
@@ -3873,8 +3883,9 @@ mod tests {
                 "--nocapture",
             ])
             .env("TASKCRAFT_TEST_ENV_CHILD", "1")
-            .env("TASKCRAFT_TEST_CWD", &root)
-            .env("TASKCRAFT_DATA_DIR", &data)
+            .env("TASKCRAFT_DATA_DIR", "custom-data")
+            .env_remove("TASKCRAFT_PROJECT_DOCS")
+            .env_remove("TASKCRAFT_MODELS")
             .output()
             .unwrap();
         assert!(
@@ -3883,10 +3894,52 @@ mod tests {
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
-        let tasks = store.task_list("repo", None, None, None).unwrap();
-        assert_eq!(tasks.len(), 1);
-        assert_eq!(tasks[0].task.subject, "from env");
-        assert!(!root.join("data").exists());
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+    }
+
+    #[test]
+    fn cli_tests_leave_inherited_projects_untouched() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let data = temp.path().join("parent");
+        let local = temp.path().join("local");
+        let store = Store::new(&data);
+        store
+            .create_project_with_policy("repo", false, true)
+            .unwrap();
+        store
+            .create_project_with_policy("other", true, false)
+            .unwrap();
+        let before = ["repo", "other"].map(|project| {
+            store
+                .task_create(project, "control", "", None, None, None, None)
+                .unwrap();
+            let file = data.join(project).join("tasks.json");
+            let bytes = std::fs::read(&file).unwrap();
+            (file, bytes)
+        });
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::cli_e2e_explicit_root_and_nested_project_detection",
+                "tests::cli_create_with_invalid_repeat_creates_nothing",
+                "tests::cli_e2e_missing_and_ambiguous_detection_fail_clearly",
+            ])
+            .env("TASKCRAFT_DATA_DIR", &data)
+            .env("TASKCRAFT_LOCAL_DIR", &local)
+            .env_remove("TASKCRAFT_PROJECT_DOCS")
+            .env_remove("TASKCRAFT_MODELS")
+            .output()
+            .unwrap();
+        for (path, bytes) in before {
+            assert_eq!(std::fs::read(path).unwrap(), bytes);
+        }
+        assert!(!local.exists());
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("3 passed"),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     #[tokio::test]
@@ -3905,7 +3958,7 @@ mod tests {
                 "agent",
             ];
             full.extend_from_slice(args);
-            Cli::try_parse_from(full).unwrap()
+            parse_test_cli(full).unwrap()
         };
 
         run_with_cwd(
@@ -3998,7 +4051,7 @@ mod tests {
         let cli = |args: &[&str]| {
             let mut full = vec!["taskcraft-cli", "--data-dir", data.to_str().unwrap()];
             full.extend_from_slice(args);
-            Cli::try_parse_from(full).unwrap()
+            parse_test_cli(full).unwrap()
         };
         run_with_cwd(
             cli(&[

@@ -1,6 +1,7 @@
 """Two independent stdio clients, one project, no provider accounts or live data."""
 import argparse
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -8,15 +9,32 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Barrier
 
-from probe_mcp import DEFAULT_EXE, McpStdioClient
+if __package__:
+    from .probe_mcp import DEFAULT_EXE, McpStdioClient
+else:
+    from probe_mcp import DEFAULT_EXE, McpStdioClient
+
+
+def fixture_env(root):
+    """Keep registrations, user settings and child processes inside the disposable fixture."""
+    data = Path(root).resolve()
+    home = data / ".probe-home"
+    home.mkdir(parents=True, exist_ok=True)
+    env = {key: os.environ[key] for key in ("SystemRoot", "SYSTEMROOT", "PATH") if key in os.environ}
+    env.update(TASKCRAFT_DATA_DIR=str(data), TASKCRAFT_LOCAL_DIR=str(home / "local"),
+               HOME=str(home), USERPROFILE=str(home), TEMP=str(home), TMP=str(home), TMPDIR=str(home))
+    return env
 
 
 def recovery_fixture(exe, root):
     """Prepare a fresh, isolated board before starting the server."""
     project = "recovery-probe"
+    exe, root = Path(exe).resolve(), Path(root).resolve()
+    # Explicit session IDs still cause the CLI to remember local registrations.
+    env = fixture_env(root)
 
     def cli(*args):
-        subprocess.check_output([exe, "--data-dir", root, *args])
+        subprocess.check_output([exe, "--data-dir", root, *args], env=env, cwd=root)
 
     cli("project", "create", project)
     for who, role in [("old", "analyst"), ("next", "analyst"), ("dev", "developer")]:
@@ -46,11 +64,14 @@ def recovery_fixture(exe, root):
 
 
 def probe(exe, root):
+    exe, root = str(Path(exe).resolve()), str(Path(root).resolve())
+    env = fixture_env(root)
+
     def cli(*args):
-        return subprocess.check_output([exe, "--data-dir", root, *args]).decode("utf-8")
+        return subprocess.check_output([exe, "--data-dir", root, *args], env=env, cwd=root).decode("utf-8")
 
     def connect():
-        client = McpStdioClient(exe, root)
+        client = McpStdioClient(exe, root, cwd=root, env=env)
         client.request("initialize", {
             "protocolVersion": "2025-06-18", "capabilities": {},
             "clientInfo": {"name": "taskcraft-team-probe", "version": "1"},
@@ -185,7 +206,7 @@ def probe(exe, root):
             exe, "--data-dir", root, "task", "run-check", "--project", "lab", "2",
             "--agent", "worker-1", "--session", "s-1", "--attempt", "2", "--revision", "rev",
             "--", sys.executable, "-c", "import pathlib,sys; pathlib.Path(sys.argv[1]).touch()", str(marker)
-        ], capture_output=True)
+        ], capture_output=True, env=env, cwd=root)
         assert rejected.returncode and b"no verified workflow" in rejected.stderr, rejected.stderr
         assert not marker.exists() and (Path(root) / "lab/tasks.json").read_bytes() == before
         clients[1].call_tool("agent_work", work(1, "finish", id=2, attempt=2, result="Checked manually"))
@@ -201,7 +222,7 @@ def probe(exe, root):
         self_check = subprocess.run([
             exe, "--data-dir", root, "task", "claim", "lab", "4",
             "--agent", "worker-0", "--session-id", "s-0"
-        ], capture_output=True)
+        ], capture_output=True, env=env, cwd=root)
         assert self_check.returncode and b"independent tester" in self_check.stderr, self_check.stderr
         cli("task", "claim", "lab", "4", "--agent", "worker-1", "--session-id", "s-1")
         second.call_tool("agent_work", work(1, "usage", id=4, attempt=2, event_id="qa", model="critic"))
@@ -222,12 +243,12 @@ def probe(exe, root):
             client.close_and_check_exit()
 
 
-if __name__ == "__main__":
+def main(argv=None):
     parser = argparse.ArgumentParser()
-    parser.add_argument("--exe", default=DEFAULT_EXE)
+    parser.add_argument("--exe", default=os.getenv("TASKCRAFT_TEST_EXE", DEFAULT_EXE))
     parser.add_argument("--recovery-board", type=int, metavar="PORT",
                         help="Serve a temporary project for probe_recovery_board.js")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     with tempfile.TemporaryDirectory(prefix="taskcraft-team-") as directory:
         exe = str(Path(args.exe).resolve())
         if args.recovery_board is None:
@@ -235,6 +256,11 @@ if __name__ == "__main__":
         else:
             recovery_fixture(exe, directory)
             try:
-                subprocess.run([exe, "--data-dir", directory, "ui", "--port", str(args.recovery_board)], check=True)
+                subprocess.run([exe, "--data-dir", directory, "ui", "--port", str(args.recovery_board)],
+                               check=True, env=fixture_env(directory), cwd=directory)
             except KeyboardInterrupt:
                 pass  # The board also receives Ctrl+C. Clean up the temporary project.
+
+
+if __name__ == "__main__":
+    main()
