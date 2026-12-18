@@ -93,9 +93,14 @@ class ProbeError(Exception):
 class McpStdioClient:
     """Newline-delimited JSON-RPC over stdio; thread-safe request demux."""
 
-    def __init__(self, exe: str, data_dir: str, cwd: str | None = None, *, mcp_args=()):
+    def __init__(self, exe: str, data_dir: str | None, cwd: str | None = None, *, mcp_args=()):
         env = dict(os.environ)
-        env["TASKCRAFT_DATA_DIR"] = data_dir  # probe owns the data dir
+        if data_dir is None:
+            if not cwd:
+                raise ValueError("Implicit data discovery requires a disposable working directory")
+            env.pop("TASKCRAFT_DATA_DIR", None)
+        else:
+            env["TASKCRAFT_DATA_DIR"] = data_dir  # probe owns the data dir
         self.proc = subprocess.Popen(
             [exe, "mcp", *mcp_args],
             stdin=subprocess.PIPE,

@@ -702,15 +702,13 @@ window.TaskCraftTeam = function ({
     return details;
   }
 
+  function canPublish(t) {
+    return !t.workflow && !t.claimed_by && !t.activity?.recovery &&
+      ['backlog', 'refinement', 'pending'].includes(t.status) && t.work_type !== 'acceptance';
+  }
   function publish(t) {
     if (t.activity?.recovery) return recoverTask(t, state.project, t.activity.recovery);
-    if (
-      t.workflow ||
-      t.claimed_by ||
-      !['backlog', 'refinement', 'pending'].includes(t.status) ||
-      t.work_type === 'acceptance'
-    )
-      return null;
+    if (!canPublish(t)) return null;
     const project = state.project;
     const select = h(
       'select',
@@ -737,10 +735,10 @@ window.TaskCraftTeam = function ({
       'form',
       {},
       h('label', {}, 'Тип работы', select),
-      h('label', {}, 'Исполнитель', owner),
+      h('label', {}, 'Агент', owner),
       directory,
       h('p', {
-        text: 'Оставьте исполнителя пустым, чтобы задачу мог взять любой агент нужной роли. Запуск агента выполняется отдельно.',
+        text: 'Для исследования выберите «Аналитика». Если оставить имя пустым, задачу сможет взять любой агент подходящей роли. Запуск агента выполняется отдельно.',
       }),
       send,
       error,
@@ -1053,5 +1051,5 @@ window.TaskCraftTeam = function ({
     openTeam();
     refresh();
   };
-  return { refresh, reset, publish, history, reports, evidence, progressLabel };
+  return { refresh, reset, canPublish, publish, history, reports, evidence, progressLabel };
 };

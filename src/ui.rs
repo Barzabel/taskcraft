@@ -4,6 +4,9 @@
 //! JSON read endpoints per docs/storage-and-tools-spec.md §4/§17 and human write routes:
 //!   GET  /api/projects                         -> [{"name","created_at","task_count"}]
 //!   POST /api/projects                         -> create {name} through Store::project_create
+//!   GET/POST /api/workspace                    -> read catalog or change primary with expected
+//!   POST /api/jira?project=<n>                 -> preview or confirm an offline import
+//!   POST /api/tasks/{id}/personal?project=<n>  -> take, finish, reopen ordinary work
 //!   GET  /api/project?project=<name>           -> editable metadata + ABOUT.md
 //!   POST /api/project/edit?project=<name>      -> human edit {author, description?, links?, about?}
 //!   GET  /api/tasks?project=<name>             -> {"project","tasks":[Task]} (deleted hidden)
@@ -26,7 +29,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 
-use crate::store::{Status, Store, StoreError, TaskView};
+use crate::store::{Store, StoreError, TaskView};
 
 pub const DEFAULT_PORT: u16 = 7878;
 /// Console hint printed on start (§8.1: «read-only» is misleading since v0.4).
@@ -156,6 +159,18 @@ where
         })
         .transpose()?;
     if let Some(len) = content_length {
+        // JSON can encode one input byte in six characters. Never wait for an
+        // oversized upload or announce Continue for a body we will reject.
+        if path == "/api/jira" && len > 6 * crate::store::jira::MAX_TEXT_BYTES + 65536 {
+            writer
+                .write_all(&json_response(
+                    413,
+                    &error_body("Импортируйте до 2 МиБ текста за раз."),
+                ))
+                .await?;
+            writer.flush().await?;
+            anyhow::bail!("Jira request body too large");
+        }
         // curl sends Expect: 100-continue for bodies >1 KB: answer it before
         // (possibly waiting for) the body so the client never stalls.
         if headers
@@ -228,6 +243,7 @@ fn json_response(status: u16, body: &[u8]) -> Vec<u8> {
         404 => "Not Found",
         405 => "Method Not Allowed",
         409 => "Conflict",
+        413 => "Content Too Large",
         415 => "Unsupported Media Type",
         _ => "Internal Server Error",
     };
@@ -278,6 +294,19 @@ fn method_not_allowed_response(allow: &str, msg: &str) -> Vec<u8> {
 #[serde(deny_unknown_fields)]
 struct ProjectCreatePayload {
     name: String,
+    #[serde(default)]
+    first: bool,
+    #[serde(default)]
+    separate: bool,
+    #[serde(default)]
+    primary: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PrimaryPayload {
+    primary: String,
+    expected: String,
 }
 
 /// Strict v0.4 write payloads (§11): unknown keys are rejected by serde.
@@ -286,6 +315,8 @@ struct ProjectCreatePayload {
 struct CreatePayload {
     project: String,
     subject: String,
+    #[serde(default)]
+    parent: Option<u64>,
     #[serde(default)]
     description: Option<String>,
     #[serde(default)]
@@ -302,6 +333,7 @@ struct TransferPayload {
 #[serde(deny_unknown_fields)]
 struct AcceptPayload {
     accepted: bool,
+    expected: Option<crate::store::personal::Completion>,
 }
 
 #[derive(Deserialize)]
@@ -387,6 +419,9 @@ enum WriteRoute<'a> {
     Sources(&'a str),
     Create,
     ProjectCreate,
+    Primary,
+    Jira,
+    Personal(&'a str),
     ProjectEdit,
     Workflow(&'a str),
     Transfer(&'a str),
@@ -411,6 +446,12 @@ fn write_route_for(path: &str) -> Option<WriteRoute<'_>> {
     if path == "/api/projects" {
         return Some(WriteRoute::ProjectCreate);
     }
+    if path == "/api/workspace" {
+        return Some(WriteRoute::Primary);
+    }
+    if path == "/api/jira" {
+        return Some(WriteRoute::Jira);
+    }
     if path == "/api/project/edit" {
         return Some(WriteRoute::ProjectEdit);
     }
@@ -428,6 +469,7 @@ fn write_route_for(path: &str) -> Option<WriteRoute<'_>> {
             "sources" => Some(WriteRoute::Sources(id)),
             "workflow" => Some(WriteRoute::Workflow(id)),
             "transfer" => Some(WriteRoute::Transfer(id)),
+            "personal" => Some(WriteRoute::Personal(id)),
             "accept" => Some(WriteRoute::Accept(id)),
             "status" => Some(WriteRoute::Status(id)),
             "edit" => Some(WriteRoute::Edit(id)),
@@ -505,10 +547,34 @@ fn handle_project_create(req: &Request, store: &Store) -> Vec<u8> {
         Ok(p) => p,
         Err(e) => return json_response(400, &error_body(&e.to_string())),
     };
-    match store.project_create(&payload.name) {
+    let result = if payload.first {
+        if payload.separate {
+            return json_response(
+                400,
+                &error_body("Нельзя одновременно создать первый и отдельный проект."),
+            );
+        }
+        store.create_first_project(&payload.name, payload.primary)
+    } else {
+        store.create_project_with_policy(&payload.name, payload.separate, payload.primary)
+    };
+    project_create_response(result)
+}
+
+fn project_create_response(result: Result<crate::store::ProjectMeta, StoreError>) -> Vec<u8> {
+    match result {
         Ok(project) => json_response(
             201,
             &serde_json::to_vec(&project).expect("serialize created project"),
+        ),
+        Err(StoreError::ProjectCreatedWithoutPrimary { project, .. }) => json_response(
+            201,
+            &serde_json::to_vec(&serde_json::json!({
+                "name": project.name,
+                "created_at": project.created_at,
+                "primary_warning": "not_set",
+            }))
+            .expect("serialize created project with warning"),
         ),
         Err(e) => {
             let status = match e {
@@ -521,13 +587,38 @@ fn handle_project_create(req: &Request, store: &Store) -> Vec<u8> {
     }
 }
 
+fn handle_primary(req: &Request, store: &Store) -> Vec<u8> {
+    let payload: PrimaryPayload = match serde_json::from_slice(&req.body) {
+        Ok(p) => p,
+        Err(e) => return json_response(400, &error_body(&e.to_string())),
+    };
+    match store.set_primary_project(&payload.primary, &payload.expected) {
+        Ok(()) => json_response(200, br#"{"ok":true}"#),
+        Err(e) => json_response(error_status(&e), &error_body(&e.to_string())),
+    }
+}
+
+fn handle_personal(req: &Request, store: &Store, id: &str) -> Vec<u8> {
+    let (Some(project), Ok(id)) = (query_param(&req.query, "project"), id.parse::<u64>()) else {
+        return json_response(400, &error_body("Укажите проект и номер задачи."));
+    };
+    let request = match serde_json::from_slice(&req.body) {
+        Ok(v) => v,
+        Err(e) => return json_response(400, &error_body(&e.to_string())),
+    };
+    match store.personal_work(&project, id, request) {
+        Ok(task) => task_json_response(&task),
+        Err(e) => json_response(error_status(&e), &error_body(&e.to_string())),
+    }
+}
+
 fn handle_create(req: &Request, store: &Store) -> Vec<u8> {
     let payload: CreatePayload = match serde_json::from_slice(&req.body) {
         Ok(p) => p,
         Err(e) => return json_response(400, &error_body(&e.to_string())),
     };
     // The server forces status=backlog, owner=None, human_accepted=false (§11).
-    match store.task_create(
+    match store.task_create_with_parent(
         &payload.project,
         &payload.subject,
         payload.description.as_deref().unwrap_or(""),
@@ -535,6 +626,8 @@ fn handle_create(req: &Request, store: &Store) -> Vec<u8> {
         payload.priority.as_deref(),
         None,
         None,
+        None,
+        payload.parent,
     ) {
         Ok(v) => task_json_response(&v),
         Err(e) => json_response(error_status(&e), &error_body(&e.to_string())),
@@ -582,30 +675,7 @@ fn handle_transfer(req: &Request, store: &Store, id: u64) -> Vec<u8> {
     if owner.is_empty() {
         return json_response(400, &error_body(ERR_EMPTY_OWNER));
     }
-    let current = match store.task_get(&project, id) {
-        Ok(v) => v,
-        Err(e) => return json_response(error_status(&e), &error_body(&e.to_string())),
-    };
-    if current.task.status != Status::Backlog {
-        return json_response(
-            409,
-            &error_body(&format!(
-                "task #{id} must be in backlog to transfer (current status: '{}')",
-                current.task.status
-            )),
-        );
-    }
-    match store.task_update(
-        &project,
-        id,
-        None,
-        None,
-        None,
-        Some("in_progress"),
-        None,
-        Some(Some(owner.to_string())),
-        None,
-    ) {
+    match store.transfer_backlog_task(&project, id, owner) {
         Ok(v) => task_json_response(&v),
         Err(e) => json_response(error_status(&e), &error_body(&e.to_string())),
     }
@@ -619,20 +689,7 @@ fn handle_accept(req: &Request, store: &Store, id: u64) -> Vec<u8> {
         Ok(p) => p,
         Err(e) => return json_response(400, &error_body(&e.to_string())),
     };
-    let current = match store.task_get(&project, id) {
-        Ok(v) => v,
-        Err(e) => return json_response(error_status(&e), &error_body(&e.to_string())),
-    };
-    if current.task.status != Status::Completed {
-        return json_response(
-            409,
-            &error_body(&format!(
-                "task #{id} must be completed to change human_accepted (current status: '{}')",
-                current.task.status
-            )),
-        );
-    }
-    match store.task_set_human_accepted(&project, id, payload.accepted) {
+    match store.accept_completion(&project, id, payload.accepted, payload.expected) {
         Ok(v) => task_json_response(&v),
         Err(e) => json_response(error_status(&e), &error_body(&e.to_string())),
     }
@@ -822,7 +879,7 @@ fn error_status(e: &StoreError) -> u16 {
         | StoreError::InvalidProjectName(_)
         | StoreError::TaskNotFound(_, _)
         | StoreError::AttachmentNotFound { .. } => 404,
-        StoreError::Workflow(_) => 409,
+        StoreError::Workflow(_) | StoreError::WorkspaceConflict(_) => 409,
         // #85: a review action on a task in the wrong status is a conflict, not bad input.
         StoreError::ReviewStatusWrong { .. } | StoreError::ReviewRequestStatusWrong { .. } => 409,
         StoreError::Corrupt(_) | StoreError::Busy(_) | StoreError::Io(_) => 500,
@@ -940,6 +997,21 @@ fn route(req: &Request, store: &Store) -> Vec<u8> {
             WriteRoute::Sources(id) => handle_sources(req, store, id),
             WriteRoute::Create => handle_create(req, store),
             WriteRoute::ProjectCreate => handle_project_create(req, store),
+            WriteRoute::Primary => handle_primary(req, store),
+            WriteRoute::Personal(id) => handle_personal(req, store, id),
+            WriteRoute::Jira => {
+                let Some(project) = query_param(&req.query, "project") else {
+                    return json_response(400, &error_body("Укажите проект."));
+                };
+                let Ok(request) = serde_json::from_slice(&req.body) else {
+                    return json_response(400, &error_body("Проверьте поля импорта."));
+                };
+                process_json(
+                    store
+                        .jira_import(&project, request)
+                        .map(|p| serde_json::json!(p)),
+                )
+            }
             WriteRoute::ProjectEdit => handle_project_edit(req, store),
             WriteRoute::Workflow(id) => handle_start_workflow(req, store, id),
             WriteRoute::PrWatch(id) => handle_pr_watch(req, store, id),
@@ -1074,6 +1146,18 @@ fn route(req: &Request, store: &Store) -> Vec<u8> {
     if req.path == "/team.js" {
         return js_response(include_bytes!("ui/team.js"));
     }
+    if req.path == "/workspace.js" {
+        return js_response(include_bytes!("ui/workspace.js"));
+    }
+    if req.path == "/personal.js" {
+        return js_response(include_bytes!("ui/personal.js"));
+    }
+    if req.path == "/jira.js" {
+        return js_response(include_bytes!("ui/jira.js"));
+    }
+    if req.path == "/workspace.css" {
+        return asset_response("text/css", include_bytes!("ui/workspace.css"));
+    }
     // GET /api/tasks/{id}/comments (§5.3) — path-parameter route, checked before the
     // exact-path table below.
     if let Some(id) = comments_id_from_path(&req.path) {
@@ -1089,6 +1173,13 @@ fn route(req: &Request, store: &Store) -> Vec<u8> {
     match req.path.as_str() {
         "/" | "/index.html" => html_response(INDEX_HTML.as_bytes()),
         "/favicon.ico" => no_content_response(),
+        "/api/workspace" => {
+            let with_tasks = query_param(&req.query, "tasks").as_deref() == Some("1");
+            match store.workspace_overview(with_tasks) {
+                Ok(v) => json_response(200, &serde_json::to_vec(&v).expect("serialize workspace")),
+                Err(e) => json_response(error_status(&e), &error_body(&e.to_string())),
+            }
+        }
         "/api/projects" => match projects_payload(store) {
             Ok(body) => json_response(200, &body),
             Err(e) => json_response(error_status(&e), &error_body(&e.to_string())),
@@ -1243,7 +1334,11 @@ fn knowledge_response(req: &Request, store: &Store) -> Vec<u8> {
 }
 
 fn js_response(body: &[u8]) -> Vec<u8> {
-    let mut response=format!("HTTP/1.1 200 OK\r\nContent-Type: text/javascript; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",body.len()).into_bytes();
+    asset_response("text/javascript", body)
+}
+
+fn asset_response(content_type: &str, body: &[u8]) -> Vec<u8> {
+    let mut response=format!("HTTP/1.1 200 OK\r\nContent-Type: {content_type}; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",body.len()).into_bytes();
     response.extend_from_slice(body);
     response
 }
@@ -2051,6 +2146,95 @@ mod tests {
     }
 
     #[test]
+    fn primary_and_child_routes_are_strict_and_project_scoped() {
+        let dir = TempDir::new().unwrap();
+        let store = Store::new(dir.path());
+        let post = |path, value| resp_parts(&route(&post_json(path, "", value), &store));
+        let policy = serde_json::json!({"primary":"app","expected":""});
+        assert_eq!(
+            post("/api/projects", serde_json::json!({"name":"app"})).0,
+            201
+        );
+        let bad = write_req(
+            "/api/workspace",
+            "",
+            &[
+                ("content-type", "application/json"),
+                ("host", "127.0.0.1:7878"),
+                ("origin", "http://other.example"),
+            ],
+            policy.to_string().as_bytes(),
+        );
+        assert_eq!(resp_parts(&route(&bad, &store)).0, 403);
+        assert_eq!(
+            post("/api/workspace", serde_json::json!({"primary":"app"})).0,
+            400
+        );
+        assert_eq!(post("/api/workspace", policy.clone()).0, 200);
+        assert_eq!(post("/api/workspace", policy).0, 409);
+        assert_eq!(
+            post("/api/projects", serde_json::json!({"name":"sprint"})).0,
+            409
+        );
+        assert_eq!(
+            post(
+                "/api/projects",
+                serde_json::json!({"name":"other","separate":true})
+            )
+            .0,
+            201
+        );
+        assert_eq!(
+            post(
+                "/api/tasks",
+                serde_json::json!({"project":"app","subject":"parent"})
+            )
+            .0,
+            200
+        );
+        let (_, _, child) = post(
+            "/api/tasks",
+            serde_json::json!({"project":"app","subject":"unit","parent":1}),
+        );
+        assert_eq!(child["parent"], 1);
+        assert_eq!(child["status"], "backlog");
+        assert_eq!(child["blocked_by"], serde_json::json!([]));
+        assert_ne!(
+            post(
+                "/api/tasks",
+                serde_json::json!({"project":"other","subject":"unit","parent":1})
+            )
+            .0,
+            200
+        );
+        let (status, _, view) =
+            resp_parts(&route(&req("GET", "/api/workspace", "tasks=1"), &store));
+        assert_eq!(status, 200);
+        assert_eq!(view["primary"], "app");
+        assert_eq!(view["projects"][0]["tasks"][1]["parent"], 1);
+        assert_eq!(view["projects"][1]["open_count"], 0);
+    }
+
+    #[test]
+    fn write_project_create_reports_partial_success_without_local_error_details() {
+        let response = project_create_response(Err(StoreError::ProjectCreatedWithoutPrimary {
+            project: crate::store::ProjectMeta {
+                name: "shop".into(),
+                created_at: "2026-01-02T12:00:00Z".into(),
+            },
+            cause: Box::new(StoreError::WorkspaceConflict("details for the CLI".into())),
+        }));
+        let (status, _, created) = resp_parts(&response);
+        assert_eq!(status, 201);
+        assert_eq!(
+            created,
+            serde_json::json!({
+                "name": "shop", "created_at": "2026-01-02T12:00:00Z", "primary_warning": "not_set",
+            })
+        );
+    }
+
+    #[test]
     fn write_project_create_persists_and_lists_empty_project() {
         let dir = TempDir::new().unwrap();
         let store = Store::new(dir.path());
@@ -2200,7 +2384,11 @@ mod tests {
                 "missing #{id}"
             );
         }
-        assert!(INDEX_HTML.contains("postJson('/api/projects', { name })"));
+        assert!(
+            INDEX_HTML.contains(
+                "postJson('/api/projects', { name, first: !separate, separate, primary })"
+            )
+        );
         assert!(INDEX_HTML.contains("Создать первую задачу"));
         assert!(INDEX_HTML.contains("function openProjectCreate("));
         assert!(INDEX_HTML.contains("function closeProjectCreate("));
@@ -2276,7 +2464,9 @@ mod tests {
             let err = v["error"].as_str().unwrap();
             assert!(err.contains(&format!("unknown field `{key}`")), "{err}");
             assert!(
-                err.contains("expected one of `project`, `subject`, `description`, `priority`"),
+                err.contains(
+                    "expected one of `project`, `subject`, `parent`, `description`, `priority`"
+                ),
                 "{err}"
             );
         }
@@ -2584,6 +2774,39 @@ mod tests {
         );
         // none of the rejections mutated the file
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn acceptance_rejects_a_different_result_or_revision_even_with_the_same_timestamp() {
+        let (dir, store) = write_store();
+        let task = store
+            .task_create("p", "done", "", Some("completed"), None, None, None)
+            .unwrap()
+            .task;
+        let path = dir.path().join("p/tasks.json");
+        let before = std::fs::read(&path).unwrap();
+        let confirm = |result: &str, revision: Option<&str>, time: &str| {
+            let request = post_json(
+                "/api/tasks/1/accept",
+                "project=p",
+                serde_json::json!({
+                    "accepted":true, "expected":{"updated_at":time, "result":result, "revision":revision}
+                }),
+            );
+            resp_parts(&route(&request, &store)).0
+        };
+        assert_eq!(confirm("old result", None, &task.updated_at), 409);
+        assert_eq!(
+            confirm("", Some("previous revision"), &task.updated_at),
+            409
+        );
+        assert_eq!(confirm("", None, "stale"), 409);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(confirm("", None, &task.updated_at), 200);
+        assert!(store.task_get("p", 1).unwrap().task.human_accepted);
+        store.task_set_status("p", 1, "backlog", None).unwrap();
+        assert!(store.accept_completion("p", 1, true, None).is_err());
+        assert!(!store.task_get("p", 1).unwrap().task.human_accepted);
     }
 
     #[test]
@@ -2973,7 +3196,7 @@ mod tests {
                 None,
             )
             .unwrap();
-        store.task_set_human_accepted("p", 2, true).unwrap();
+        store.accept_completion("p", 2, true, None).unwrap();
 
         let r = post_json(
             "/api/tasks/2/edit",
@@ -3241,13 +3464,13 @@ mod tests {
 
     #[test]
     fn index_html_has_human_actions_and_keyboard_contract() {
-        // §8.3 «Передать в разработку»: тихая кнопка на backlog-карточке + блок в drawer
+        // The agent queue and a manual assignment must be distinguishable.
         assert!(
             INDEX_HTML.contains("card-action"),
             "card action button missing"
         );
         assert!(
-            INDEX_HTML.contains("Передать в разработку"),
+            INDEX_HTML.contains("Назначить человеку") && INDEX_HTML.contains("В очередь"),
             "transfer label missing"
         );
         assert!(
@@ -3366,7 +3589,7 @@ mod tests {
         assert!(INDEX_HTML.contains("grid-template-columns: auto minmax(0, 1fr) auto;"));
         assert!(INDEX_HTML.contains("class: 'card-claim'"));
         assert!(INDEX_HTML.contains("text: 'взято агентом'"));
-        assert!(INDEX_HTML.contains("text: 'claim: ' + t.claimed_by"));
+        assert!(INDEX_HTML.contains("text: 'Взял в работу ' + t.claimed_by"));
         assert!(INDEX_HTML.contains("class=\"drawer-time project-meta\""));
         assert!(INDEX_HTML.contains(".drawer-time.project-meta"));
         assert!(INDEX_HTML.contains(".card:focus-within"));

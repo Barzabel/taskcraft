@@ -620,11 +620,17 @@ textarea.input.comment-input { min-height: 72px; }
   .find-entry { min-width:0; }
 }
 </style>
+<link rel="stylesheet" href="/workspace.css">
 </head>
 <body>
-<div class="app">
+<div class="app" id="app">
   <aside class="rail" aria-label="Рабочее пространство">
     <span class="wordmark"><span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>taskcraft</span>
+    <nav class="space-nav" aria-label="Все проекты">
+      <button class="rail-item" id="workspace-nav" type="button" title="Все задачи" disabled><svg class="nav-icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M3 5l1.5 1.5L7 3.5M10 5h7M3 11l1.5 1.5L7 9.5M10 11h7M3.5 16h3M10 16h7"/></svg>Все задачи<span class="rail-count" id="open-total"></span></button>
+      <button class="rail-item" id="projects-nav" type="button" title="Проекты" disabled><svg class="nav-icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M2.5 6V4a1 1 0 0 1 1-1H8l2 2h6a1 1 0 0 1 1 1v1M2.5 8h15l-1 8h-13z"/></svg>Проекты<span class="rail-count" id="projects-total"></span></button>
+      <button class="rail-item" id="inbox-nav" type="button" aria-haspopup="dialog" title="Входящие по всем проектам" disabled><svg class="nav-icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M2.5 11 5 4h10l2.5 7v5H2.5zM3 11h4l1.5 2h3l1.5-2h4"/></svg>Входящие<span class="rail-count" id="inbox-count"></span></button>
+    </nav>
     <div class="rail-label">Проект</div>
     <div class="rail-project">
     <div class="selector" id="selector">
@@ -637,7 +643,7 @@ textarea.input.comment-input { min-height: 72px; }
       <button type="button" class="rail-add" id="new-project-btn" title="Новый проект" aria-label="Новый проект"><svg class="nav-icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M4 10h12M10 4v12"/></svg></button>
     </div>
     <nav class="rail-nav" aria-label="Разделы проекта">
-      <button type="button" class="rail-item" id="board-nav" aria-current="page"><svg class="nav-icon" viewBox="0 0 20 20" aria-hidden="true"><rect x="2.5" y="3" width="15" height="14" rx="2"/><path d="M7.5 3v14m5-14v14"/></svg>Доска задач</button>
+      <button type="button" class="rail-item" id="board-nav" aria-current="page" aria-label="Доска задач"><svg class="nav-icon" viewBox="0 0 20 20" aria-hidden="true"><rect x="2.5" y="3" width="15" height="14" rx="2"/><path d="M7.5 3v14m5-14v14"/></svg><span>Доска<span class="board-long"> задач</span></span></button>
       <button type="button" class="rail-item" id="search-nav" aria-keyshortcuts="/" disabled><svg class="nav-icon" viewBox="0 0 20 20" aria-hidden="true"><circle cx="8.5" cy="8.5" r="5.8"/><path d="m13 13 4.5 4.5"/></svg>Поиск<kbd class="rail-key" aria-hidden="true">/</kbd></button>
       <button type="button" class="rail-item" id="team-nav" disabled><svg class="nav-icon" viewBox="0 0 20 20" aria-hidden="true"><circle cx="7" cy="6" r="3"/><path d="M1.5 17v-1a5.5 5.5 0 0 1 11 0v1M13 3.5a3 3 0 0 1 0 5.5m2 2a5 5 0 0 1 3.5 5v1"/></svg>Команда</button>
       <button type="button" class="rail-item" id="process-btn" disabled><svg class="nav-icon" viewBox="0 0 20 20" aria-hidden="true"><rect x="2.5" y="3" width="6" height="5" rx="1"/><rect x="11.5" y="12" width="6" height="5" rx="1"/><path d="M5.5 8v6.5h6"/></svg>Процессы</button>
@@ -649,7 +655,12 @@ textarea.input.comment-input { min-height: 72px; }
   </aside>
   <div class="workspace">
   <header class="filebar">
-    <div class="file-source"><svg class="nav-icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M2.5 5h5l1.5 2h8.5v9h-15z"/></svg><span class="src-path mono" id="src-path"></span></div>
+    <div class="file-source">
+      <button id="crumb-home" type="button">Рабочее пространство</button>
+      <span class="crumb-separator" aria-hidden="true">/</span>
+      <span id="crumb-current"></span>
+      <span class="src-path mono" id="src-path" hidden></span>
+    </div>
     <button type="button" class="sync" id="sync" data-state="idle" title="Обновить сейчас">
       <span class="dot sync-dot" aria-hidden="true"></span>
       <span class="mono" id="sync-text" aria-live="polite">обновление</span>
@@ -661,8 +672,30 @@ textarea.input.comment-input { min-height: 72px; }
   <main class="content">
     <header class="board-head">
       <h1 class="board-title" id="view-title">Доска задач</h1>
+      <button type="button" class="btn btn-quiet" id="jira-open" aria-haspopup="dialog" hidden><svg class="nav-icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M10 2v10m-4-4 4 4 4-4M3 12v4h14v-4"/></svg>Из Jira</button>
+      <button type="button" class="btn btn-quiet" id="catalog-create" hidden>Новый проект</button>
       <button type="button" class="btn btn-primary" id="new-task-btn" disabled title="Сначала создайте проект"><svg class="nav-icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M4 10h12M10 4v12"/></svg>Новая задача</button>
     </header>
+    <section id="workspace-view" aria-label="Обзор работы" hidden>
+      <div id="primary-strip" hidden></div>
+      <div class="ws-tools">
+        <div class="choice" id="workspace-scope" role="group" aria-label="Показать задачи">
+          <button type="button" data-scope="open" aria-pressed="true">Открытые</button>
+          <button type="button" data-scope="completed" aria-pressed="false">Готовые</button>
+          <button type="button" data-scope="all" aria-pressed="false">Все</button>
+        </div>
+        <button type="button" class="mine-filter" id="only-mine" aria-pressed="false" title="Исполнитель «Я»"><svg class="nav-icon" viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="6" r="3"/><path d="M4 17v-1a6 5 0 0 1 12 0v1"/></svg>Мои</button>
+        <select id="workspace-project" class="input" aria-label="Фильтр по проекту"></select>
+        <label class="inline-search">
+          <svg class="nav-icon" viewBox="0 0 20 20" aria-hidden="true"><circle cx="8" cy="8" r="5.5"/><path d="m12 12 5 5"/></svg>
+          <input type="search" id="workspace-filter" placeholder="Найти задачу" aria-label="Поиск по всем проектам" autocomplete="off">
+        </label>
+      </div>
+      <div class="workspace-scroll" id="workspace-scroll">
+        <div id="workspace-info" role="status"></div>
+        <div id="workspace-results"></div>
+      </div>
+    </section>
     <section class="team-layout" id="team" aria-label="Команда проекта" hidden>
       <div>
         <div class="team-title">
@@ -711,9 +744,23 @@ textarea.input.comment-input { min-height: 72px; }
     </dl>
     <div class="board-tools" id="board-tools" hidden>
       <h2 id="lanes-title">По этапам</h2>
+      <div class="choice" id="layout-choice" role="group" aria-label="Вид задач">
+        <button type="button" id="kanban-mode" aria-pressed="true"><svg class="nav-icon" viewBox="0 0 20 20" aria-hidden="true"><rect x="3" y="4" width="14" height="12" rx="1"/><path d="M8 4v12m4-12v12"/></svg>Доска</button>
+        <button type="button" id="list-mode" aria-pressed="false"><svg class="nav-icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M3 5h1m4 0h9M3 10h1m4 0h9M3 15h1m4 0h9"/></svg>Список</button>
+      </div>
+      <label class="inline-search">
+        <svg class="nav-icon" viewBox="0 0 20 20" aria-hidden="true"><circle cx="8" cy="8" r="5.5"/><path d="m12 12 5 5"/></svg>
+        <input type="search" id="board-filter" placeholder="Название, #номер, исполнитель" aria-label="Фильтр задач проекта" autocomplete="off">
+      </label>
       <select class="stage-select" id="stage-select" aria-label="Этап доски"><option value="">Все этапы</option></select>
       <label class="empty-toggle" id="empty-toggle"><input type="checkbox" id="show-empty">Пустые этапы</label>
     </div>
+    <div class="jira-batch" id="jira-batch" hidden>
+      <span role="status" id="jira-batch-count"></span>
+      <button type="button" class="link-action" id="clear-jira-batch">Все задачи проекта</button>
+    </div>
+    <div class="project-list-view" id="list-view" aria-label="Список задач проекта" hidden></div>
+    <div id="board-filter-empty" class="list-empty" hidden>По этому фильтру задач нет <button type="button" class="btn btn-quiet" id="reset-board-filter">Сбросить</button></div>
     <div class="board-wrap" id="board-wrap">
       <div class="board" id="board"></div>
     </div>
@@ -802,9 +849,24 @@ textarea.input.comment-input { min-height: 72px; }
     </header>
     <div class="drawer-body">
       <form id="project-create-form">
+        <div class="reuse-panel" id="reuse-panel" hidden>
+          <strong>Ещё один этап работы?</strong>
+          <p>Создайте задачу или подзадачу в существующем проекте. Так история и обсуждения останутся вместе.</p>
+          <label for="reuse-project">Продолжить проект</label>
+          <select class="input" id="reuse-project"></select>
+          <button class="btn btn-quiet" id="reuse-task" type="button">Добавить задачу</button>
+        </div>
+        <label class="form-check" id="separate-choice" hidden><input type="checkbox" id="separate-project">Нужен отдельный проект со своей историей</label>
         <div class="field">
           <label class="field-label" for="project-create-name">Название</label>
-          <input class="input" id="project-create-name" type="text" autocomplete="off" required>
+          <input class="input" id="project-create-name" type="text" autocomplete="off" placeholder="Например, Мастерская" required>
+          <p id="duplicate-note" class="field-hint" hidden>Такой проект уже есть.
+            <button type="button" class="link-action" id="duplicate-open">Открыть проект</button>
+          </p>
+        </div>
+        <div id="primary-choice">
+          <label class="form-check"><input type="checkbox" id="first-primary" checked>Сделать основным</label>
+          <p>Здесь будут собираться новые задачи. Агенты через MCP не смогут заводить другие проекты. Вы сможете сделать это сами.</p>
         </div>
         <div class="form-footer">
           <button type="submit" class="btn btn-primary" id="project-create-submit" disabled title="Заполните название">Создать</button>
@@ -826,12 +888,19 @@ textarea.input.comment-input { min-height: 72px; }
     </header>
     <div class="drawer-body" id="form-body">
       <div class="field">
-        <div class="field-label">Проект</div>
+          <div class="field-label" id="task-project-label">Проект</div>
         <div class="form-project" id="form-project"></div>
+        <select class="input" id="form-target" aria-labelledby="task-project-label" hidden></select>
+        <p id="form-unavailable" class="form-error" role="alert" hidden>Проект сейчас недоступен. Черновик останется в этой форме.</p>
       </div>
       <div class="field">
         <label class="field-label" for="form-subject">Название</label>
         <input class="input" id="form-subject" type="text" autocomplete="off">
+      </div>
+      <div class="field">
+        <label class="field-label" for="form-parent">Родительская задача</label>
+        <select class="input" id="form-parent"></select>
+        <div id="parent-result"></div>
       </div>
       <div class="field">
         <label class="field-label" for="form-description">Описание</label>
@@ -854,6 +923,19 @@ textarea.input.comment-input { min-height: 72px; }
     </div>
   </aside>
 </div>
+<template id="tpl-project-stack">
+  <svg class="project-stack" width="136" height="106" viewBox="0 0 136 106" aria-hidden="true" fill="none" stroke-linejoin="round" stroke-linecap="round">
+    <path d="m8 63 58 34 61-36M8 48l58 34 61-36" stroke="#e1e9fa" stroke-dasharray="3 5"/>
+    <path d="M22 64v-4l46-22 46 22v4L68 90z" fill="#e2ebff" stroke="#95b0ea" stroke-width="1.5"/>
+    <path d="m22 60 46-26 46 26-46 26z" fill="#f3f6ff" stroke="#95b0ea" stroke-width="1.5"/>
+    <path d="M22 52v-4l46-22 46 22v4L68 78z" fill="#bcd1ff" stroke="#5d89df" stroke-width="1.5"/>
+    <path d="m22 48 46-26 46 26-46 26z" fill="#e4edff" stroke="#5d89df" stroke-width="1.5"/>
+    <path d="M22 40v-4l46-22 46 22v4L68 66z" fill="#7fa3f1" stroke="currentColor" stroke-width="1.5"/>
+    <path d="m22 36 46-26 46 26-46 26z" fill="white" stroke="currentColor" stroke-width="1.5"/>
+    <g stroke="currentColor" stroke-width="3"><path d="m48 33 8-1-2-6m11 1 11-6M59 39l8-1-2-6m11 1 11-6"/></g>
+    <path d="m68 44 8-4m11-1 7-4" stroke="#9eb6e8" stroke-width="3"/>
+  </svg>
+</template>
 <template id="tpl-copy-icon">
   <svg class="icon" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5.5" y="5.5" width="8" height="8" rx="1.5"/><path d="M3 10.5A1.5 1.5 0 0 1 1.5 9V3A1.5 1.5 0 0 1 3 1.5h6A1.5 1.5 0 0 1 10.5 3"/></svg>
 </template>
@@ -905,6 +987,68 @@ textarea.input.comment-input { min-height: 72px; }
     </footer>
   </form>
 </dialog>
+<dialog id="jira-dialog" aria-labelledby="jira-title">
+  <form id="jira-form">
+    <header class="jira-header">
+      <h2 id="jira-title">Перенос из Jira</h2>
+      <button type="button" class="btn btn-quiet" id="jira-close">Закрыть</button>
+    </header>
+    <div id="jira-fields">
+      <p class="jira-note">Файл обрабатывается локально. Подключение к Jira и пароль не нужны.</p>
+      <div class="jira-destination">
+        <label>Проект в TaskCraft<select class="input" id="jira-project" required></select></label>
+        <label>Сайт Jira<input class="input" id="jira-site" type="url" autocomplete="off" placeholder="Адрес сайта с HTTPS" maxlength="512"></label>
+      </div>
+      <label for="jira-text">Ключи, ссылки или таблица CSV</label>
+      <textarea class="input" rows="5" spellcheck="false" id="jira-text" placeholder="APP-21, APP-35&#10;или ссылки на задачи"></textarea>
+      <p class="jira-note">Если вставляете ссылки, адрес сайта определится по ним.</p>
+      <label id="jira-drop">
+        <input type="file" id="jira-file" accept=".csv,.txt,text/csv,text/plain">
+        <strong id="jira-filename">Выберите файл или перетащите сюда</strong>
+        <span>CSV или TXT в UTF-8, до 2 МиБ и 1000 задач</span>
+      </label>
+      <details id="jira-guide"><summary>Как подготовить выгрузку</summary>
+        В Jira экспортируйте результаты поиска в CSV. Оставьте ключ задачи (Issue key), заголовок (Summary) и при необходимости статус (Status).
+        Остальные столбцы не сохраняются. Новые задачи попадут в бэклог, повтор обновит только сведения из Jira.
+      </details>
+    </div>
+    <div id="jira-plan" hidden>
+      <p id="jira-destination"></p>
+      <p id="jira-summary" role="status"></p>
+      <p id="jira-warning" role="alert" hidden></p>
+      <div id="jira-lines"></div>
+      <p class="jira-note" id="jira-safety">Создадим новые задачи в бэклоге. У существующих обновятся только сведения из Jira. Ваши названия, статусы и итоги сохранятся.</p>
+    </div>
+    <p class="form-error" id="jira-error" role="alert" hidden></p>
+    <div class="form-footer">
+      <button type="submit" class="btn btn-primary" id="jira-submit">Предпросмотр</button>
+      <button type="button" class="btn btn-quiet" id="jira-back" hidden>Изменить данные</button>
+    </div>
+  </form>
+</dialog>
+<dialog id="finish-dialog" aria-labelledby="finish-title">
+  <form id="finish-form">
+    <h2 id="finish-title">Завершить задачу</h2>
+    <p id="finish-task"></p>
+    <label class="field-label" for="finish-result">Итог работы <span>· необязательно</span></label>
+    <textarea id="finish-result" class="input" rows="5" placeholder="Что получилось, где проверить и что стоит помнить"></textarea>
+    <p class="form-error" id="finish-error" role="alert" hidden></p>
+    <div class="form-footer"><button type="submit" class="btn btn-primary" id="finish-save">Завершить</button><button type="button" class="btn btn-quiet" id="finish-cancel">Отмена</button></div>
+  </form>
+</dialog>
+<dialog id="primary-dialog" aria-labelledby="primary-title">
+  <form id="primary-form">
+    <h2 id="primary-title">Основной проект</h2>
+    <p id="primary-explain"></p>
+    <label class="field-label" for="primary-select">Проект для новых задач</label>
+    <select class="input" id="primary-select"></select>
+    <p class="form-error" id="primary-error" role="alert" hidden></p>
+    <div class="form-footer"><button type="submit" class="btn btn-primary" id="primary-save">Сохранить</button><button type="button" class="btn btn-quiet" id="primary-cancel">Отмена</button></div>
+  </form>
+</dialog>
+<script src="/workspace.js"></script>
+<script src="/personal.js"></script>
+<script src="/jira.js"></script>
 <script src="/project-work.js"></script>
 <script src="/sources.js"></script>
 <script src="/knowledge.js"></script>
@@ -963,7 +1107,11 @@ textarea.input.comment-input { min-height: 72px; }
   };
 
   const state = {
-    projects: [],     // [{name, created_at, task_count}] from /api/projects
+    projects: [],     // shared catalog, optional task rows are loaded only for the workspace
+    primary: null,
+    primaryWarning: null,
+    settingsError: null,
+    catalogError: false,
     project: null,    // selected project name
     missingLink: false,
     tasks: [],        // non-deleted tasks, sorted by priority (critical first), then id
@@ -973,7 +1121,7 @@ textarea.input.comment-input { min-height: 72px; }
     loading: false,
     netError: false,  // request did not reach the server
     readError: null,  // 4xx/5xx text from /api/tasks
-    view: 'board',   // board | search | team | project
+    view: 'board',   // board | search | team | project | workspace | projects
     stage: '',       // empty = overview of the board
     processAttention: { questions: [], materials: [] },
     projectPage: null,
@@ -984,6 +1132,10 @@ textarea.input.comment-input { min-height: 72px; }
   const pendingMoves = new Map();
   let dragged = null;
   let boardGeneration = 0;
+  let taskReadSequence = 0;
+  let formGeneration = 0;
+  let formOrigin = null;
+  let pollSoon = false;
   let pollTimer = null;
   let skeletonTimer = null;
   let inflight = false;
@@ -994,7 +1146,7 @@ textarea.input.comment-input { min-height: 72px; }
   let drawerSnap = null;     // снимок данных открытой таски: перерисовка только при изменении
   let editingTaskId = null;
   let editSessionGeneration = 0;
-  let selectorActive = 0;
+  let selectorActive = null, selectorExpanded = false;
   let projectEditGeneration = 0;
   let projectCreateGeneration = 0;
   let projectCreateReturnFocus = null;
@@ -1192,6 +1344,7 @@ textarea.input.comment-input { min-height: 72px; }
   function selectStage(key) {
     state.stage = key;
     updateColumns();
+    workspace.boardLayout();
     el.boardWrap.scrollLeft = 0;
   }
 
@@ -1251,6 +1404,7 @@ textarea.input.comment-input { min-height: 72px; }
     const signature = JSON.stringify([state.project, attentionRecipient, hasQuestions, people, rows]);
     if (signature === attentionSignature) return;
     attentionSignature = signature;
+    $('attention').classList.toggle('is-quiet', !rows.length && !hasQuestions);
     const picker = $('attention-recipient');
     $('attention-person').hidden = !hasQuestions;
     picker.replaceChildren(h('option', { value: '', text: 'Выберите имя' }),
@@ -1310,21 +1464,24 @@ textarea.input.comment-input { min-height: 72px; }
   function buildCard(t) {
     // v0.4 (§4.1): контейнер карточки — не кнопка; клавиатурная цель и aria-label — subject-кнопка.
     const subject = h('button', { type: 'button', class: 'card-subject', 'aria-haspopup': 'dialog' });
-    const action = h('button', { type: 'button', class: 'card-action', text: 'Передать в разработку', hidden: true });
+    const action = h('button', { type: 'button', class: 'card-action', text: 'В очередь', title:'Выбрать тип работы и агента', hidden: true });
     const error = h('p', { class: 'form-error card-error', role: 'alert', hidden: true });
     const card = h('div', { class: 'card', 'data-id': t.id, draggable: 'true' },
       h('div', { class: 'card-row' },
         h('span', { class: 'card-chip', text: '#' + t.id }),
+        h('span', { class: 'jira-key', hidden: true }),
+        h('span', { class: 'card-parent', hidden: true }),
         h('span', { class: 'card-priority' }),
         h('span', { class: 'card-owner' })),
       subject,
+      h('span', { class: 'jira-site', hidden: true }),
       h('span', { class: 'card-claim', text: 'взято агентом', hidden: true }),
       h('span', { class: 'card-chip card-review-status', text: 'Ревью', hidden: true }),
       h('span', { class: 'card-claim card-reviewer', text: '', hidden: true }),
       h('span', { class: 'card-chip card-pr-watch', hidden: true }),
       h('span', { class: 'card-chip card-accepted', text: 'подтверждено человеком', hidden: true }),
       h('span', { class: 'card-block', hidden: true }),
-      action,
+      h('div', { class: 'card-actions' }, h('button', {type:'button',class:'quick-take link-action',text:'Взять себе',hidden:true}), action),
       error);
     // Enter/Space на subject-кнопке дают нативный click — он всплывает до карточки.
     card.addEventListener('click', () => openDrawer(t.id, subject));
@@ -1339,11 +1496,13 @@ textarea.input.comment-input { min-height: 72px; }
     });
     card.addEventListener('dragend', resetDrag);
     action.addEventListener('click', (e) => {
-      // §8.3: действие открывает drawer этой таски и фокусирует поле исполнителя.
       e.stopPropagation();
       openDrawer(t.id, subject);
-      const ownerInput = el.drawerBody.querySelector('.transfer-owner');
-      if (ownerInput) ownerInput.focus();
+      const publish = el.drawerBody.querySelector('.team-publish');
+      if (publish) {
+        publish.open = true;
+        publish.querySelector('select')?.focus();
+      }
     });
     return card;
   }
@@ -1397,8 +1556,18 @@ textarea.input.comment-input { min-height: 72px; }
       block.append(document.createTextNode('ждёт ' + waiting.slice(0, 2).map((id) => '#' + id).join(', ')));
       if (waiting.length > 2) block.append(' ', h('span', { class: 'card-more', text: 'ещё ' + (waiting.length - 2) }));
     }
-    // Действие «Передать в разработку» — только на backlog-карточке (§8.3).
-    card.querySelector('.card-action').hidden = t.status !== 'backlog';
+    card.querySelector('.card-action').hidden = t.status !== 'backlog' || !team.canPublish(t);
+    personal.card(t, card);
+    const jiraKey = card.querySelector('.jira-key');
+    jiraKey.hidden = !t.jira;
+    jiraKey.textContent = t.jira?.key || '';
+    const jiraSite = card.querySelector('.jira-site');
+    const site = window.TaskCraftJiraSite(t.jira?.base_url);
+    jiraSite.hidden = !site;
+    jiraSite.textContent = site.slice(8);
+    const parent = card.querySelector('.card-parent');
+    parent.hidden = !t.parent;
+    parent.textContent = t.parent ? '↳ #' + t.parent : '';
     card.classList.toggle('is-done', t.status === 'completed');
     const pending = pendingMoves.has(moveKey(state.project, t.id));
     card.draggable = !pending && !t.workflow && !t.activity?.managed;
@@ -1412,6 +1581,10 @@ textarea.input.comment-input { min-height: 72px; }
     if (!task || task.workflow || task.activity?.managed || !entry || pendingMoves.has(moveKey(state.project, id))) return;
     const subject = entry.el.querySelector('.card-subject');
     if (task.status === status) { subject.focus(); return; }
+    if (status === 'completed' && personal.action(task) === 'finish') {
+      personal.finish(task);
+      return;
+    }
     if (status === 'in_progress' && !task.owner) {
       openDrawer(id, subject);
       showTransferForStatusChange(id);
@@ -1502,7 +1675,7 @@ textarea.input.comment-input { min-height: 72px; }
     for (const t of state.tasks) {
       const entry = cards.get(t.id);
       if (!entry) continue;
-      const waiting = waitingFor(t).join(',');
+      const waiting = waitingFor(t).join(',') + '/' + personal.action(t);
       if (entry.waiting !== waiting) {
         entry.waiting = waiting;
         changed.add(t.id);
@@ -1519,9 +1692,10 @@ textarea.input.comment-input { min-height: 72px; }
     if (!skipDrawer) refreshDrawer();
   }
 
-  function resetBoard() {
+  function resetBoard(keepProjectDraft = false) {
     knowledge.reset();
     team.reset();
+    workspace.resetBoard();
     state.missingLink = false;
     state.linkError = '';
     pendingLink = null;
@@ -1535,8 +1709,10 @@ textarea.input.comment-input { min-height: 72px; }
     el.projectForm.hidden = true;
     el.projectView.hidden = false;
     closeDrawer();
-    closeForm();
-    closeProjectCreate(false);
+    if (!keepProjectDraft) {
+      closeForm();
+      closeProjectCreate(false);
+    }
     resetDrag();
     pendingMoves.clear();
     cards.clear();
@@ -1544,6 +1720,7 @@ textarea.input.comment-input { min-height: 72px; }
     state.processAttention = { questions: [], materials: [] };
     state.byId = new Map();
     state.loaded = false;
+    state.loading = false;
     state.readError = null;
     state.netError = false;
     clearTimeout(skeletonTimer);
@@ -1553,20 +1730,24 @@ textarea.input.comment-input { min-height: 72px; }
   }
 
   // ---------- header / banners / states ----------
+  function hasCurrentProject() {
+    return state.projects.some(p => p.name === state.project && !p.unavailable);
+  }
   function renderHeader() {
     const has = state.projects.length > 0;
+    const current = hasCurrentProject();
+    $('catalog-create').disabled = el.newProjectBtn.disabled = !!state.settingsError || state.catalogError;
     el.selectorBtn.hidden = !has;
-    el.newTaskBtn.disabled = !has;
-    el.projectPageBtn.disabled = !has;
-    $('process-btn').disabled = !has;
-    $('search-nav').disabled = !has;
-    $('team-nav').disabled = !has;
-    if (has) {
+    el.newTaskBtn.disabled = $('jira-open').disabled = !state.projects.some(p => !p.unavailable);
+    el.projectPageBtn.disabled = el.boardNav.disabled = !current;
+    $('inbox-nav').disabled = !has;
+    $('search-nav').disabled = $('team-nav').disabled = $('process-btn').disabled = !current;
+    if (current) {
       el.newTaskBtn.removeAttribute('title');
       el.projectPageBtn.removeAttribute('title');
     } else {
-      el.newTaskBtn.title = 'Сначала создайте проект';
-      el.projectPageBtn.title = 'Сначала создайте проект';
+      el.newTaskBtn.title = has ? 'Выберите доступный проект' : 'Сначала создайте проект';
+      el.projectPageBtn.title = has ? 'Проект недоступен' : 'Сначала создайте проект';
     }
     el.selectorName.textContent = state.project ? state.project : 'Проект';
     el.srcPath.textContent = has ? sourcePath() : '';
@@ -1583,12 +1764,22 @@ textarea.input.comment-input { min-height: 72px; }
       el.banner.dataset.kind = 'warn';
       el.banner.replaceChildren(document.createTextNode('Сервер taskcraft ui не отвечает. Данные могут быть устаревшими.'));
       el.banner.hidden = false;
-    } else if (state.readError) {
+    } else if (state.readError && (!workspace.isWorkspace() || pendingLink || !el.drawerRoot.hidden)) {
       el.banner.dataset.kind = 'err';
       el.banner.replaceChildren(
         document.createTextNode('Не удалось прочитать '),
         h('code', { text: sourcePath() }),
         document.createTextNode(': ' + state.readError));
+      el.banner.hidden = false;
+    } else if (state.catalogError) {
+      el.banner.dataset.kind = 'warn';
+      el.banner.textContent = 'Не удалось обновить список проектов. Проверьте подключение и повторите обновление.';
+      el.banner.hidden = false;
+    } else if (state.settingsError) {
+      el.banner.dataset.kind = 'warn';
+      el.banner.textContent = state.settingsError === 'invalid'
+        ? 'Настройка основного проекта повреждена. Команда taskcraft-cli project primary --clear сохранит копию настройки и сбросит выбор.'
+        : 'Не удалось прочитать .taskcraft-workspace.json. Проверьте тип файла и права доступа.';
       el.banner.hidden = false;
     } else if (state.missingLink) {
       el.banner.dataset.kind = 'warn';
@@ -1597,6 +1788,14 @@ textarea.input.comment-input { min-height: 72px; }
     } else if (state.linkError) {
       el.banner.dataset.kind = 'warn';
       el.banner.textContent = state.linkError;
+      el.banner.hidden = false;
+    } else if (state.primary && !workspace.selected()) {
+      el.banner.dataset.kind = 'warn';
+      el.banner.textContent = 'Основной проект «' + state.primary + '» недоступен. Выберите другой в разделе «Проекты».';
+      el.banner.hidden = false;
+    } else if (state.primaryWarning && !state.primary) {
+      el.banner.dataset.kind = 'warn';
+      el.banner.textContent = 'Проект «' + state.primaryWarning + '» создан. Не удалось сделать его основным. Повторите выбор в разделе «Проекты».';
       el.banner.hidden = false;
     } else {
       el.banner.hidden = true;
@@ -1621,7 +1820,17 @@ textarea.input.comment-input { min-height: 72px; }
   }
 
   function viewNoProjects() {
-    const cmd = 'taskcraft-cli project create <name>';
+    if (state.settingsError || state.catalogError) {
+      const again = h('button', { type:'button', class:'btn btn-quiet', text:'Обновить список' });
+      again.onclick = () => schedule(0);
+      return [h('h2', { class:'state-title', text:'Проверьте настройки проектов' }), again];
+    }
+    if (state.primary) {
+      const clear = h('button', { type:'button', class:'btn btn-quiet', text:'Изменить выбор' });
+      clear.onclick = () => workspace.primaryDialog('');
+      return [h('h2', { class:'state-title', text:'Основной проект не найден' }), clear];
+    }
+    const cmd = 'taskcraft-cli project create "Мой проект" --primary';
     const note = h('span', { class: 'state-text', 'aria-live': 'polite' });
     const create = h('button', { type: 'button', class: 'btn btn-primary', id: 'empty-project-create', text: 'Создать проект' });
     create.addEventListener('click', () => openProjectCreate(create));
@@ -1637,11 +1846,12 @@ textarea.input.comment-input { min-height: 72px; }
       setTimeout(() => { btn.replaceChildren(COPY_ICON(), 'Скопировать'); note.textContent = ''; }, 1500);
     });
     return [
-      h('h2', { class: 'state-title', text: 'Пока нет проектов' }),
-      h('p', { class: 'state-text', text: 'Создайте проект на доске или через CLI/MCP' }),
+      $('tpl-project-stack').content.cloneNode(true),
+      h('h1', { class: 'state-title', text: 'Создайте первый проект' }),
+      h('p', { class: 'state-text', text: 'Ведите задачи самостоятельно или вместе с агентами. После создания проекта можно перенести задачи из Jira.' }),
       create,
-      h('div', { class: 'state-cmd' }, h('code', { text: cmd }), btn),
-      note,
+      h('details', {class:'state-help'}, h('summary',{text:'Как создать из терминала'}),
+        h('div', { class: 'state-cmd' }, h('code', { text: cmd }), btn), note),
     ];
   }
 
@@ -1649,8 +1859,9 @@ textarea.input.comment-input { min-height: 72px; }
     const create = h('button', { type: 'button', class: 'btn btn-primary', id: 'empty-task-create', text: 'Создать первую задачу' });
     create.addEventListener('click', () => openForm());
     return [
-      h('h2', { class: 'state-title', text: 'В этом проекте пока нет задач' }),
-      h('p', { class: 'state-text', text: 'Новая задача появится в бэклоге' }),
+      $('tpl-project-stack').content.cloneNode(true),
+      h('h2', { class: 'state-title', text: 'С чего начнём?' }),
+      h('p', { class: 'state-text', text: 'Новая задача появится в бэклоге. Возьмите её себе или передайте команде.' }),
       create,
     ];
   }
@@ -1673,40 +1884,52 @@ textarea.input.comment-input { min-height: 72px; }
 
   function renderState() {
     updateAddress();
+    $('app').classList.toggle('first-run', state.started && !state.projects.length);
+    const global = workspace.isWorkspace();
+    if (!global && !$('workspace-view').hidden && state.project) schedule(0);
     const projectView = state.view === 'project';
     const searchView = state.view === 'search';
     const teamView = state.view === 'team';
     $('team').hidden = !teamView;
     $('team-nav').setAttribute('aria-current', teamView ? 'page' : 'false');
     $('knowledge').hidden = !searchView;
-    $('view-title').textContent = teamView ? 'Команда' : searchView ? 'Поиск по задачам' : projectView ? 'О проекте' : 'Доска задач';
+    $('view-title').textContent = state.view === 'workspace' ? 'Все задачи' : state.view === 'projects' ? 'Проекты' :
+      teamView ? 'Команда' : searchView ? 'Поиск по задачам' : projectView ? 'О проекте' : state.project || 'TaskCraft';
     el.boardNav.setAttribute('aria-current', state.view === 'board' ? 'page' : 'false');
     $('search-nav').setAttribute('aria-current', searchView ? 'page' : 'false');
     el.projectPageBtn.setAttribute('aria-current', projectView ? 'page' : 'false');
     const showTools = state.view === 'board' && state.tasks.length > 0;
     $('attention').hidden = !showTools;
     for (const element of [$('overview'), $('board-tools'), $('stage-label'), el.stageNav]) element.hidden = !showTools;
-    if (projectView || searchView || teamView) {
+    if (projectView || searchView || teamView || global) {
       el.state.hidden = true;
       el.state.replaceChildren();
+      delete el.state.dataset.view;
       el.boardWrap.hidden = true;
       el.projectPage.hidden = !projectView;
+      workspace.render();
       return;
     }
     el.projectPage.hidden = true;
     const down = !state.started && state.netError;
     const noProjects = state.started && state.projects.length === 0;
     const noTasks = !!state.project && state.loaded && !state.loading && state.tasks.length === 0 && !state.readError && !state.netError;
-    const view = down ? viewServerDown() : noProjects ? viewNoProjects() : noTasks ? viewNoTasks() : null;
+    const view = down ? viewServerDown : noProjects ? viewNoProjects : noTasks ? viewNoTasks : null;
     if (view) {
-      el.state.replaceChildren(...view);
+      const key = JSON.stringify([view.name, state.project, state.settingsError, state.catalogError, state.primary]);
+      if (el.state.dataset.view !== key) {
+        el.state.replaceChildren(...view());
+        el.state.dataset.view = key;
+      }
       el.state.hidden = false;
       el.boardWrap.hidden = true;
     } else {
       el.state.hidden = true;
       el.state.replaceChildren();
+      delete el.state.dataset.view;
       el.boardWrap.hidden = false;
     }
+    workspace.render();
   }
 
   // ---------- projects ----------
@@ -1725,7 +1948,8 @@ textarea.input.comment-input { min-height: 72px; }
     url.searchParams.set('project', state.project);
     const target = linkedComment || pendingLink;
     const linked = target?.project === state.project;
-    const task = linked ? target.task : view === 'board' && drawerStack.at(-1);
+    const task = linked ? target.task : (view === 'board' || view === 'workspace') && drawerStack.at(-1);
+    if (workspace.isWorkspace() && !task) url.searchParams.delete('project');
     if (task) url.searchParams.set('task', task);
     else url.searchParams.delete('task');
     if (linked && target.comment) url.searchParams.set('comment', target.comment);
@@ -1739,21 +1963,41 @@ textarea.input.comment-input { min-height: 72px; }
 
   async function loadProjects(reselect) {
     const sequence = ++projectsRequestSequence;
-    const list = await getJson('/api/projects');
+    const params = new URLSearchParams(location.search);
+    const includeTasks = state.view === 'workspace' || (reselect && (!params.has('project') || params.get('view') === 'workspace'));
+    let body;
+    try {
+      body = await getJson('/api/workspace' + (includeTasks ? '?tasks=1' : ''));
+    } catch (e) {
+      if (sequence !== projectsRequestSequence) return;
+      state.catalogError = true;
+      throw e;
+    }
     if (sequence !== projectsRequestSequence) return;
-    // Deterministic "first alphabetical" (code points, Latin before Cyrillic) — same order as `project list`;
-    // localeCompare is locale-dependent (Cyrillic may sort first).
-    state.projects = (Array.isArray(list) ? list : []).slice().sort((a, b) => (String(a.name) < String(b.name) ? -1 : String(a.name) > String(b.name) ? 1 : 0));
+    state.catalogError = false;
+    state.settingsError = body.settings_error || null;
+    state.primary = body.primary;
+    state.projects = body.projects;
+    if (state.primary || !state.projects.some(p => p.name === state.primaryWarning)) state.primaryWarning = null;
+    state.projects = workspace.projects();
     state.started = true;
+    if (!state.projects.length && state.project) {
+      // The last folder may be temporarily offline. Clear cached work, but
+      // leave any open creation form bound to its original target.
+      closeSelector();
+      state.project = null;
+      resetBoard(true);
+    }
     const missing = !state.projects.some((p) => p.name === state.project);
-    if (reselect && missing) {
-      const params = new URLSearchParams(location.search);
+    if (reselect && missing && state.projects.length) {
       const requested = params.get('project');
       const linked = state.projects.find((p) => p.name === requested);
       const saved = storedProject();
-      const next = linked || state.projects.find((p) => p.name === saved) || state.projects[0];
-      state.project = next ? next.name : null;
-      resetBoard();
+      const next = linked || workspace.selected() || state.projects.find(p => p.name === saved && !p.unavailable)
+        || state.projects.find(p => !p.unavailable) || state.projects[0];
+      state.project = next.name;
+      // Another client can create the first project while someone is typing.
+      resetBoard(true);
       state.missingLink = !!(requested && !linked && next);
       const hasComment = params.has('comment');
       if (hasComment || params.has('task')) {
@@ -1767,7 +2011,12 @@ textarea.input.comment-input { min-height: 72px; }
         } else state.linkError = hasComment ? 'Неверная ссылка на комментарий.' : 'Неверная ссылка на задачу.';
       }
       // Restore once, only for a project returned by the server, never on a poll.
-      if (linked && !pendingLink) {
+      if (next && (!requested || linked)) {
+        const view = params.get('view');
+        if (view === 'workspace' || (view === 'projects' && !pendingLink)) state.view = view;
+        else if (!requested && (state.projects.length > 1 || state.settingsError || (state.primary && !workspace.selected()))) state.view = 'workspace';
+      }
+      if (linked && !linked.unavailable && !pendingLink) {
         const view = params.get('view');
         if (view === 'team' || view === 'brief' || view === 'risks') {
           state.view = 'team';
@@ -1777,36 +2026,66 @@ textarea.input.comment-input { min-height: 72px; }
         else if (view === 'search') state.view = 'search';
       }
     }
+    if (state.project && !hasCurrentProject() &&
+        (!workspace.isWorkspace() || state.loading || state.loaded || pendingLink)) {
+      // Do not open a failed project by default, even if it is the only one.
+      const view = workspace.isWorkspace() ? state.view : 'projects';
+      resetBoard(true);
+      state.view = view;
+    }
+    if (!el.projectCreateRoot.hidden) updateProjectChoices();
+    if (!el.formRoot.hidden) syncSubmitState();
     renderHeader();
     renderSelectorList();
     if (!el.selectorList.hidden) updateSelectorActive();
   }
 
+  // A poll can reorder or remove projects while the listbox is open.
+  // Keep the highlighted name independent of the current DOM position.
   function renderSelectorList() {
-    el.selectorList.replaceChildren(...state.projects.map((p, i) => {
-      // For the selected project the polled task list is the freshest count.
+    const { active, history } = workspace.groups();
+    if (history.some(p => p.name === selectorActive)) selectorExpanded = true;
+    const visible = selectorExpanded ? active.concat(history) : active;
+    const options = visible.map((p, i) => {
       const count = p.name === state.project && state.loaded ? state.tasks.length : p.task_count;
       const opt = h('div', {
         class: 'selector-option', role: 'option', id: 'selector-opt-' + i,
-        'aria-selected': String(p.name === state.project), 'data-index': i,
-      }, h('span', { text: p.name }), h('span', { class: 'mono', text: String(count) }));
-      opt.addEventListener('mousedown', (e) => e.preventDefault());
+        'aria-selected': String(p.name === state.project), 'data-name': p.name,
+        title: p.name + (p.primary ? ' · Основной' : ''),
+      }, h('span', { text: p.name }), h('span', { class: 'mono', text: p.primary ? '★ ' + count : String(count) }));
       opt.addEventListener('click', () => chooseProject(p.name));
       return opt;
-    }));
+    });
+    if (history.length && !selectorExpanded) {
+      // Project names cannot be empty. Reserve that value for the group.
+      const show = h('div', { class: 'selector-option selector-more', role:'option',
+        id:'selector-more', 'data-name':'', 'aria-selected':'false', text:'Без открытых задач (' + history.length + ')' });
+      show.onclick = () => {
+        selectorExpanded = true;
+        selectorActive = history[0].name;
+        renderSelectorList();
+        updateSelectorActive();
+      };
+      options.push(show);
+    }
+    el.selectorList.replaceChildren(...options);
+    if (!options.some(o => o.dataset.name === selectorActive)) selectorActive = null;
   }
 
   function updateSelectorActive() {
-    Array.from(el.selectorList.children).forEach((o, i) => o.classList.toggle('is-active', i === selectorActive));
-    const active = el.selectorList.children[selectorActive];
+    const active = Array.from(el.selectorList.children).find(o => o.dataset.name === selectorActive);
+    for (const o of el.selectorList.children) o.classList.toggle('is-active', o === active);
     if (active) {
       el.selectorBtn.setAttribute('aria-activedescendant', active.id);
-      if (active.scrollIntoView) active.scrollIntoView({ block: 'nearest' });
+      active.scrollIntoView({ block: 'nearest' });
+    } else {
+      el.selectorBtn.removeAttribute('aria-activedescendant');
     }
   }
   function openSelector() {
     if (!state.projects.length) return;
-    selectorActive = Math.max(0, state.projects.findIndex((p) => p.name === state.project));
+    selectorActive = state.project;
+    selectorExpanded = false;
     renderSelectorList();
     el.selectorList.hidden = false;
     el.selectorBtn.setAttribute('aria-expanded', 'true');
@@ -1820,9 +2099,13 @@ textarea.input.comment-input { min-height: 72px; }
   }
   function chooseProject(name) {
     closeSelector();
-    if (name === state.project) return;
-    state.project = name;
+    workspace.alignFilter(name);
     rememberProject(name);
+    if (name === state.project) {
+      if (workspace.isWorkspace()) el.boardNav.click();
+      return;
+    }
+    state.project = name;
     resetBoard();
     setSync('idle', 'обновление');
     renderHeader();
@@ -1834,7 +2117,11 @@ textarea.input.comment-input { min-height: 72px; }
 
   // ---------- tasks / polling ----------
   async function refreshTasks(preserveMoves = true) {
+    if (!hasCurrentProject()) return;
     const project = state.project;
+    const seq = ++taskReadSequence;
+    const generation = boardGeneration;
+    const current = () => seq === taskReadSequence && project === state.project && generation === boardGeneration;
     state.loading = true;
     if (!state.loaded) {
       clearTimeout(skeletonTimer);
@@ -1842,7 +2129,7 @@ textarea.input.comment-input { min-height: 72px; }
     }
     try {
       const body = await getJson('/api/tasks?project=' + encodeURIComponent(project) + '&attention=1');
-      if (project !== state.project) return;
+      if (!current()) return;
       clearTimeout(skeletonTimer);
       hideSkeletons();
       const tasks = Array.isArray(body && body.tasks) ? body.tasks : [];
@@ -1859,16 +2146,22 @@ textarea.input.comment-input { min-height: 72px; }
       state.loaded = true;
       setSync('ok', 'обновлено ' + fmtTime(new Date()));
       syncTasks(visibleTasks, withFlash);
-      if (pendingLink?.project === project) {
+      if (!el.formRoot.hidden && !el.formSubmit.hasAttribute('aria-busy') &&
+          $('form-target').value === project && $('form-parent').options.length === 1 && visibleTasks.length) {
+        formParents();
+      }
+      if (pendingLink?.project === project && el.formRoot.hidden && el.projectCreateRoot.hidden) {
         const target = pendingLink;
         pendingLink = null;
-        if (state.byId.has(target.task)) openDrawer(target.task, null, target.comment);
+        if (state.byId.has(target.task)) {
+          if (!returnToFamily(target.family, target.task)) openDrawer(target.task, target.origin || null, target.comment);
+        }
         else state.linkError = 'Задача #' + target.task + ' из ссылки недоступна.';
       } else if (!el.drawerRoot.hidden) activeComments?.refresh();
       if (state.view === 'team') team.refresh();
       if (state.view === 'search' && !withFlash) knowledge.refreshOwners();
     } catch (e) {
-      if (project !== state.project) return;
+      if (!current()) return;
       clearTimeout(skeletonTimer);
       hideSkeletons();
       state.loaded = true;
@@ -1882,8 +2175,8 @@ textarea.input.comment-input { min-height: 72px; }
         if (e.status === 404) loadProjects(false).catch(() => {});
       }
     } finally {
-      state.loading = false;
-      if (project === state.project) {
+      if (current()) {
+        state.loading = false;
         renderHeader();
         renderBanner();
         renderState();
@@ -1893,6 +2186,7 @@ textarea.input.comment-input { min-height: 72px; }
 
   function schedule(ms) {
     clearTimeout(pollTimer);
+    if (inflight && ms === 0) { pollSoon = true; return; }
     pollTimer = setTimeout(tick, ms === undefined ? POLL_MS : ms);
   }
 
@@ -1909,11 +2203,17 @@ textarea.input.comment-input { min-height: 72px; }
       renderHeader();
       renderBanner();
       renderState();
-      if (!state.project) return;
+      // The catalog already has the lightweight rows. Fetch a complete project
+      // only for its board, a requested drawer or an open task.
+      if (!state.project || (workspace.isWorkspace() && !pendingLink && el.drawerRoot.hidden)) {
+        if (state.started && !state.catalogError) setSync('ok', 'обновлено ' + fmtTime(new Date()));
+        return;
+      }
       await refreshTasks();
     } finally {
       inflight = false;
-      schedule();
+      schedule(pollSoon ? 0 : undefined);
+      pollSoon = false;
     }
   }
 
@@ -1959,19 +2259,19 @@ textarea.input.comment-input { min-height: 72px; }
     box.checked = t.human_accepted === true;
     const boxEl = h('span', { class: 'accept-box' });
     const err = h('p', { class: 'form-error', role: 'alert', hidden: true });
-    box.addEventListener('change', () => submitAccept(t.id, box, err));
+    box.addEventListener('change', () => submitAccept(t, box, err));
     return h('div', { class: 'field' },
       h('label', { class: 'accept-label' }, box, boxEl, 'Подтверждено человеком'),
       err);
   }
-  async function submitAccept(id, box, err) {
+  async function submitAccept(task, box, err) {
     const accepted = box.checked;
     box.disabled = true;
     hideFieldError(err);
     let ok = false;
     try {
-      await postJson('/api/tasks/' + id + '/accept?project=' + encodeURIComponent(state.project),
-        { accepted });
+      await postJson('/api/tasks/' + task.id + '/accept?project=' + encodeURIComponent(task.project),
+        { accepted, expected: { updated_at:task.updated_at, result:task.result || '', revision:task.workflow?.candidate?.revision ?? null } });
       ok = true;
       // Немедленный refetch (§4.4): drawer перерисуется, бейдж на карточке обновится.
       schedule(0);
@@ -2139,6 +2439,11 @@ textarea.input.comment-input { min-height: 72px; }
     const status = select.value;
     const current = state.byId.get(id);
     if (!current) return;
+    if (status === 'completed' && personal.action(current) === 'finish') {
+      select.value = prevStatus;
+      personal.finish(current);
+      return;
+    }
     // If trying to move to in_progress without owner, don't send request; show transfer block.
     if (status === 'in_progress' && !current.owner) {
       select.value = prevStatus;
@@ -2179,51 +2484,21 @@ textarea.input.comment-input { min-height: 72px; }
     renderDrawerWithTransfer(t);
   }
   function renderDrawerWithTransfer(t) {
-    el.drawerTitle.textContent = 'Задача #' + t.id;
-    el.drawerEdit.hidden = false;
-    const prio = priorityInfo(t);
-    replaceDrawerChildren(
-      h('div', { class: 'drawer-meta' },
-        h('span', { class: 'mono', text: '#' + t.id }),
-        h('span', { class: 'drawer-status' }, h('span', { class: 'dot ' + statusDot(t), 'aria-hidden': 'true' }), statusLabel(t)),
-        h('span', { class: 'card-priority' + (prio.key === 'critical' ? ' is-critical' : ''), 'data-priority': prio.key, text: prio.label }),
-        h('span', { text: knowledge.types[t.work_type] }),
-        t.claimed_by ? h('span', { class: 'drawer-claim mono', text: 'claim: ' + t.claimed_by }) : null,
-        t.reviewer ? h('span', { class: 'drawer-claim mono', text: 'ревьюер: ' + t.reviewer }) : null),
-      h('h3', { class: 'drawer-subject', text: t.subject }),
-      knowledge.tools(t),
-      team.history(t),
-      team.reports(t),
-      team.publish(t),
-      field('Исполнитель', t.owner ? h('span', { text: t.owner }) : h('span', { class: 'chip-none', text: 'не назначен' })),
-      t.workflow ? null : statusField(t),
-      workflowField(t),
-      t.description ? field('Описание', h('p', { class: 'drawer-desc', text: t.description })) : null,
-      // Result omitted in this temporary view to avoid duplicate string in HTML source
-      commentsField(t), // D2 (#65): лента и форма комментариев живут и в drawer с блоком передачи
-      t.status === 'completed' ? acceptField(t) : null,
-      field('Ждёт', idChips(t.blocked_by)),
-      field('Блокирует', idChips(t.blocks)),
-      h('dl', { class: 'drawer-time' },
-        h('dt', { text: 'Создана' }), h('dd', { text: fmtDateTime(t.created_at) }),
-        h('dt', { text: 'Обновлена' }), h('dd', { text: fmtDateTime(t.updated_at) })),
-      transferField(t), // show transfer block
-    );
-    drawerSnap = drawerSnapshot(t.id);
-    // Focus the owner input after render
-    setTimeout(() => {
-      const input = el.drawerBody.querySelector('.transfer-owner');
-      if (input) input.focus();
-    }, 0);
+    // Keep the entire task, including the result, attachments and review.
+    renderDrawer(t);
+    const target = el.drawerBody.querySelector('#personal-action') || el.drawerBody.querySelector('.transfer-owner');
+    target?.focus();
   }
-  // §8.3: блок передачи в разработку — только у backlog-таски, в конце drawer-body.
+  // Manual work starts immediately. The agent queue is a separate action.
   function transferField(t) {
     const input = h('input', { class: 'input transfer-owner', id: 'transfer-owner', type: 'text', autocomplete: 'off' });
     const err = h('p', { class: 'form-error', role: 'alert', hidden: true });
-    const btn = h('button', { type: 'button', class: 'btn btn-primary', text: 'Передать в разработку' });
+    const btn = h('button', { type: 'button', class: 'btn btn-primary', text: 'Начать работу' });
     btn.addEventListener('click', () => submitTransfer(t.id, input, btn, err));
-    return h('div', { class: 'transfer' },
-      h('label', { class: 'field-label', for: 'transfer-owner', text: 'Исполнитель' }),
+    return h('details', { class: 'transfer', open: pendingTransferForStatus === t.id },
+      h('summary', { text:'Назначить человеку' }),
+      h('p', { class:'field-hint', text:'Задача сразу перейдёт в работу. Агенты не получат её из очереди.' }),
+      h('label', { class: 'field-label', for: 'transfer-owner', text: 'Имя исполнителя' }),
       input, btn, err);
   }
   async function submitTransfer(id, input, btn, err) {
@@ -2234,7 +2509,7 @@ textarea.input.comment-input { min-height: 72px; }
     hideFieldError(err);
     let ok = false;
     try {
-      if (pendingTransferForStatus === id) {
+      if (pendingTransferForStatus === id && state.byId.get(id)?.status !== 'backlog') {
         await postJson('/api/tasks/' + id + '/status?project=' + encodeURIComponent(state.project),
           { status: 'in_progress', owner });
       } else {
@@ -2479,7 +2754,14 @@ textarea.input.comment-input { min-height: 72px; }
     const links = []
       .concat(Array.isArray(t.blocked_by) ? t.blocked_by : [], Array.isArray(t.blocks) ? t.blocks : [], t.activity?.source_ids || [])
       .map((rid) => state.byId.get(rid) || null);
-    return JSON.stringify([t, links]);
+    return JSON.stringify([t, links, personal.action(t), state.byId.get(t.parent)?.subject,
+      state.tasks.filter(x => x.parent === id).map(x => [x.id,x.subject,x.status])]);
+  }
+  function parentResult(parent) {
+    if (!parent?.result) return null;
+    return h('details', { class: 'parent-result' },
+      h('summary', { text: 'Результат задачи #' + parent.id }),
+      h('p', { class: 'drawer-desc', text: parent.result }));
   }
   function workflowField(task) {
     const flow = task.workflow;
@@ -2503,7 +2785,8 @@ textarea.input.comment-input { min-height: 72px; }
           showFieldError(error, e);
         } finally { submit.disabled = false; }
       });
-      return h('details', {}, h('summary', { text: 'Добавить проверку тестировщиком' }), form);
+      return h('details', {}, h('summary', { text: 'Добавить проверку тестировщиком' }),
+        parentResult(state.byId.get(task.parent)), form);
     }
     const outcomes = { passed: 'Проверка пройдена', failed: 'На доработку', expired: 'Аренда истекла',
       submitted: 'Передано на проверку', released: 'Возвращено в очередь', deleted: 'Снято', resumed: 'Продолжено в новой попытке' };
@@ -2817,19 +3100,39 @@ textarea.input.comment-input { min-height: 72px; }
   }
 
   document.addEventListener('click', e => {
-    const target=e.target.closest?.('[data-process-task],#process-btn');
-    if (target && state.project) window.TaskCraftProcesses.open(state.project, Number(target.dataset.processTask)||null);
+    const target = e.target.closest?.('[data-process-task],#process-btn,#inbox-nav');
+    if (target && state.project) {
+      window.TaskCraftProcesses.open(state.project, Number(target.dataset.processTask) || null, null, target.id === 'inbox-nav');
+    }
   });
+  function family(t) {
+    const children = state.tasks.filter(x => x.parent === t.id);
+    const make = h('button', { type: 'button', class: 'link-action', id: 'new-child', 'data-add-child': t.id, text: 'Создать подзадачу' });
+    make.onclick = () => openForm(t.id);
+    const total = children.length ? children.filter(x => x.status === 'completed').length + ' из ' + children.length : '';
+    const related = task => {
+      const link = h('button', { type: 'button', class: 'family-link' },
+        h('span', { class: 'dot ' + statusDot(task), title: statusLabel(task) }),
+        h('span', { class: 'line-id', text: '#' + task.id }), task.subject);
+      link.onclick = () => openDrawer(task.id);
+      return link;
+    };
+    const parent = state.byId.get(t.parent);
+    return h('section', { class: 'task-family' },
+      parent ? h('div', {}, h('span', { class: 'field-label', text: 'Часть задачи' }), related(parent)) : null,
+      h('div', { class: 'family-title' }, h('span', { text: 'Подзадачи' }), total, make),
+      children.map(related));
+  }
   function renderDrawer(t) {
     el.drawerTitle.textContent = 'Задача #' + t.id;
     el.drawerEdit.hidden = editingTaskId === t.id;
     const prio = priorityInfo(t);
     const meta = h('div', { class: 'drawer-meta' },
-      h('span', { class: 'mono', text: '#' + t.id }),
+      h('span', { class: 'task-origin', text: state.project }),
       h('span', { class: 'drawer-status' }, h('span', { class: 'dot ' + statusDot(t), 'aria-hidden': 'true' }), statusLabel(t)),
       h('span', { class: 'card-priority' + (prio.key === 'critical' ? ' is-critical' : ''), 'data-priority': prio.key, text: prio.label }),
       h('span', { text: knowledge.types[t.work_type] }),
-      t.claimed_by && !t.activity?.managed ? h('span', { class: 'drawer-claim mono', text: 'claim: ' + t.claimed_by }) : null,
+      t.claimed_by && !t.activity?.managed ? h('span', { class: 'drawer-claim', text: 'Взял в работу ' + t.claimed_by }) : null,
       t.reviewer ? h('span', { class: 'drawer-claim mono', text: 'ревьюер: ' + t.reviewer }) : null);
     if (editingTaskId === t.id) {
       replaceDrawerChildren(meta, editForm(t, editSessionGeneration));
@@ -2839,28 +3142,33 @@ textarea.input.comment-input { min-height: 72px; }
     replaceDrawerChildren(
       meta,
       h('h3', { class: 'drawer-subject', text: t.subject }),
-      knowledge.tools(t),
-      team.history(t),
-      team.reports(t),
+      personal.panel(t),
+      jira.source(t),
+      h('div', { class: 'task-properties' },
+        t.activity?.managed && !t.owner ? null : field(t.activity?.latest?.delegation || t.activity?.offer ? 'Владелец' : 'Исполнитель',
+          t.owner ? h('span', { text: t.owner }) : h('span', { class: 'chip-none', text: 'Не назначен' })),
+        t.workflow ? null : statusField(t)),
       team.publish(t),
-      t.activity?.managed && !t.owner ? null : field(t.activity?.latest?.delegation || t.activity?.offer ? 'Владелец' : 'Исполнитель',
-        t.owner ? h('span', { text: t.owner }) : h('span', { class: 'chip-none', text: 'не назначен' })),
-      t.workflow ? null : statusField(t),
       workflowField(t),
+      ((t.status === 'backlog' && !t.workflow && !t.claimed_by && !t.activity?.managed && t.work_type === 'general')
+        || pendingTransferForStatus === t.id) ? transferField(t) : null,
       reviewField(t),
-      h('button', { type:'button', class:'btn btn-quiet', 'data-process-task':t.id, text:'Решения, материалы и подзадачи' }),
-      prWatchField(t),
       t.description ? field('Описание', h('p', { class: 'drawer-desc', text: t.description })) : null,
       t.result ? field('Ответ исполнителя', h('p', { class: 'drawer-desc', text: t.result })) : null,
-      attachmentsField(t),
-      commentsField(t),
       t.status === 'completed' ? acceptField(t) : null,
-      field('Ждёт', idChips(t.blocked_by)),
-      field('Блокирует', idChips(t.blocks)),
+      attachmentsField(t),
+      t.blocked_by?.length ? field('Ждёт', idChips(t.blocked_by)) : null,
+      t.blocks?.length ? field('Блокирует', idChips(t.blocks)) : null,
+      family(t),
+      team.history(t),
+      team.reports(t),
+      prWatchField(t),
+      knowledge.tools(t),
+      h('button', { type:'button', class:'btn btn-quiet', 'data-process-task':t.id, text:'Решения, материалы и подзадачи' }),
+      commentsField(t),
       h('dl', { class: 'drawer-time' },
         h('dt', { text: 'Создана' }), h('dd', { text: fmtDateTime(t.created_at) }),
         h('dt', { text: 'Обновлена' }), h('dd', { text: fmtDateTime(t.updated_at) })),
-      (t.status === 'backlog' || pendingTransferForStatus === t.id) ? transferField(t) : null,
     );
     drawerSnap = drawerSnapshot(t.id);
     // Clear pending transfer state if this task is no longer pending transfer
@@ -2871,6 +3179,7 @@ textarea.input.comment-input { min-height: 72px; }
   function openDrawer(id, origin, comment = null) {
     const t = state.byId.get(id);
     if (!t) return;
+    pendingLink = null;
     linkedComment = comment ? { project: state.project, task: id, comment } : null;
     state.linkError = '';
     activeComments = null;
@@ -2904,7 +3213,13 @@ textarea.input.comment-input { min-height: 72px; }
     invalidateEditSession();
     markOpen(null);
     if (!wasOpen) return;
-    if (returnTo && returnTo.isConnected && !returnTo.closest('[hidden]')) { returnTo.focus(); return; }
+    // A poll may have replaced the row. Its identity spans the project and task number.
+    const row = returnTo?.dataset.row;
+    const previous = row ? Array.from(document.querySelectorAll('[data-row]'))
+      .find(node => node.dataset.row === row && node.getClientRects().length) : returnTo;
+    if (previous?.getClientRects().length) { previous.focus(); return; }
+    if (workspace.isWorkspace()) { $('workspace-filter').focus(); return; }
+    if (!$('list-view').hidden) { $('board-filter').focus(); return; }
     const first = el.board.querySelector('.col:not([hidden]) .card-subject');
     if (first && !el.boardWrap.hidden) first.focus();
     else el.sync.focus();
@@ -3043,6 +3358,7 @@ textarea.input.comment-input { min-height: 72px; }
 
   function openProjectPage() {
     if (!state.project) return;
+    pendingLink = null;
     projectEditGeneration += 1;
     closeDrawer();
     closeForm();
@@ -3146,21 +3462,60 @@ textarea.input.comment-input { min-height: 72px; }
   function syncProjectCreateSubmit() {
     const empty = el.projectCreateName.value.trim() === '';
     const busy = el.projectCreateSubmit.getAttribute('aria-busy') === 'true';
-    el.projectCreateSubmit.disabled = busy || empty;
-    el.projectCreateSubmit.title = empty ? 'Заполните название' : '';
+    const separate = !$('separate-choice').hidden;
+    const duplicate = state.projects.find(p => p.name.toLocaleLowerCase('ru') === el.projectCreateName.value.trim().toLocaleLowerCase('ru'));
+    $('duplicate-open').hidden = !duplicate || duplicate.unavailable;
+    $('duplicate-open').onclick = () => {
+      if (!duplicate || duplicate.unavailable) return;
+      closeProjectCreate(false);
+      chooseProject(duplicate.name);
+    };
+    const target = $('reuse-project').value;
+    $('reuse-task').disabled = busy || !state.projects.some(p => p.name === target && !p.unavailable);
+    const hint = empty ? 'Заполните название' : duplicate ? 'Такой проект уже есть' :
+      separate && !$('separate-project').checked ? 'Подтвердите создание отдельного проекта' : '';
+    $('duplicate-note').hidden = !duplicate;
+    el.projectCreateSubmit.disabled = busy || !!hint || !!state.settingsError || state.catalogError;
+    el.projectCreateSubmit.title = hint;
+  }
+
+  function updateProjectChoices(opening = false) {
+    if (el.projectCreateSubmit.hasAttribute('aria-busy')) return;
+    // Never turn an explicit separate-project draft into a first-project
+    // request (including the primary switch) while the person is typing.
+    const existing = state.projects.length > 0 || (!opening && !$('separate-choice').hidden);
+    const reuse = $('reuse-project');
+    const key = JSON.stringify([state.primary, state.projects.map(p => [p.name, p.unavailable]).sort()]);
+    const groups = JSON.stringify(state.projects.filter(p => workspace.historical(p)).map(p => p.name).sort());
+    const changed = opening || reuse.dataset.key !== key;
+    if (changed || reuse.dataset.groups !== groups) {
+      reuse.dataset.key = key;
+      reuse.dataset.groups = groups;
+      const current = workspace.isWorkspace() ? $('workspace-project').value : state.project;
+      const previous = opening ? current || workspace.selected()?.name || '' : reuse.value;
+      workspace.projectOptions(reuse, 'Выберите проект', previous);
+      $('reuse-panel').hidden = !state.projects.length;
+      $('separate-choice').hidden = !existing;
+      if (changed) $('separate-project').checked = false;
+      $('primary-choice').hidden = existing;
+      if (opening || !existing) $('first-primary').checked = !existing;
+    }
+    syncProjectCreateSubmit();
   }
 
   function openProjectCreate(origin) {
+    if (state.settingsError || state.catalogError) return;
+    pendingLink = null;
     projectCreateGeneration += 1;
     projectCreateReturnFocus = origin || el.newProjectBtn;
     closeSelector();
     closeDrawer();
     closeForm();
-    for (const control of el.projectCreateForm.querySelectorAll('input, button')) control.disabled = false;
+    for (const control of el.projectCreateForm.querySelectorAll('input, select, button')) control.disabled = false;
     el.projectCreateSubmit.removeAttribute('aria-busy');
     el.projectCreateName.value = '';
     hideFieldError(el.projectCreateError);
-    syncProjectCreateSubmit();
+    updateProjectChoices(true);
     el.projectCreateRoot.hidden = false;
     el.projectCreateName.focus();
   }
@@ -3173,8 +3528,8 @@ textarea.input.comment-input { min-height: 72px; }
     projectCreateReturnFocus = null;
     el.projectCreateSubmit.removeAttribute('aria-busy');
     if (!restoreFocus) return;
-    if (returnTo && returnTo.isConnected) returnTo.focus();
-    else el.newProjectBtn.focus();
+    if (returnTo?.getClientRects().length) returnTo.focus();
+    else ($('empty-project-create') || el.newProjectBtn).focus();
   }
 
   async function submitProjectCreate(event) {
@@ -3184,28 +3539,37 @@ textarea.input.comment-input { min-height: 72px; }
     const session = projectCreateGeneration;
     hideFieldError(el.projectCreateError);
     el.projectCreateSubmit.setAttribute('aria-busy', 'true');
-    for (const control of el.projectCreateForm.querySelectorAll('input, button')) control.disabled = true;
+    for (const control of el.projectCreateForm.querySelectorAll('input, select, button')) control.disabled = true;
     el.projectCreateClose.focus();
     try {
-      const created = await postJson('/api/projects', { name });
+      const separate = !$('separate-choice').hidden && $('separate-project').checked;
+      const primary = !$('primary-choice').hidden && $('first-primary').checked;
+      const created = await postJson('/api/projects', { name, first: !separate, separate, primary });
       if (session !== projectCreateGeneration) return;
       projectsRequestSequence += 1;
+      const selectedPrimary = primary && !created.primary_warning;
+      if (created.primary_warning) state.primaryWarning = created.name;
       state.projects = state.projects
         .filter((project) => project.name !== created.name)
-        .concat({ name: created.name, created_at: created.created_at, task_count: 0 })
+        .concat({ name: created.name, created_at: created.created_at, task_count: 0, open_count: 0, primary: selectedPrimary })
         .sort((a, b) => (String(a.name) < String(b.name) ? -1 : String(a.name) > String(b.name) ? 1 : 0));
       state.started = true;
+      if (selectedPrimary) state.primary = created.name;
       closeProjectCreate(false);
       chooseProject(created.name);
       el.newTaskBtn.focus();
     } catch (e) {
       if (session !== projectCreateGeneration) return;
-      showFieldError(el.projectCreateError, e);
+      if (e.status === 409) {
+        el.projectCreateError.textContent = 'Список проектов изменился. Проверьте выбор перед созданием.';
+        el.projectCreateError.hidden = false;
+        schedule(0);
+      } else showFieldError(el.projectCreateError, e);
     } finally {
       if (session === projectCreateGeneration && !el.projectCreateRoot.hidden) {
         el.projectCreateSubmit.removeAttribute('aria-busy');
-        for (const control of el.projectCreateForm.querySelectorAll('input, button')) control.disabled = false;
-        syncProjectCreateSubmit();
+        for (const control of el.projectCreateForm.querySelectorAll('input, select, button')) control.disabled = false;
+        updateProjectChoices();
         el.projectCreateName.focus();
       }
     }
@@ -3214,8 +3578,13 @@ textarea.input.comment-input { min-height: 72px; }
   // ---------- create form (§8.2) ----------
   function syncSubmitState() {
     const empty = el.formSubject.value.trim() === '';
-    el.formSubmit.disabled = empty;
-    if (empty) el.formSubmit.title = 'Заполните название';
+    const target = $('form-target').value;
+    const missing = !!target && !state.projects.some(p => p.name === target && !p.unavailable);
+    $('form-unavailable').hidden = !missing;
+    el.formSubmit.disabled = empty || !target || missing || el.formSubmit.hasAttribute('aria-busy');
+    if (missing) el.formSubmit.title = 'Проект недоступен';
+    else if (!target) el.formSubmit.title = 'Выберите проект';
+    else if (empty) el.formSubmit.title = 'Заполните название';
     else el.formSubmit.removeAttribute('title');
   }
   function showFormError(text) {
@@ -3226,12 +3595,42 @@ textarea.input.comment-input { min-height: 72px; }
     el.formError.textContent = '';
     el.formError.hidden = true;
   }
-  function openForm() {
+  function showParent() {
+    const parent = Number($('form-parent').value);
+    $('form-title').textContent = parent ? 'Новая подзадача' : 'Новая задача';
+    const details = $('form-target').value === state.project && parentResult(state.byId.get(parent));
+    if (details) details.id = 'form-context';
+    $('parent-result').replaceChildren(...(details ? [details] : []));
+  }
+  function formParents(parent) {
+    const project = $('form-target').value;
+    const rows = state.projects.find(p => p.name === project)?.tasks;
+    const tasks = project === state.project && state.loaded && (!workspace.isWorkspace() || parent)
+      ? state.tasks : rows || [];
+    $('form-parent').replaceChildren(h('option', { value: '', text: 'Самостоятельная задача' }),
+      ...tasks.map(t => h('option', { value: t.id, text: '#' + t.id + ' ' + t.subject })));
+    $('form-parent').value = parent ? String(parent) : '';
+    showParent();
+    syncSubmitState();
+  }
+  function openForm(parent = null) {
     if (!state.project) return;
-    // Форма и drawer взаимоисключающи (§8.2); черновик не сохраняем.
+    formGeneration++;
+    pendingLink = null;
+    updateAddress();
+    for (const control of el.formRoot.querySelectorAll('input,textarea,select')) control.disabled = false;
+    formOrigin = parent && drawerStack.at(-1) === parent
+      ? { project: state.project, stack: [...drawerStack], origin: drawerReturnFocus, comment: linkedComment?.comment }
+      : null;
     closeProjectCreate(false);
     closeDrawer();
     el.formProject.textContent = state.project;
+    const global = workspace.isWorkspace() && !parent;
+    el.formProject.hidden = global;
+    $('form-target').hidden = !global;
+    workspace.projectOptions($('form-target'), 'Выберите проект');
+    $('form-target').value = global ? $('workspace-project').value || workspace.selected()?.name || '' : state.project;
+    formParents(parent);
     el.formSubject.value = '';
     el.formDescription.value = '';
     el.formPriority.value = 'medium';
@@ -3242,34 +3641,70 @@ textarea.input.comment-input { min-height: 72px; }
   }
   function closeForm() {
     if (el.formRoot.hidden) return;
+    formGeneration++;
+    formOrigin = null;
+    $('parent-result').replaceChildren();
     el.formRoot.hidden = true;
     el.formSubmit.removeAttribute('aria-busy');
-    if (!el.newTaskBtn.disabled) el.newTaskBtn.focus();
+    ($('empty-project-create') || $('empty-task-create') || el.newTaskBtn).focus();
+  }
+  function returnToFamily(path, child) {
+    if (!path || path.project !== state.project || !state.byId.has(path.stack.at(-1))) return false;
+    const ids = path.stack.filter(id => state.byId.has(id));
+    const target = child || ids.pop();
+    drawerStack.push(...ids);
+    drawerReturnFocus = path.origin;
+    openDrawer(target, path.origin, child ? null : path.comment);
+    return true;
+  }
+  function cancelForm() {
+    const path = formOrigin;
+    closeForm();
+    returnToFamily(path);
   }
   async function submitCreateForm() {
     const subject = el.formSubject.value.trim();
     if (!subject || el.formSubmit.disabled) return;
-    // Только ключи контракта: {project, subject, description?, priority?} (§8.2).
-    const payload = { project: state.project, subject, priority: el.formPriority.value };
+    // The target and parent are captured together, never inferred after an async write.
+    const payload = { project: $('form-target').value, subject, priority: el.formPriority.value };
+    if (!payload.project) return;
+    if ($('form-parent').value) payload.parent = Number($('form-parent').value);
     if (el.formDescription.value !== '') payload.description = el.formDescription.value;
     el.formSubmit.disabled = true;
     el.formSubmit.setAttribute('aria-busy', 'true');
+    const session = formGeneration;
+    const controls = el.formRoot.querySelectorAll('input,textarea,select');
+    for (const control of controls) control.disabled = true;
+    el.formClose.focus();
     hideFormError();
     try {
       const created = await postJson('/api/tasks', payload);
+      if (session !== formGeneration) { schedule(0); return; }
+      taskReadSequence++;
+      state.loading = false;
+      const family = payload.parent && payload.parent === formOrigin?.stack.at(-1) ? formOrigin : null;
       closeForm();
-      if (state.project === payload.project && ['search','team'].includes(state.view)) {
-        await refreshTasks();
-        if (state.project === payload.project) openDrawer(created.id,el.newTaskBtn);
+      if (state.view !== 'board' || !state.tasks.length || payload.parent || $('board-filter').value || workspace.hasBatch()) {
+        if (state.project !== payload.project) chooseProject(payload.project);
+        pendingLink = {project: payload.project, task: created.id, family};
+        if (!family) {
+          workspace.setBatch([]);
+          $('board-filter').value = '';
+        }
       }
-      if (state.project === payload.project && state.stage && state.stage !== 'backlog') selectStage('');
+      if (!family && state.project === payload.project && state.stage && state.stage !== 'backlog') selectStage('');
       // Немедленный внеочередной refetch (§4.4); changed-подсветка — общим диффом.
       schedule(0);
+      if (inflight) await refreshTasks();
     } catch (e) {
+      if (session !== formGeneration) return;
       showFormError(e.network ? 'Сервер taskcraft ui не отвечает' : e.message);
-      syncSubmitState();
     } finally {
-      el.formSubmit.removeAttribute('aria-busy');
+      if (session === formGeneration) {
+        el.formSubmit.removeAttribute('aria-busy');
+        for (const control of controls) control.disabled = false;
+        syncSubmitState();
+      }
     }
   }
 
@@ -3279,13 +3714,12 @@ textarea.input.comment-input { min-height: 72px; }
     try { localStorage.setItem(RECIPIENT_KEY, attentionRecipient); } catch {}
     renderAttention();
   });
-  document.addEventListener('taskcraft:process-change', (event) => {
-    if (event.detail === state.project) schedule(0);
-  });
+  document.addEventListener('taskcraft:process-change', () => schedule(0));
   el.sync.addEventListener('click', () => tick());
-  el.showEmpty.addEventListener('change', updateColumns);
+  el.showEmpty.addEventListener('change', () => { updateColumns(); workspace.boardLayout(); });
   el.stageSelect.addEventListener('change', () => selectStage(el.stageSelect.value));
   el.boardNav.addEventListener('click', () => {
+    pendingLink = null;
     if (state.view === 'project') closeProjectPage();
     state.view = 'board';
     renderState();
@@ -3297,6 +3731,7 @@ textarea.input.comment-input { min-height: 72px; }
     $, h, state, getJson, postJson, openDrawer, closeDrawer, refreshTasks, statusLabel, statusDot, copyText, updateAddress, STATUSES, PRIORITIES,
     openSearch() {
       if (!state.project) return;
+      pendingLink = null;
       closeSelector();
       state.view = 'search';
       renderHeader();
@@ -3307,26 +3742,88 @@ textarea.input.comment-input { min-height: 72px; }
     $, h, state, getJson, postJson, openDrawer, refreshTasks, statusLabel, fmtDateTime, knowledge,
     openTeam() {
       if (!state.project) return;
+      pendingLink = null;
       closeSelector();
       state.view = 'team';
       renderHeader();
       renderState();
     }
   });
+  const personal = window.TaskCraftPersonal({ $, h, state, postJson, refreshTasks, schedule, selectStage, waitingFor, openDrawer });
+  const workspace = window.TaskCraftWorkspace({
+    $, h, state, statusLabel, statusDot, priorityInfo, fmtDateTime, postJson, openDrawer,
+    renderState, loadProjects, chooseProject, openProjectCreate, openForm,
+    showView(view) {
+      closeSelector();
+      closeDrawer();
+      pendingLink = null;
+      state.view = view;
+      renderState();
+      if (view === 'workspace') loadProjects(false).then(renderState).catch(() => schedule(0));
+    },
+    focusProject(name) {
+      if (!name) return;
+      rememberProject(name);
+      if (name === state.project) return;
+      state.project = name;
+      resetBoard();
+      state.view = 'workspace';
+      renderHeader();
+      renderState();
+      schedule(0);
+    },
+    selectTask(task, origin) {
+      if (state.project !== task.project) {
+        state.project = task.project;
+        resetBoard();
+        state.view = 'workspace';
+      }
+      pendingLink = { project: task.project, task: task.id, origin };
+      renderHeader();
+      renderState();
+      refreshTasks();
+    }
+  });
+  const jira = window.TaskCraftJira({
+    $, h, state, workspace, postJson, openDrawer, chooseProject,
+    async imported(name, ids = []) {
+      if (state.project !== name || workspace.isWorkspace()) chooseProject(name);
+      state.view = 'board';
+      $('board-filter').value = '';
+      workspace.setBatch(ids);
+      if (ids.length === 1) pendingLink = {project:name, task:ids[0]};
+      selectStage('');
+      renderState();
+      await refreshTasks();
+      if (ids.length > 1 && state.project === name && state.view === 'board') $('clear-jira-batch').focus();
+      schedule(0);
+    },
+  });
   el.selectorBtn.addEventListener('click', () => {
     if (el.selectorList.hidden) openSelector(); else closeSelector();
   });
-  el.selectorBtn.addEventListener('keydown', (e) => {
-    const n = state.projects.length;
-    const open = !el.selectorList.hidden;
-    const move = (next) => { e.preventDefault(); selectorActive = (next + n) % n; updateSelectorActive(); };
-    if (e.key === 'ArrowDown') { if (!open) openSelector(); else move(selectorActive + 1); }
-    else if (e.key === 'ArrowUp') { if (!open) openSelector(); else move(selectorActive - 1); }
-    else if (open && e.key === 'Home') move(0);
-    else if (open && e.key === 'End') move(n - 1);
-    else if (open && e.key === 'Enter') { e.preventDefault(); chooseProject(state.projects[selectorActive].name); }
-    else if (open && e.key === 'Escape') { e.preventDefault(); closeSelector(); }
-    else if (!open && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); openSelector(); }
+  el.selectorList.addEventListener('mousedown', e => e.preventDefault());
+  el.selectorBtn.addEventListener('keydown', e => {
+    const keys = ['ArrowDown', 'ArrowUp', 'Enter', ' '];
+    if (el.selectorList.hidden) {
+      if (keys.includes(e.key)) { e.preventDefault(); openSelector(); }
+      return;
+    }
+    if (!keys.concat(['Home','End','Escape']).includes(e.key)) return;
+    e.preventDefault();
+    if (e.key === 'Escape') return closeSelector();
+    const options = Array.from(el.selectorList.children);
+    const n = options.length;
+    if (!n) return;
+    const i = options.findIndex(o => o.dataset.name === selectorActive);
+    if (e.key === 'Enter' || e.key === ' ') {
+      options[i]?.click();
+      return;
+    }
+    const next = e.key === 'Home' ? 0 : e.key === 'End' ? n - 1 :
+      e.key === 'ArrowDown' ? (i + 1) % n : i < 0 ? n - 1 : (i + n - 1) % n;
+    selectorActive = options[next].dataset.name;
+    updateSelectorActive();
   });
   el.selectorBtn.addEventListener('blur', () => { setTimeout(() => { if (!el.selector.contains(document.activeElement)) closeSelector(); }, 0); });
 
@@ -3349,7 +3846,7 @@ textarea.input.comment-input { min-height: 72px; }
     if (e.key !== 'Tab') return;
     // В drawer v0.4 есть поля ввода (§8.3, §8.4) — trap держит и их; select/textarea нужны
     // ленте комментариев и блоку передачи (#65/D4), иначе Tab глотается на единственном «×».
-    const focusables = el.drawerRoot.querySelectorAll('button:not([disabled]):not([hidden]), input:not([disabled]), select:not([disabled]), textarea:not([disabled])');
+    const focusables = tabStops(el.drawerRoot);
     if (!focusables.length) return;
     const first = focusables[0];
     const last = focusables[focusables.length - 1];
@@ -3372,13 +3869,25 @@ textarea.input.comment-input { min-height: 72px; }
   el.newProjectBtn.addEventListener('click', (event) => openProjectCreate(event.currentTarget));
   el.projectCreateForm.addEventListener('submit', submitProjectCreate);
   el.projectCreateName.addEventListener('input', syncProjectCreateSubmit);
+  $('reuse-project').onchange = syncProjectCreateSubmit;
+  $('separate-project').onchange = syncProjectCreateSubmit;
+  $('reuse-task').onclick = () => {
+    const name = $('reuse-project').value;
+    if (!name) return;
+    const subject = el.projectCreateName.value.trim();
+    closeProjectCreate(false);
+    chooseProject(name);
+    openForm();
+    if (subject !== name) el.formSubject.value = subject;
+    syncSubmitState();
+  };
   el.projectCreateClose.addEventListener('click', () => closeProjectCreate());
   el.projectCreateCancel.addEventListener('click', () => closeProjectCreate());
   el.projectCreateBackdrop.addEventListener('click', () => closeProjectCreate());
   el.projectCreateRoot.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') { e.preventDefault(); closeProjectCreate(); return; }
     if (e.key !== 'Tab') return;
-    const focusables = el.projectCreateRoot.querySelectorAll('button:not([disabled]):not([hidden]), input:not([disabled])');
+    const focusables = tabStops(el.projectCreateRoot);
     if (!focusables.length) return;
     const first = focusables[0];
     const last = focusables[focusables.length - 1];
@@ -3386,16 +3895,22 @@ textarea.input.comment-input { min-height: 72px; }
     else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
   });
 
-  el.newTaskBtn.addEventListener('click', openForm);
-  el.formClose.addEventListener('click', closeForm);
-  el.formCancel.addEventListener('click', closeForm);
-  el.formBackdrop.addEventListener('click', closeForm);
+  el.newTaskBtn.addEventListener('click', () => openForm());
+  $('form-target').onchange = () => formParents();
+  $('form-parent').onchange = showParent;
+  el.formClose.addEventListener('click', cancelForm);
+  el.formCancel.addEventListener('click', cancelForm);
+  el.formBackdrop.addEventListener('click', cancelForm);
   el.formSubject.addEventListener('input', syncSubmitState);
   el.formSubmit.addEventListener('click', submitCreateForm);
+  function tabStops(root) {
+    return Array.from(root.querySelectorAll('button:enabled,input:enabled,textarea:enabled,select:enabled,a[href],summary,[tabindex]'))
+      .filter(n => n.tabIndex >= 0 && !n.matches(':disabled') && n.getClientRects().length);
+  }
   el.formRoot.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape') { e.preventDefault(); closeForm(); return; }
+    if (e.key === 'Escape') { e.preventDefault(); cancelForm(); return; }
     if (e.key !== 'Tab') return;
-    const focusables = el.formRoot.querySelectorAll('button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled])');
+    const focusables = tabStops(el.formRoot);
     if (!focusables.length) return;
     const first = focusables[0];
     const last = focusables[focusables.length - 1];

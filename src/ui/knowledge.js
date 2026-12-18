@@ -27,6 +27,7 @@ window.TaskCraftKnowledge = function ({
     acceptance: 'Приёмка',
   };
   const labels = {
+    jira: 'Jira',
     subject: 'Заголовок',
     description: 'Описание',
     result: 'Результат',

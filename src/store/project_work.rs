@@ -19,6 +19,8 @@ pub(super) struct ProjectWork {
     pub(super) assignments: team::History,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) sources: BTreeMap<u64, knowledge::SourceBook>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) jira: BTreeMap<u64, jira::JiraSnapshot>,
     pub(super) parents: BTreeMap<u64, u64>,
     templates: Vec<Template>,
     decisions: Vec<Decision>,
@@ -71,6 +73,24 @@ impl ProjectWork {
 
     pub(super) fn undecided_versions(&self) -> impl Iterator<Item = (u64, u32, i64)> + '_ {
         self.pending_materials().map(|s| (s.task, s.version, s.at))
+    }
+
+    /// Count the same actions as decisions_inbox(true) without materializing any question text.
+    pub(super) fn inbox_count(&self, tasks: &[Task]) -> usize {
+        let mut actions = self
+            .open_questions()
+            .map(|q| q.task)
+            .chain(self.pending_materials().map(|s| s.task))
+            .peekable();
+        if actions.peek().is_none() {
+            return 0;
+        }
+        let visible: BTreeSet<_> = tasks
+            .iter()
+            .filter(|t| t.status != Status::Deleted)
+            .map(|t| t.id)
+            .collect();
+        actions.filter(|id| visible.contains(id)).count()
     }
 
     pub(super) fn pending_actions(&self, mut add: impl FnMut(u64, String)) {
@@ -879,12 +899,8 @@ impl Store {
     pub fn board_snapshot(&self, project: &str) -> Result<Value> {
         let dir = self.project_dir(project)?;
         let data = self.load_tasks(&dir, project)?;
-        let tasks: Vec<_> = data
-            .tasks
-            .iter()
-            .filter(|t| t.status != Status::Deleted)
-            .map(|t| self.view(&data, t))
-            .collect();
+        let selected = data.tasks.iter().filter(|t| t.status != Status::Deleted);
+        let tasks = self.batch_views(&data, selected);
         let visible: BTreeSet<_> = tasks.iter().map(|t| t.task.id).collect();
         let ts = now();
         let activity = team::board_activity(&data, &ts, || self.load_agents(&dir, project).ok());
@@ -1102,6 +1118,8 @@ mod tests {
         .unwrap()["id"]
             .clone();
         let snapshot = || store.board_snapshot("p").unwrap()["attention"].clone();
+        let count = || store.workspace_overview(false).unwrap().projects[0].inbox_count;
+        assert_eq!(count(), 1);
         let brief = || store.team_view("p", None, Some(2000)).unwrap();
         assert_eq!(snapshot()["questions"][0]["id"], id);
         assert!(
@@ -1118,6 +1136,7 @@ mod tests {
             json!([{"task":1,"version":2,"author":"Sam"}])
         );
         let summary = brief();
+        assert_eq!(count(), 2);
         let text = summary["text"].as_str().unwrap();
         assert!(text.contains("версия 2 ждёт решения"));
         assert!(!text.contains("версия 1"));

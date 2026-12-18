@@ -79,7 +79,7 @@ async (page) => {
   }
   // Start in the destination card. Pin evidence from a filtered result, not a copy
   // of the current comment. A second client may update it or change the list.
-  await page.getByText('Сбросить', { exact: true }).click();
+  await page.locator('#knowledge').getByRole('button', { name: 'Сбросить', exact: true }).click();
   await search('#' + second.id);
   const title = page.locator('#find-results .hit-title');
   await title.click();

@@ -15,6 +15,7 @@ async (page) => {
   const links = area => area.getByRole('link', { name: 'Открыть карточку', exact: true });
   const filter = dialog.getByLabel('Адресат', { exact: true });
   const blocked = [];
+  let localReads = 0, hiddenTask = null;
   let failNext = null;
   const guard = route => {
     const request = route.request(), url = new URL(request.url());
@@ -25,6 +26,10 @@ async (page) => {
     if (url.pathname + url.search === failNext) {
       failNext = null;
       return route.fulfill({ status: 503, json: { error: 'Offline fixture' } });
+    }
+    if (url.pathname === '/api/processes') {
+      localReads++;
+      if (hiddenTask) return route.fulfill({ json:hiddenTask });
     }
     return route.continue();
   };
@@ -52,6 +57,16 @@ async (page) => {
   await page.route('**/*', guard);
   try {
     await page.setViewportSize({ width: 1366, height: 800 });
+    check(await page.locator('#inbox-count').textContent() === '4', 'Incorrect workspace count');
+    await page.locator('#inbox-nav').click();
+    await fullQueue();
+    check(localReads === 0 && !await dialog.locator('nav').count(), 'Global inbox loaded project forms');
+    await filter.fill('absent');
+    await button('Закрыть').click();
+    await page.locator('#inbox-nav').click();
+    await fullQueue();
+    check(await filter.inputValue() === '', 'An old recipient silently hid the queue');
+    await button('Закрыть').click();
     await page.locator('#process-btn').click();
     await visible('Решения по всем проектам');
     await fullQueue();
@@ -96,6 +111,16 @@ async (page) => {
     check(await button('Отправить вопрос').isVisible() && await dialog.getByText(unavailable).isHidden(),
       'Local form was not restored');
     await fullQueue();
+    await button('Закрыть').click();
+    await page.setViewportSize({width:1366, height:800});
+    await page.locator('.card[data-id="2"] .card-subject').click();
+    hiddenTask = await (await page.request.get(start.origin + '/api/processes?project=lab1')).json();
+    hiddenTask.tasks = hiddenTask.tasks.filter(t => t.id !== 2);
+    await page.locator('[data-process-task="2"]').click();
+    await visible('Задача больше недоступна.');
+    check(!await dialog.locator('form').count(), 'A different task was selected silently');
+    await button('Закрыть').click();
+    await page.locator('#drawer-close').click();
     check(!blocked.length, 'Unexpected requests: ' + blocked.join(', '));
     return 'Decisions OK: 3 cards, 4 actions, links, v2, filter, inbox and project recovery, 320/375/1366';
   } finally {

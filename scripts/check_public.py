@@ -21,6 +21,7 @@ SENSITIVE = re.compile(
     rb"|https?://[^\s/:@]+:[^\s/@]+@")
 PRIVATE = re.compile(
     rb"^(?:data/|target/)|(?:^|/)(?:\.(?:codex|qwen|taskcraft|serena|playwright-mcp)/"
+    rb"|\.taskcraft-workspace\.(?:lock/|json(?:\..*)?$)"
     rb"|(?:telegram|slack)-users\.json$|.*\.sqlite(?:-.*)?$"
     rb"|\.env(?:\..*)?$|(?:agents|tasks)\.json$|.*\.jsonl$)", re.I)
 

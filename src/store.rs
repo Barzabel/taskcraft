@@ -18,9 +18,12 @@ use crate::import::ImportItem;
 
 mod exchange;
 pub use exchange::Exchange;
+pub mod jira;
 pub mod knowledge;
 mod lock;
 use lock::acquire_lock;
+pub mod personal;
+pub mod portfolio;
 pub mod pr_watch;
 pub mod project_work;
 mod review_packet;
@@ -550,6 +553,7 @@ pub struct AttachmentView {
 #[derive(Debug, Clone)]
 pub struct TaskView {
     pub task: Task,
+    pub jira: Option<jira::JiraSnapshot>,
     pub parent: Option<u64>,
     pub blocks: Vec<u64>,
     pub attachments: Vec<AttachmentView>,
@@ -580,6 +584,12 @@ impl Serialize for TaskView {
             }
         }
         if let Some(obj) = value.as_object_mut() {
+            if let Some(jira) = &self.jira {
+                obj.insert(
+                    "jira".into(),
+                    serde_json::to_value(jira).map_err(S::Error::custom)?,
+                );
+            }
             if let Some(parent) = self.parent {
                 obj.insert("parent".into(), parent.into());
             }
@@ -757,6 +767,11 @@ pub enum StoreError {
         data_dir: String,
     },
     ProjectExists(String),
+    ProjectCreatedWithoutPrimary {
+        project: ProjectMeta,
+        cause: Box<StoreError>,
+    },
+    WorkspaceConflict(String),
     InvalidProjectName(String),
     TaskNotFound(u64, String),
     EmptySubject,
@@ -876,6 +891,12 @@ impl fmt::Display for StoreError {
                  TASKCRAFT_DATA_DIR; list projects: taskcraft-cli project list)"
             ),
             StoreError::ProjectExists(n) => write!(f, "project already exists: '{n}'"),
+            StoreError::ProjectCreatedWithoutPrimary { project, cause } => write!(
+                f,
+                "Project '{}' was created, but the primary selection failed. Fix the problem and retry only 'project primary <name>'. {cause}",
+                project.name
+            ),
+            StoreError::WorkspaceConflict(message) => write!(f, "{message}"),
             StoreError::InvalidProjectName(r) => write!(f, "invalid project name: {r}"),
             StoreError::TaskNotFound(id, p) => {
                 write!(f, "task not found: #{id} in project '{p}'")
@@ -1572,19 +1593,44 @@ fn recurring_journal_entry(repeat: Option<Repeat>, source_id: u64, next_id: u64)
 fn write_json_atomic<T: Serialize>(dir: &Path, name: &str, value: &T) -> Result<()> {
     let mut json = serde_json::to_string_pretty(value).map_err(|e| corrupt(&dir.join(name), e))?;
     json.push('\n');
-    let tmp = dir.join(format!("{name}.{}.tmp", std::process::id()));
-    let target = dir.join(name);
-    fs::write(&tmp, json).map_err(|e| io_op("write tmp", &tmp, e))?;
-    fs::rename(&tmp, &target).map_err(|e| io_op("rename", &target, e))?;
-    Ok(())
+    write_text_atomic(dir, name, &json)
 }
 
 fn write_text_atomic(dir: &Path, name: &str, text: &str) -> Result<()> {
-    let tmp = dir.join(format!("{name}.{}.tmp", std::process::id()));
+    write_atomic(dir, name, |file| file.write_all(text.as_bytes()))
+}
+
+fn write_atomic(
+    dir: &Path,
+    name: &str,
+    write: impl FnOnce(&mut fs::File) -> std::io::Result<()>,
+) -> Result<()> {
     let target = dir.join(name);
-    fs::write(&tmp, text).map_err(|e| io_op("write tmp", &tmp, e))?;
-    fs::rename(&tmp, &target).map_err(|e| io_op("rename", &target, e))?;
-    Ok(())
+    if matches!(name, "project.json" | "tasks.json") {
+        // A link may have replaced a file while we were waiting for the lock.
+        check_project_file(dir, &target)?;
+    } else if local_entry(&target)? == LocalEntry::Other {
+        return Err(unsafe_project_files());
+    }
+
+    // Never truncate an existing path, even a regular file with hard links.
+    // Only a successful exclusive create gives this call ownership of the name.
+    let tmp = dir.join(format!("{name}.{}.tmp", uuid::Uuid::new_v4()));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .map_err(|e| io_op("create tmp", &tmp, e))?;
+    let written = write(&mut file)
+        .and_then(|_| file.flush())
+        .map_err(|e| io_op("write tmp", &tmp, e));
+    drop(file);
+    let result =
+        written.and_then(|_| fs::rename(&tmp, &target).map_err(|e| io_op("rename", &target, e)));
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
 }
 
 fn normalize_about(text: &str) -> String {
@@ -1784,6 +1830,102 @@ pub struct Store {
     docs: Option<(String, PathBuf)>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LocalEntry {
+    Missing,
+    Directory,
+    File,
+    Other,
+}
+
+impl LocalEntry {
+    fn file_or_missing(self) -> bool {
+        matches!(self, Self::File | Self::Missing)
+    }
+}
+
+// Inspect the project directory before any of its children. The data root is
+// chosen explicitly, but entries below it must not redirect automatic reads.
+fn local_entry(path: &Path) -> std::io::Result<LocalEntry> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(LocalEntry::Missing),
+        Err(e) => return Err(e),
+    };
+    #[cfg(windows)]
+    {
+        // Windows junctions and other reparse points can redirect a directory
+        // even when a filesystem reports its type as an ordinary directory.
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Ok(LocalEntry::Other);
+        }
+    }
+    Ok(if meta.is_dir() {
+        LocalEntry::Directory
+    } else if meta.is_file() {
+        LocalEntry::File
+    } else {
+        LocalEntry::Other
+    })
+}
+
+fn unsafe_project_files() -> StoreError {
+    StoreError::WorkspaceConflict("Select a local project with regular data files.".into())
+}
+
+fn check_project_file(dir: &Path, path: &Path) -> Result<()> {
+    if local_entry(dir)? != LocalEntry::Directory || !local_entry(path)?.file_or_missing() {
+        return Err(unsafe_project_files());
+    }
+    Ok(())
+}
+
+struct ProjectFiles<'a> {
+    dir: &'a Path,
+    name: &'a str,
+    regular_meta: bool,
+    tasks: LocalEntry,
+}
+
+impl<'a> ProjectFiles<'a> {
+    fn inspect(dir: &'a Path) -> Option<Self> {
+        let name = dir.file_name()?.to_str()?;
+        validate_project_name(name).ok()?;
+        if local_entry(dir).ok()? != LocalEntry::Directory {
+            return None;
+        }
+        let marker = local_entry(&dir.join("project.json")).ok()?;
+        if matches!(marker, LocalEntry::Missing | LocalEntry::Directory) {
+            return None;
+        }
+        Some(Self {
+            dir,
+            name,
+            regular_meta: marker == LocalEntry::File,
+            tasks: local_entry(&dir.join("tasks.json")).unwrap_or(LocalEntry::Other),
+        })
+    }
+
+    // Older projects with metadata alone still belong in project_list.
+    fn safe(&self) -> bool {
+        self.regular_meta && self.tasks.file_or_missing()
+    }
+
+    fn metadata(&self) -> Result<Option<ProjectMeta>> {
+        if !self.regular_meta {
+            return Ok(None);
+        }
+        let path = self.dir.join("project.json");
+        let text = fs::read_to_string(&path)?;
+        let meta: ProjectMeta = serde_json::from_str(&text).map_err(|e| corrupt(&path, e))?;
+        // Callers of project_list open this name later. A stale name must not
+        // send them to a different project than the directory we inspected.
+        Ok((meta.name == self.name).then_some(meta))
+    }
+}
+
 impl Store {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self {
@@ -1795,11 +1937,14 @@ impl Store {
     fn project_dir(&self, project: &str) -> Result<PathBuf> {
         validate_project_name(project)?;
         let dir = self.root.join(project);
-        if !dir.join("project.json").is_file() {
+        let Some(files) = ProjectFiles::inspect(&dir) else {
             return Err(StoreError::ProjectNotFound {
                 name: project.to_string(),
                 data_dir: self.data_dir_display(),
             });
+        };
+        if !files.safe() {
+            return Err(unsafe_project_files());
         }
         Ok(dir)
     }
@@ -1818,11 +1963,10 @@ impl Store {
         }
         for entry in fs::read_dir(&self.root)? {
             let path = entry?.path();
-            let meta_file = path.join("project.json");
-            if meta_file.is_file() {
-                let text = fs::read_to_string(&meta_file)?;
-                let meta: ProjectMeta =
-                    serde_json::from_str(&text).map_err(|e| corrupt(&meta_file, e))?;
+            if let Some(files) = ProjectFiles::inspect(&path)
+                && files.safe()
+                && let Some(meta) = files.metadata()?
+            {
                 out.push(meta);
             }
         }
@@ -1831,8 +1975,10 @@ impl Store {
     }
 
     pub fn project_create(&self, name: &str) -> Result<ProjectMeta> {
-        validate_project_name(name)?;
-        fs::create_dir_all(&self.root)?;
+        self.create_project_with_policy(name, false, false)
+    }
+
+    fn create_project_locked(&self, name: &str) -> Result<ProjectMeta> {
         let dir = self.root.join(name);
         // Atomic: no exists-check; the loser of a race gets AlreadyExists.
         match fs::create_dir(&dir) {
@@ -2175,6 +2321,7 @@ impl Store {
 
     fn load_tasks(&self, dir: &Path, project: &str) -> Result<TasksFile> {
         let path = dir.join("tasks.json");
+        check_project_file(dir, &path)?;
         let text = fs::read_to_string(&path).map_err(|e| io_op("read", &path, e))?;
         let mut data: TasksFile = serde_json::from_str(&text).map_err(|e| corrupt(&path, e))?;
         // The directory name is the truth; the stored `project` is advisory.
@@ -2252,12 +2399,46 @@ impl Store {
     }
 
     fn view(&self, data: &TasksFile, task: &Task) -> TaskView {
-        let mut blocks: Vec<u64> = data
+        let blocks = data
             .tasks
             .iter()
             .filter(|t| t.blocked_by.contains(&task.id))
             .map(|t| t.id)
             .collect();
+        self.view_with_blocks(data, task, blocks)
+    }
+
+    fn batch_views<'a>(
+        &self,
+        data: &TasksFile,
+        selected: impl Iterator<Item = &'a Task>,
+    ) -> Vec<TaskView> {
+        // Every row contributes to blocks, even when filtered out of the list.
+        // Store row indices so duplicate edges within one legacy row count
+        // once, but distinct rows with the same id still count separately.
+        let mut dependents = std::collections::HashMap::<u64, Vec<usize>>::new();
+        for (index, task) in data.tasks.iter().enumerate() {
+            for &blocker in &task.blocked_by {
+                let rows = dependents.entry(blocker).or_default();
+                if rows.last() != Some(&index) {
+                    rows.push(index);
+                }
+            }
+        }
+        selected
+            .map(|task| {
+                let blocks = dependents
+                    .get(&task.id)
+                    .into_iter()
+                    .flatten()
+                    .map(|&index| data.tasks[index].id)
+                    .collect();
+                self.view_with_blocks(data, task, blocks)
+            })
+            .collect()
+    }
+
+    fn view_with_blocks(&self, data: &TasksFile, task: &Task, mut blocks: Vec<u64>) -> TaskView {
         blocks.sort_unstable();
         let attachments = task
             .attachments
@@ -2266,12 +2447,14 @@ impl Store {
             .collect();
         TaskView {
             task: task.clone(),
+            jira: data.work.jira.get(&task.id).cloned(),
             parent: data.work.parents.get(&task.id).copied(),
             blocks,
             attachments,
         }
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn task_create(
         &self,
@@ -2295,6 +2478,7 @@ impl Store {
         )
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn task_create_with_work_type(
         &self,
@@ -2805,6 +2989,38 @@ impl Store {
         if parsed_status == Status::Deleted {
             return Err(StoreError::StatusDeletedForbidden);
         }
+        self.change_board_status(project, id, |_, task| {
+            task.status = parsed_status;
+            if owner.is_some() {
+                task.owner = owner;
+            }
+            Ok(())
+        })
+    }
+
+    /// Two concurrent transfers must never both acknowledge different owners.
+    pub fn transfer_backlog_task(&self, project: &str, id: u64, owner: &str) -> Result<TaskView> {
+        self.change_board_status(project, id, |_, task| {
+            if task.status != Status::Backlog {
+                return Err(StoreError::Workflow(format!(
+                    "task #{id} must be in backlog to transfer (current status: '{}')",
+                    task.status
+                )));
+            }
+            task.status = Status::InProgress;
+            task.owner = Some(owner.trim().into());
+            Ok(())
+        })
+    }
+
+    /// Validate the observed card and apply the requested changes under one lock.
+    /// Both board entry points share acceptance reset, persistence and recurrence.
+    fn change_board_status(
+        &self,
+        project: &str,
+        id: u64,
+        change: impl FnOnce(&TasksFile, &mut Task) -> Result<()>,
+    ) -> Result<TaskView> {
         let dir = self.project_dir(project)?;
         let lock = acquire_lock(&dir)?;
         let mut data = self.load_tasks(&dir, project)?;
@@ -2813,74 +3029,41 @@ impl Store {
             .iter()
             .position(|t| t.id == id)
             .ok_or_else(|| StoreError::TaskNotFound(id, project.to_string()))?;
-        let original = data.tasks[idx].clone();
-
-        // Same status → 400, no mutation
+        let original = &data.tasks[idx];
         team::guard(&data, id)?;
-        if original.status == parsed_status {
+        let mut updated = original.clone();
+        change(&data, &mut updated)?;
+        if original.status == updated.status {
             return Err(StoreError::StatusSame(
                 id,
-                parsed_status.as_str().to_string(),
+                updated.status.as_str().to_string(),
             ));
         }
-
-        // →in_progress requires owner (existing or provided)
-        if parsed_status == Status::InProgress {
-            let final_owner = owner.as_ref().or(original.owner.as_ref());
-            match final_owner {
-                Some(o) if o.trim().is_empty() => {
-                    return Err(StoreError::OwnerRequiredForInProgress);
-                }
-                Some(_) => {
-                    // owner will be set below
-                }
-                None => {
-                    return Err(StoreError::OwnerRequiredForInProgress);
-                }
-            }
-        }
-
-        // Use task_update logic for the actual write to preserve auto-reset
-        let mut updated = original.clone();
-        updated.status = parsed_status;
-        if let Some(o) = owner {
-            updated.owner = Some(o);
-        }
-        if original.workflow.is_some()
-            && ((original.status != updated.status && updated.status != Status::Deleted)
-                || original.work_type != updated.work_type
-                || original.result != updated.result
-                || original.owner != updated.owner)
+        if updated.status == Status::InProgress
+            && updated.owner.as_ref().is_none_or(|o| o.trim().is_empty())
         {
+            return Err(StoreError::OwnerRequiredForInProgress);
+        }
+        if original.workflow.is_some() {
             return Err(StoreError::Workflow(
                 "use task workflow to change a routed task".into(),
             ));
         }
-        if updated.status == Status::Deleted
-            && let Some(flow) = &mut updated.workflow
-        {
-            flow.close(workflow::Outcome::Deleted, &now());
-        }
-        Self::validate_assignment_change(&original, &updated, &now())?;
+        Self::validate_assignment_change(original, &updated, &now())?;
         self.validate_task_owner(&dir, project, &updated)?;
         // §11: leaving completed revokes human confirmation automatically
-        if original.status == Status::Completed && updated.status != Status::Completed {
+        if original.status == Status::Completed {
             updated.human_accepted = false;
         }
         // claimed_* are never SET by this route (§13.2 — claim is task_claim, v0.5 #46),
         // but a move to completed/deleted clears them (§12.2).
         clear_claim_if_finished(&mut updated);
 
-        let task_changed = updated != original;
-        if !task_changed {
-            return Ok(self.view(&data, &original));
-        }
         let ts = now();
         updated.updated_at = ts.clone();
         data.tasks[idx] = updated.clone();
         // #80: the board route closes cycles too, so it spawns the next instance as well.
-        let spawned = if original.status != Status::Completed && updated.status == Status::Completed
-        {
+        let spawned = if updated.status == Status::Completed {
             spawn_next_instance(&mut data, idx, &ts)
         } else {
             None
@@ -2901,11 +3084,17 @@ impl Store {
     /// §11: human confirmation flag. Deliberately NOT part of `task_update` —
     /// MCP/CLI have no write path for it; only the UI accept route calls this.
     /// No-op rule: setting the current value leaves updated_at and the file untouched.
-    pub fn task_set_human_accepted(
+    #[cfg(test)]
+    fn task_set_human_accepted(&self, project: &str, id: u64, accepted: bool) -> Result<TaskView> {
+        self.accept_completion(project, id, accepted, None)
+    }
+
+    pub fn accept_completion(
         &self,
         project: &str,
         id: u64,
         accepted: bool,
+        expected: Option<personal::Completion>,
     ) -> Result<TaskView> {
         let dir = self.project_dir(project)?;
         let _lock = acquire_lock(&dir)?;
@@ -2916,9 +3105,15 @@ impl Store {
             .position(|t| t.id == id)
             .ok_or_else(|| StoreError::TaskNotFound(id, project.to_string()))?;
         let original = data.tasks[idx].clone();
-        if accepted && original.workflow.is_some() && original.status != Status::Completed {
+        if original.status != Status::Completed {
+            return Err(StoreError::Workflow(format!(
+                "task #{id} must be completed to change human_accepted (current status: '{}')",
+                original.status
+            )));
+        }
+        if expected.is_some_and(|version| !version.matches(&original)) {
             return Err(StoreError::Workflow(
-                "verification must pass before acceptance".into(),
+                "Результат изменился. Проверьте текущую версию перед приёмкой.".into(),
             ));
         }
         if original.human_accepted == accepted {
@@ -3842,7 +4037,7 @@ impl Store {
         };
         let dir = self.project_dir(project)?;
         let data = self.load_tasks(&dir, project)?;
-        Ok(data
+        let selected = data
             .tasks
             .iter()
             .filter(|t| match filter {
@@ -3856,9 +4051,8 @@ impl Store {
             .filter(|t| match priority_filter {
                 None => true,
                 Some(p) => t.priority == p,
-            })
-            .map(|t| self.view(&data, t))
-            .collect())
+            });
+        Ok(self.batch_views(&data, selected))
     }
 
     /// Tasks for a Markdown export (§8, as-built §8.2, #57): optional status filter (several
@@ -4551,6 +4745,103 @@ mod tests {
             store.task_create("p", "e", "", None, None, None, Some(vec![2])),
             Err(StoreError::BlockedByDeleted(2))
         ));
+    }
+
+    #[test]
+    fn batch_views_match_individual_reads_with_filters_and_legacy_dependencies() {
+        let (root, store) = setup();
+        store.project_create("p").unwrap();
+        let dir = root.path().join("p");
+        let mut data = store.load_tasks(&dir, "p").unwrap();
+        let row = |id, status, dependencies| {
+            new_task(
+                id,
+                "p",
+                "task",
+                "",
+                status,
+                WorkType::General,
+                Priority::default(),
+                None,
+                dependencies,
+                now(),
+            )
+        };
+        // Older files may contain repeated edges, sparse or duplicate ids,
+        // and references that would no longer pass write-time validation.
+        data.tasks = vec![
+            row(90, Status::Deleted, vec![5, 8, 5, u64::MAX]),
+            row(5, Status::Pending, vec![8]),
+            row(8, Status::Blocked, vec![5, 5, 8]),
+            row(11, Status::Completed, vec![5, 5]),
+            row(11, Status::Completed, vec![8, 5]),
+            row(5, Status::Pending, vec![90]),
+            row(4000, Status::Backlog, Vec::new()),
+        ];
+        data.next_id = 4001;
+        data.tasks[1].owner = Some("alice".into());
+        data.tasks[1].priority = Priority::High;
+        data.work.parents.insert(8, 5);
+        data.work.jira.insert(
+            8,
+            jira::JiraSnapshot {
+                base_url: "https://jira.example.test".into(),
+                key: "TASK-8".into(),
+                summary: "Source summary".into(),
+                status: "Open".into(),
+            },
+        );
+        write_json_atomic(&dir, "tasks.json", &data).unwrap();
+        let before = fs::read(dir.join("tasks.json")).unwrap();
+        let data = store.load_tasks(&dir, "p").unwrap();
+        let reference: Vec<_> = data
+            .tasks
+            .iter()
+            .filter(|t| t.status != Status::Deleted)
+            .map(|task| store.view(&data, task))
+            .collect();
+        let expected = serde_json::to_value(&reference).unwrap();
+        let listed = store.task_list("p", None, None, None).unwrap();
+        assert_eq!(serde_json::to_value(&listed).unwrap(), expected);
+        assert_eq!(store.board_snapshot("p").unwrap()["tasks"], expected);
+        assert_eq!(listed[0].blocks, [8, 11, 11, 90]);
+        assert_eq!(listed[1].blocks, listed[0].blocks);
+        assert_eq!(listed[2].blocks, [5, 8, 11, 90]);
+        assert!(listed.last().unwrap().blocks.is_empty());
+        let filtered = store
+            .task_list("p", Some("pending"), Some("alice"), Some("high"))
+            .unwrap();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].blocks, listed[0].blocks);
+        let deleted = store.task_list("p", Some("deleted"), None, None).unwrap();
+        assert_eq!(deleted.len(), 1);
+        assert_eq!(deleted[0].blocks, [5]);
+        assert_eq!(fs::read(dir.join("tasks.json")).unwrap(), before);
+    }
+
+    #[test]
+    fn batch_views_recompute_blocks_on_each_snapshot() {
+        let (_root, store) = setup();
+        store.project_create("p").unwrap();
+        assert!(store.task_list("p", None, None, None).unwrap().is_empty());
+        create_task(&store, "p", "blocker");
+        store
+            .task_create("p", "dependent", "", None, None, None, Some(vec![1]))
+            .unwrap();
+        let check = |expected: &[u64]| {
+            let list = store.task_list("p", None, None, None).unwrap();
+            assert_eq!(list[0].blocks, expected);
+            assert_eq!(list[0].blocks, store.task_get("p", 1).unwrap().blocks);
+            assert_eq!(
+                store.board_snapshot("p").unwrap()["tasks"][0]["blocks"],
+                serde_json::json!(expected)
+            );
+        };
+        check(&[2]);
+        store
+            .task_update("p", 2, None, None, None, None, None, None, Some(vec![]))
+            .unwrap();
+        check(&[]);
     }
 
     #[test]

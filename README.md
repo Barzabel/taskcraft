@@ -4,19 +4,21 @@ Local-first task tracker for AI agent teams and humans. One Rust binary, three f
 
 - **CLI** for people and agents — search evidence, collect task context, coordinate work and maintain projects.
 - **MCP stdio server** for agents — 33 tools over JSON-RPC, works with any MCP client (Qwen Code, Claude, etc.).
-- **Kanban board** (`ui`) — local web board on `127.0.0.1`, embedded in the binary, zero external requests. The human side of the tracker: create a backlog task, transfer it to development, confirm acceptance.
+- **Workspace** (`ui`) for people. See open work across projects, track your own tasks, import Jira issues, assign work and review results. The board and list run on loopback with embedded assets.
 
 The tracker and search run locally on plain files. Optional PR checks, chat adapters and model providers use their configured services.
 
 **[Как найти аналитику, собрать контекст и передать задачу агенту](docs/agent-context.md)** · CLI, доска и MCP с примерами на русском языке.
+
+**[Один проект, личная доска, задачи из Jira и передача работы команде](docs/workspace.md)** · Пошаговые сценарии и ограничения.
 
 ## Quick start
 
 ```sh
 cargo build --release
 
-# create a project and a task
-./target/release/taskcraft-cli project create myproject
+# start in an empty data root
+./target/release/taskcraft-cli project create myproject --primary
 ./target/release/taskcraft-cli task create myproject "First task" --status backlog
 
 # watch the board
@@ -26,7 +28,9 @@ cargo build --release
 
 Windows: use `target\release\taskcraft-cli.exe`.
 
-To share a view on the same machine, open a project and copy the browser address. For example, [myproject board](http://127.0.0.1:7878/?project=myproject) and [myproject summary](http://127.0.0.1:7878/?project=myproject&view=brief) lead to the same project. An explicit link takes precedence over the stored selection for this visit. Only a manual change in the project picker updates that preference. Search text and drafts stay out of the address.
+You can also start `ui` on an empty data root. The first screen offers **Создать проект**. Keep the primary checkbox selected to give the team a common destination. For an existing workspace, open **Проекты** and choose **Сделать основным**. Existing tasks stay in their original projects.
+
+[All tasks](http://127.0.0.1:7878/?view=workspace) combines projects. A [task link](http://127.0.0.1:7878/?project=myproject&task=1) always includes the project. Open the link on the same machine and port. The address preserves the selected view and task without search text or drafts.
 
 ## Find earlier work and brief an agent
 
@@ -78,7 +82,9 @@ The [one-hour and three-hour trials](docs/long-shift.md) show what survived a re
 
 ## Storage
 
-Data root: `--data-dir <path>` or env `TASKCRAFT_DATA_DIR` (default: `data` relative to cwd, or the matching ancestor's `data` when the project is inferred). A missing project is reported together with the data dir that was searched, plus the hint how to set it (`project 'x' not found in data dir '<abs path>' (set --data-dir <path> or TASKCRAFT_DATA_DIR; list projects: taskcraft-cli project list)`).
+Set the data root with `--data-dir <path>` or `TASKCRAFT_DATA_DIR`. The flag takes precedence. Without either setting, TaskCraft normally uses the current directory's `data` folder. Inside a Git repository, CLI, MCP and the board can inherit a primary project and its data root from a parent directory. The search stops at a nearer legacy workspace or the closest `.git` file or directory. A missing project error identifies the directory that was searched.
+
+An optional `.taskcraft-workspace.json` in the data root names one primary project. This setting is local to that root. Upgrade all writing clients together before enabling it or importing Jira data. Older writers may ignore the preference or discard unrecognized Jira fields.
 
 Each project is a directory of plain files:
 
@@ -97,7 +103,7 @@ The project page is available through **О проекте** in the board. A huma
 
 **Task fields (key order is part of the file format):** `id`, `project`, `subject`, `description`, `result`, `attachments` (light records of attached files, `[]` by default), `status`, `work_type` (`general|analysis|design|development|testing|coordination|acceptance`, default `general`), `priority` (`low|medium|high|critical`, default `medium`), `human_accepted` (bool, default `false`), `owner` (nullable), `reviewer` (omitted while unset, #85), `claimed_by`, `claimed_at`, `lease_until`, `repeat` (recurrence rule or `null`), `recurring_from` (id of the completed instance this one was generated from), `blocked_by` (stored), `created_at`, `updated_at`. Responses add computed `blocks` and the attachment read view. Fields introduced in later versions carry `#[serde(default)]`, so older files keep reading cleanly. There is no separately editable `required_role`: the role mapping is derived from `work_type`.
 
-**Statuses:** `backlog → refinement → pending → in_progress → review → testing → blocked → completed`, plus hidden `deleted` (visible via `task_get` or explicit filter). Transitions are not gated (any → any is allowed by convention); the `review` stage adds operations, not prohibitions. Ids are sequential per project and never reused.
+**Statuses** include `backlog`, `refinement`, `pending`, `in_progress`, `review`, `testing`, `blocked`, `completed` and hidden `deleted`. IDs are local to the project and never reused. Use `parent` to group work and `blocked_by` for dependencies. Active claims and verified workflows restrict manual changes. Imported tasks can expose an optional `jira` snapshot through the task API.
 
 **Durability and concurrency.** Writers share a per-project lock and retry every 20 ms for up to 5 s. The empty `tasks.json.guard.lock` stays in place so every process locks the same file. Keep it in place while TaskCraft is running. When the OS releases a dead writer's lock, the next writer can reclaim its `tasks.json.lock` marker immediately. Old or incomplete markers retain the 10 s stale threshold. Update all writing processes together. Older binaries and filesystems without OS locking use the age-based protocol.
 
@@ -107,8 +113,10 @@ Readers do not take the write lock. TaskCraft replaces `tasks.json`, `agents.jso
 
 ```sh
 taskcraft-cli project list
-taskcraft-cli project create <name>
-taskcraft-cli task create [<project>] <subject> [--status <st>] [--work-type <type>] [--priority <p>] [--description <text>] [--owner <name>] [--blocked-by <id,id>] [--repeat <days>d|off] [--repeat-anchor completion|scheduled]
+taskcraft-cli project create <name> [--primary | --separate]
+taskcraft-cli project primary [<name> | --clear]
+taskcraft-cli task jira [<project>] <file-or-dash> [--site <https-url>] [--apply <preview-token>]
+taskcraft-cli task create [<project>] <subject> [--parent <id>] [--status <st>] [--work-type <type>] [--priority <p>] [--description <text>] [--owner <name>] [--blocked-by <id,id>] [--repeat <days>d|off] [--repeat-anchor completion|scheduled]
 taskcraft-cli task update [<project>] <id> [--subject ...] [--description ...] [--status ...] [--work-type <type>] [--priority ...] [--owner ...] [--blocked-by ...] [--repeat <days>d|off] [--repeat-anchor completion|scheduled]
 taskcraft-cli task list [<project>] [--status <st>] [--priority <p>] [--owner <name>] [--recurring] [--markdown]
 taskcraft-cli task get [<project>] <id>
@@ -146,7 +154,11 @@ taskcraft-cli journal append [<project>] <text> [--author <name>]
 taskcraft-cli journal read [<project>] [--limit <N>]
 ```
 
-An explicit `<project>` always wins. When it is omitted and neither `--data-dir` nor `TASKCRAFT_DATA_DIR` is set, the CLI walks from cwd through its ancestors and uses the nearest `<ancestor>/data/<ancestor-directory-name>/project.json`; both that project name and data root are used. Thus the same command works in the project root and any nested directory. With an explicit data dir, only `<data-dir>/<cwd-basename>/project.json` is accepted. A differently named sole project is never guessed, and multiple projects without a basename match produce an ambiguity error. Missing or ambiguous detection asks for an explicit project instead of selecting one silently.
+An explicit project name wins. Commands with an omitted project check for a primary first, then a project matching the directory name. With an explicit data root the search uses that root and the current directory name only. Otherwise it starts here and checks ancestors within the boundaries above. Outside Git, only commands with an omitted project search ancestors. A missing or unreadable primary stops inference. TaskCraft never assumes that an unrelated project is the right one just because it is the only one available.
+
+Use `project create NAME --primary` for the first project in an empty root. Use `project primary NAME` to select an existing one. With a primary set, a separate project needs an explicit choice on the board or `project create NAME --separate`. `project primary --clear` removes the preference without moving tasks. It backs up malformed settings before recovery.
+
+For an offline import, preview with `task jira myproject issues.csv --site https://example.atlassian.net`. Review the destination and rows. Repeat the command with `--apply TOKEN` using the token from that preview. The input can also be issue keys or full HTTPS browse links. No account, API key or Jira write is involved. Details and limits are in the [workspace guide](docs/workspace.md).
 
 For a one-operand command the single positional value is always the operand, not the project: for example, `task create "Fix docs"` infers the project, while `task create myproject "Fix docs"` remains explicit. Likewise, `task get 12` means task 12 in the inferred project.
 
@@ -519,6 +531,8 @@ Success: `isError: false`, `structuredContent` + same JSON in `content[0].text`.
 
 > SDK note (SEP-2106): for clients on protocol < 2026-07-28, rmcp delivers array results (`task_list`, `project_list`, `journal_read`, `agent_list`) via `content[0].text` only; `structuredContent` for arrays appears on 2026-07-28+.
 
+Start with `project_list` and `{"overview":true}` for a summary with `primary` and project counts. `project_list` with omitted arguments or `{}` keeps the original array response. With a primary selected, MCP cannot create another project or change the preference. Use `task_create` with `parent` and explicit `status: "backlog"` when splitting work for later review. The board and CLI handle Jira import. MCP reads imported cards through the existing task tools.
+
 ### Client configuration example
 
 ```json
@@ -541,8 +555,9 @@ Use absolute paths so the data root stays the same across client working directo
 taskcraft-cli ui [--port 7878] [--data-dir <path>]
 ```
 
-- Seven columns by stored status, priority chip on every card (raw enum, `critical` emphasized), cards sorted by priority then id, task detail drawer, project selector (remembered in `localStorage`), 5-second polling of projects and tasks with diff updates.
-- Binds **only** to `127.0.0.1`; HTML/JS/CSS embedded, no external resources.
+- With several projects, the landing page is **Все задачи**. Switch between open, completed and all work. **Мои** selects tasks owned by the local label **Я**. **Входящие** opens decisions across projects.
+- The project view offers a board and a list, a stage filter, search by title, number, owner, Jira key or full Jira issue link, and links to parent and child tasks. Polling refreshes the visible view every five seconds. The overview skips the full project read until a task opens.
+- Binds to `127.0.0.1` with embedded HTML, JavaScript and CSS.
 - Stop with `Ctrl+C` (exit code 0, port released).
 
 ### Human actions on the board
@@ -551,9 +566,11 @@ The board is the human side of the tracker — agents keep using CLI/MCP. Browse
 
 | Action | Where | Effect |
 | --- | --- | --- |
-| **New project** | header button or no-projects empty state → form panel | creates and selects a project through the same store as CLI/MCP; the empty project offers **Создать первую задачу** |
-| **New task** | header button or empty project → form panel | creates a `general` task in `backlog` with `owner: null` and `human_accepted: false`; project comes from the selector, priority defaults to `medium` |
-| **Transfer to development** | backlog card → drawer | `backlog → in_progress` plus a mandatory `owner` |
+| **New project** | **Проекты** or first-run form | choose a primary, reuse a project or explicitly confirm an independent one |
+| **New task** | **Новая задача** or **Создать подзадачу** | creates unassigned work in the chosen project's backlog |
+| **Из Jira** | overview or board | preview keys, links or CSV, confirm the import and filter the board to that batch |
+| **Взять себе** | free ordinary task | start as **Я**, finish with an optional result or reopen without manual acceptance |
+| **Назначить человеку** | eligible backlog task in the drawer | starts work with a named owner |
 | **В очередь команды** | backlog, refinement or pending card → drawer | publish as `pending` with a work type and optional owner, checking for conflicting edits |
 | **Confirmed by human** | drawer of a `completed` task | sets or clears `human_accepted`; while true, the card carries a «подтверждено человеком» badge |
 | **Project information** | header → **О проекте** | reads/edits description, HTTP(S) links and `ABOUT.md`, recording author and update time |
@@ -565,17 +582,20 @@ Keyboard: a card opens on click anywhere on it, or on `Enter`/`Space` when its s
 ### Write API
 
 ```
-POST /api/projects                              { name }
+POST /api/workspace                             { primary, expected }
+POST /api/projects                              { name, first?, primary?, separate? }
+POST /api/jira?project=<name>                   { text, base_url?, apply? }
 POST /api/project/edit?project=<name>           { author, description?, links?, about? }
-POST /api/tasks                                 { project, subject, description?, priority? }
+POST /api/tasks                                 { project, subject, description?, priority?, parent? }
+POST /api/tasks/{id}/personal?project=<name>    { action, expected_status, expected_owner, expected_updated_at, expected_result, result? }
 POST /api/tasks/{id}/transfer?project=<name>    { owner }
-POST /api/tasks/{id}/accept?project=<name>      { accepted }
+POST /api/tasks/{id}/accept?project=<name>      { accepted, expected? }
 POST /api/tasks/{id}/status?project=<name>      { status, owner? }
 POST /api/tasks/{id}/edit?project=<name>        { subject?, description?, priority?, owner?, blocked_by? }
 POST /api/tasks/{id}/review?project=<name>      { action, reason?, to?, author?, role? }
 ```
 
-- Payloads are strict — unknown keys give `400`. Project creation accepts only `name`, returns `201` with `{name, created_at}`, maps an existing directory to `409 project already exists: '<name>'` and invalid names to the existing `400 invalid project name: …` validation. Task create always lands in `backlog`; transfer works only from `backlog`, accept only on `completed` (otherwise `409`). Status change: `status` must be one of `backlog, refinement, pending, in_progress, review, testing, blocked, completed` (not `deleted`); `in_progress` requires `owner` (existing or provided); `deleted` is not allowed via UI.
+- Unknown fields return `400`. Project creation returns `201` or `409` on a conflict. Transfers recheck backlog status under lock. Acceptance checks completion and, when provided, the exact result, timestamp and revision in `expected`. See the [storage and API contracts](docs/storage-and-tools-spec.md#35-workspace).
 - Anti-CSRF / DNS-rebind: `Content-Type: application/json` is required (else `415`); `Origin` (when present) and `Host` must match the actual listener on `127.0.0.1:<port>` or `localhost:<port>` (else `403`). A refused request never touches the files.
 - Writes go through the same store as CLI/MCP (per-project lock file + atomic replace), so board and agent writes cannot corrupt the files.
 - Read API: `GET /api/projects`, `GET /api/project?project=<name>`, `GET /api/tasks?project=<name>`. Task JSON includes `work_type` and the attachment read view (`[]` when none); legacy files report `general`. Attachments are served by `GET /attachments/<task_id>/<name>?project=<name>` — recorded files only, content type by extension, traversal → `404`, missing `project` → `400`. Any other method or path → `405` / `404`. Errors are `{ "error": "..." }`. UI create/edit payloads do not accept `work_type`; edits to existing typed tasks still validate the resulting owner through the same store path.
@@ -674,6 +694,11 @@ Omit `--id` to scan the project. A live process keeps its call. A complete answe
 ```sh
 cargo test                       # storage, MCP, runner and UI tests
 cargo build --release --locked   # build the binary used by the probes
+python scripts/probe_workspace.py # primary selection, restart, personal work and an MCP race
+python scripts/probe_workspace_roots.py # consistent CLI/MCP/UI discovery inside one Git repository
+python scripts/probe_intake.py    # observation, analysis, development, independent verification and acceptance
+python scripts/probe_jira.py      # offline preview, retry, conflicts and limited disclosure
+python scripts/measure_workspace.py # optional loopback measurements over 11 projects
 python scripts/probe_team.py     # two MCP processes, exclusive claim, role handoff and cited context
 python scripts/probe_balanced.py # compare ordinary and balanced claims across independent sessions
 python scripts/probe_team_load.py # owner consent, concurrent pickup, mock runner, recovery and progress alerts

@@ -28,8 +28,9 @@ async (page) => {
     const request = route.request(), url = new URL(request.url());
     if (request.method() === 'GET' && url.origin === start.origin) {
       if (!url.pathname.startsWith('/api/')) return route.continue();
-      if (url.pathname === '/api/projects')
-        return route.fulfill({ json: [{ name: project, task_count: 1, created_at }] });
+      if (url.pathname === '/api/workspace')
+        return route.fulfill({ json: { primary: null, projects: [{ name: project, created_at, primary: false,
+          unavailable: false, task_count: 1, open_count: 1, blocked_count: 0, inbox_count: 0, latest_at: created_at }] } });
       if (url.searchParams.get('project') === project) {
         if (url.pathname === '/api/tasks') return route.fulfill({ json: { project, tasks: [task] } });
         if (url.pathname === '/api/tasks/1/comments')

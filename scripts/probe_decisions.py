@@ -79,6 +79,8 @@ def probe(port, data, board):
         item = {k: row[k] for k in ("task", "version", "author")}
         actual.append((row["project"], row["subject"], "materials", item))
     assert sorted(actual) == sorted(expected)
+    counters = {p["name"]: p["inbox_count"] for p in get("workspace")["projects"] if p["inbox_count"]}
+    assert counters == {"lab2": 1, "lab4": 2, "lab7": 1}
     assert b"Material lab" not in compact(inbox)
     size = sum(len(compact(row)) for row in [projects, *snapshots])
     print(f"3 projects, 4 actions. Compact UTF-8 JSON: 9 GETs {size} bytes, 1 GET {len(compact(inbox))} bytes")
@@ -100,6 +102,7 @@ def probe(port, data, board):
     after = get(INBOX)
     assert not after["unavailable"] and after["open"] == legacy["open"]
     assert after["materials"] == [r for r in inbox["materials"] if r["project"] == "lab7"]
+    assert sum(p["inbox_count"] for p in get("workspace")["projects"]) == 3
     print("OK decisions: legacy shape, isolated read failure, returned version, private material contents")
 
 

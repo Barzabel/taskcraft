@@ -28,6 +28,7 @@ window.TaskCraftProcesses = (() => {
     main,
     error,
     target,
+    inboxOnly = false,
     filter = "";
   function node(tag, attrs = {}, ...children) {
     const e = document.createElement(tag);
@@ -148,10 +149,10 @@ window.TaskCraftProcesses = (() => {
     return a;
   }
   function forTask(render) {
-    if (target && !task(taskId)) return main.append(p("Задача больше недоступна."));
+    if (taskId != null && !task(taskId)) return main.append(p("Задача больше недоступна."));
     if (!data.tasks.length)
       return main.append(p("В проекте пока нет карточек."));
-    if (!task(taskId)) taskId = data.tasks[0].id;
+    if (taskId == null) taskId = data.tasks[0].id;
     const choice = taskSelect(taskId);
     choice.onchange = () => {
       target = null;
@@ -245,6 +246,7 @@ window.TaskCraftProcesses = (() => {
       list,
     );
     renderQueue();
+    if (inboxOnly) return;
     if (!data)
       return main.append(p("Процессы текущего проекта недоступны. Запросить решение пока нельзя."));
     forTask((t) => {
@@ -582,7 +584,7 @@ window.TaskCraftProcesses = (() => {
       main.append(branch(t.id, new Set([t.id])));
       const pick = taskSelect();
       main.append(
-        form("Добавить подзадачу", [label("Существующая карточка", pick)], () =>
+      form("Связать существующую", [label("Существующая карточка", pick)], () =>
           write({ action: "parent", task: Number(pick.value), parent: t.id }),
         ),
       );
@@ -733,6 +735,11 @@ window.TaskCraftProcesses = (() => {
   }
   function draw() {
     error.hidden = true;
+    if (inboxOnly) {
+      main.replaceChildren();
+      decisions();
+      return;
+    }
     dialog.querySelector("nav").replaceChildren(
       ...Object.entries(tabs).map(([k, v]) => {
         const b = button(v, async () => {
@@ -756,7 +763,7 @@ window.TaskCraftProcesses = (() => {
     try {
       // The shared inbox and the local task form can be unavailable independently.
       const values = await Promise.all([
-        globalQueue ? json(endpoint(project)).catch(() => null) : json(endpoint(project)),
+        inboxOnly ? null : globalQueue ? json(endpoint(project)).catch(() => null) : json(endpoint(project)),
         globalQueue ? json("/api/decisions?materials=1").catch(() => null) : null,
       ]);
       if (id !== generation || !dialog.open) return;
@@ -768,10 +775,12 @@ window.TaskCraftProcesses = (() => {
       if (id === generation) message(e);
     }
   }
-  function open(proj, id, action = null) {
+  function open(proj, id, action = null, fromInbox = false) {
     project = proj;
     taskId = id;
     target = action;
+    inboxOnly = fromInbox;
+    filter = "";
     tab = action?.decision ? "decisions" : id ? "materials" : "decisions";
     dialog = document.getElementById("process-dialog");
     error = node("p", {
@@ -785,13 +794,13 @@ window.TaskCraftProcesses = (() => {
       node(
         "header",
         {},
-        node("h2", { id: "process-title", text: "Процессы · " + project }),
+        node("h2", { id: "process-title", text: fromInbox ? "Входящие" : "Процессы · " + project }),
         actions(
           button("Обновить", load),
           button("Закрыть", () => dialog.close()),
         ),
       ),
-      node("nav", { "aria-label": "Разделы процессов" }),
+      fromInbox ? null : node("nav", { "aria-label": "Разделы процессов" }),
       error,
       main,
     );

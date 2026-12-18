@@ -30,7 +30,7 @@ pub struct SearchOptions {
     #[arg(long)]
     pub priority: Option<String>,
     /// Restrict evidence to subject, description, result, comment, attachment, decision,
-    /// question, submission, workflow, journal, progress, handoff, reference or document (linked Markdown).
+    /// question, submission, workflow, journal, progress, handoff, reference, jira or document (linked Markdown).
     #[arg(long)]
     pub source: Option<String>,
     /// Page size, 1..50 (default 10).
@@ -273,6 +273,7 @@ fn source_name(source: &str) -> &'static str {
         "progress" => "Ход работы",
         "document" => "Документ проекта",
         "reference" => "Закреплённый источник",
+        "jira" => "Jira",
         _ => "",
     }
 }
@@ -453,6 +454,16 @@ impl Store {
         add("subject", String::new(), t.subject.clone());
         add("description", String::new(), t.description.clone());
         add("result", String::new(), t.result.clone());
+        if wanted("jira")
+            && let Some(jira) = data.work.jira.get(&t.id)
+        {
+            let text = [jira.key.as_str(), &jira.summary, &jira.status]
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(" · ");
+            add("jira", jira.url(), text);
+        }
         if wanted("document")
             && let Some(root) = self.docs_root(&data.project)
         {
@@ -585,7 +596,7 @@ impl Store {
         options: &SearchOptions,
     ) -> Result<SearchPage> {
         let all = query.trim() == "*";
-        let (id, words) = terms(if all { "" } else { query })?;
+        let (id, mut words) = terms(if all { "" } else { query })?;
         let limit = options.limit.unwrap_or(10);
         let offset = options.offset.unwrap_or_default();
         if !(1..=50).contains(&limit) {
@@ -603,6 +614,16 @@ impl Store {
             .map(Priority::parse)
             .transpose()?;
         let source = options.source.as_deref();
+        // Keep the original URL alongside the folded free-text query. Two
+        // installations on the same host can differ only by path case.
+        let mut exact_jira = None;
+        if source.is_none_or(|s| s == "jira")
+            && let Some((base, key)) = jira::issue_link(query.trim().trim_matches('"'))
+        {
+            let url = format!("{base}/browse/{}", key.to_ascii_uppercase());
+            words = vec![fold(&url)];
+            exact_jira = Some(url);
+        }
         if status == Some(Status::Deleted) {
             return Err(invalid("Удалённые задачи недоступны в поиске"));
         }
@@ -665,6 +686,9 @@ impl Store {
             let matches = if read_sources {
                 let mut fields =
                     self.evidence(&data, t, &mut sources, source, false, &mut warnings);
+                if let Some(url) = &exact_jira {
+                    fields.retain(|f| f.source != "jira" || f.reference == *url);
+                }
                 if source.is_none_or(|s| s == "reference") {
                     fields.extend(links::references_for_search(&data, t.id));
                 }
@@ -737,6 +761,21 @@ impl Store {
     }
 }
 
+// A key can also be the local title of a card pasted without a CSV. Apply
+// the same token boundary to every search field, so TEST-1 misses TEST-10.
+fn search_position(text: &str, word: &str) -> Option<usize> {
+    let key = word.rsplit_once("/browse/").map_or(word, |(_, key)| key);
+    if !jira::is_key(key) {
+        return text.find(word);
+    }
+    let boundary = |c: char| !c.is_ascii_alphanumeric() && c != '_';
+    text.match_indices(word).find_map(|(at, _)| {
+        (text[..at].chars().next_back().is_none_or(boundary)
+            && text[at + word.len()..].chars().next().is_none_or(boundary))
+        .then_some(at)
+    })
+}
+
 fn rank(fields: &[Evidence], words: &[String]) -> Option<(usize, Vec<Evidence>)> {
     let mut best = vec![0; words.len()];
     let mut excerpts = Vec::new();
@@ -744,6 +783,14 @@ fn rank(fields: &[Evidence], words: &[String]) -> Option<(usize, Vec<Evidence>)>
         let reference = fold(&field.reference);
         let lower = fold(&field.text);
         let weight = match field.source {
+            // Put the linked card above incidental mentions in other tasks.
+            "jira"
+                if words.iter().any(|word| {
+                    reference == *word || reference.rsplit('/').next() == Some(word.as_str())
+                }) =>
+            {
+                12
+            }
             "subject" => 8,
             "result" | "decision" | "handoff" => 6,
             "description" => 5,
@@ -752,8 +799,8 @@ fn rank(fields: &[Evidence], words: &[String]) -> Option<(usize, Vec<Evidence>)>
         let mut count = 0;
         let mut first = usize::MAX;
         for (i, w) in words.iter().enumerate() {
-            let position = lower.find(w);
-            if position.is_some() || reference.contains(w) {
+            let position = search_position(&lower, w);
+            if position.is_some() || search_position(&reference, w).is_some() {
                 first = first.min(position.unwrap_or(usize::MAX));
                 count += 1;
                 best[i] = best[i].max(weight);
@@ -1075,7 +1122,7 @@ fn brief_card(
         }
         if !matches!(
             f.source,
-            "journal" | "attachment" | "document" | "reference"
+            "journal" | "attachment" | "document" | "reference" | "jira"
         ) {
             mentioned.extend(references(&f.text));
         }

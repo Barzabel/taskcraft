@@ -330,7 +330,7 @@ def main():
               "--text-3: #65707A;" in html and "width: min(520px, 100%);" in html
               and "grid-template-columns: auto minmax(0, 1fr) auto;" in html
               and "class: 'card-claim'" in html and "text: 'взято агентом'" in html
-              and "text: 'claim: ' + t.claimed_by" in html
+              and "text: 'Взял в работу ' + t.claimed_by" in html
               and 'class="drawer-time project-meta"' in html
               and ".card:focus-within" in html)
         check("HTML: «Ответ исполнителя» ровно один раз (drawer, не карточка)",
@@ -353,7 +353,8 @@ def main():
               and "method: 'DELETE'" not in html)
         check("HTML #2: polling не стирает edit-форму, focus-trap исключает скрытую кнопку",
               "if (editingTaskId === id) { markOpen(id); return; }" in html
-              and "button:not([disabled]):not([hidden])" in html)
+              and "tabStops(el.drawerRoot)" in html
+              and "button:enabled" in html and "n.getClientRects().length" in html)
         check("HTML #2 fix: no-op явно renderDrawer; stale POST изолирован edit session token",
               "function invalidateEditSession()" in html
               and "const activeEdit = editSessionGeneration === session" in html
@@ -383,7 +384,7 @@ def main():
                   'id="project-create-root"', 'id="project-create-form"',
                   'id="project-create-name"', 'id="project-create-submit"',
                   'id="project-create-cancel"', 'id="project-create-error"',
-                  "postJson('/api/projects', { name })", "Создать первую задачу",
+                  "postJson('/api/projects', { name, first: !separate, separate, primary })", "Создать первую задачу",
                   "projectCreateReturnFocus", "projectCreateGeneration",
                   "let projectsRequestSequence = 0;", "const sequence = ++projectsRequestSequence;",
                   "if (sequence !== projectsRequestSequence) return;", "projectsRequestSequence += 1;",
@@ -393,8 +394,9 @@ def main():
               and "method: 'DELETE'" not in html)
 
         # --- §11 D4: UI-контракт v0.4 в served HTML (transfer / accept / бейдж / клавиатура) ---
-        check("HTML: действие «Передать в разработку» на карточке + тихая кнопка (§8.3)",
-              "card-action" in html and html.count("Передать в разработку") >= 2
+        check("HTML: отдельные действия для человека и очереди команды (§8.3)",
+              "card-action" in html and "Назначить человеку" in html and "В очередь" in html
+              and "team.canPublish(t)" in html and "publish.open = true" in html
               and ".card-action { display: block; margin-top: 8px; text-align: left; "
               "font: 400 12px/1.4 var(--font); color: var(--text-2); }" in html
               and ".card-action:hover { color: var(--text); text-decoration: underline; }" in html
@@ -459,7 +461,7 @@ def main():
               and ".card.is-dragging" in html
               and "@media (prefers-reduced-motion: reduce)" in html)
         check("B2/B4 review: owner submit через /status, polling guard, generation и focus guard",
-              "if (pendingTransferForStatus === id)" in html
+              "if (pendingTransferForStatus === id && state.byId.get(id)?.status !== 'backlog')" in html
               and "{ status: 'in_progress', owner }" in html
               and "async function refreshTasks(preserveMoves = true)" in html
               and "const visibleTasks = preserveMoves ? tasks.map" in html
@@ -920,15 +922,17 @@ def main():
         # --- #65: D2/D3/D4 (fix-раунд по spot-check #48) ---
         _wt = html.split("function renderDrawerWithTransfer(t) {", 1)
         _wt_body = _wt[1].split("\n  function ", 1)[0] if len(_wt) == 2 else ""
-        check("HTML §10/D2: renderDrawerWithTransfer рисует commentsField (лента и форма живы)",
-              "commentsField(t)" in _wt_body, "в renderDrawerWithTransfer нет commentsField(t)")
+        check("HTML §10/D2: передача использует полную карточку с обсуждением и вложениями",
+              "renderDrawer(t)" in _wt_body and "commentsField(t)" in html and "attachmentsField(t)" in html,
+              "передача теряет содержимое карточки")
         check("HTML §10.3/D3: textarea.input.comment-input перебивает 96px формы -> computed 72px",
               "textarea.input.comment-input { min-height: 72px; }" in html)
         check("HTML §8.2/D3: форма создания сохраняет min-height 96px",
               "textarea.input { height: auto; min-height: 96px;" in html)
         check("HTML §5/D4: focus-trap drawer держит select/textarea (Tab не глотается)",
-              "el.drawerRoot.querySelectorAll('button:not([disabled]):not([hidden]), input:not([disabled]), "
-              "select:not([disabled]), textarea:not([disabled])')" in html)
+              "tabStops(el.drawerRoot)" in html and "tabStops(el.formRoot)" in html
+              and all(field in html[html.index("function tabStops("):].split("}", 1)[0]
+                      for field in ("textarea:enabled", "select:enabled", "summary", "a[href]")))
 
         # --- v0.5 #47: комментарии — GET/POST /api/tasks/{id}/comments (§5.3) ---
         run_cli(exe, data_dir, "task", "create", "w", "для комментариев", "--status", "pending")

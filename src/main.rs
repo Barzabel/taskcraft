@@ -111,8 +111,23 @@ enum Command {
 enum ProjectCmd {
     /// List all projects.
     List,
-    /// Create a project.
-    Create { name: String },
+    /// Create a project. Use tasks or subtasks for stages of an existing project.
+    Create {
+        name: String,
+        /// Explicitly start an independent project in a workspace with a primary.
+        #[arg(long, conflicts_with = "primary")]
+        separate: bool,
+        /// Make the first project the default and guard against accidental new projects.
+        #[arg(long)]
+        primary: bool,
+    },
+    /// Show or change the preferred project in this data root.
+    Primary {
+        #[arg(conflicts_with = "clear")]
+        name: Option<String>,
+        #[arg(long)]
+        clear: bool,
+    },
     /// Associate this local project with a Git checkout and optional repository-relative outputs.
     Bind {
         project: String,
@@ -710,6 +725,19 @@ enum TaskCmd {
         #[arg(long = "status", action = clap::ArgAction::Append)]
         status: Vec<String>,
     },
+    /// Preview a local Jira CSV or list of keys/links. Repeat with --apply TOKEN to confirm.
+    Jira {
+        project: Option<String>,
+        /// UTF-8 file or - for stdin. No connection to Jira is made.
+        #[arg(required_unless_present = "project")]
+        file: Option<String>,
+        /// Site URL, e.g. https://example.atlassian.net. Optional when pasting issue links.
+        #[arg(long, default_value = "")]
+        site: String,
+        /// Token from the preview of the same input and destination project.
+        #[arg(long)]
+        apply: Option<String>,
+    },
     /// Import tasks from a Markdown checklist (§8). `-` reads stdin as UTF-8 bytes.
     Import {
         project: Option<String>,
@@ -983,6 +1011,12 @@ fn format_task_full(v: &TaskView) -> String {
     if !t.description.is_empty() {
         let _ = writeln!(out, "  {}", t.description.replace('\n', "\n  "));
     }
+    if let Some(jira) = &v.jira {
+        let _ = writeln!(out, "  jira: {} ({})", jira.url(), jira.status);
+        if !jira.summary.is_empty() && jira.summary != t.subject {
+            let _ = writeln!(out, "  jira_summary: {}", jira.summary);
+        }
+    }
     if !t.result.is_empty() {
         let _ = writeln!(out, "  result: {}", t.result.replace('\n', "\n  "));
     }
@@ -1165,6 +1199,12 @@ fn detect_project(
     cwd: &Path,
 ) -> anyhow::Result<DetectedProject> {
     if data_dir_explicit {
+        if let Some(name) = Store::new(data_dir).resolve_primary_project()? {
+            return Ok(DetectedProject {
+                name,
+                data_dir: data_dir.to_path_buf(),
+            });
+        }
         let name = cwd
             .file_name()
             .and_then(|n| n.to_str())
@@ -1198,22 +1238,101 @@ fn detect_project(
         ));
     }
 
-    for ancestor in cwd.ancestors() {
-        let Some(name) = ancestor.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        let ancestor_data = ancestor.join("data");
-        if ancestor_data.join(name).join("project.json").is_file() {
-            return Ok(DetectedProject {
-                name: name.to_string(),
-                data_dir: ancestor_data,
-            });
-        }
+    if let Some(detected) = discover_workspace(cwd, true)? {
+        return Ok(detected);
     }
     Err(anyhow::anyhow!(
         "cannot detect project from cwd '{}': no ancestor contains data/<directory-name>/project.json; pass <project> explicitly or set --data-dir <path> or TASKCRAFT_DATA_DIR",
         cwd.display()
     ))
+}
+
+fn nearest_repository(cwd: &Path) -> anyhow::Result<Option<&Path>> {
+    for ancestor in cwd.ancestors() {
+        match std::fs::symlink_metadata(ancestor.join(".git")) {
+            // A worktree has a file here. Its contents cannot widen the search.
+            Ok(meta) if meta.is_file() || meta.is_dir() => return Ok(Some(ancestor)),
+            Ok(_) => anyhow::bail!("Cannot verify repository boundary. Set --data-dir explicitly."),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(None)
+}
+
+// Only an omitted project can use basename matching or search outside Git.
+// Inheriting a whole catalog requires a valid primary inside the nearest repo.
+fn discover_workspace(cwd: &Path, infer_project: bool) -> anyhow::Result<Option<DetectedProject>> {
+    let repo = nearest_repository(cwd)?;
+    if repo.is_none() && !infer_project {
+        return Ok(None);
+    }
+    for ancestor in cwd
+        .ancestors()
+        .take_while(|path| repo.is_none_or(|root| path.starts_with(root)))
+    {
+        let data_dir = ancestor.join("data");
+        if repo.is_some() {
+            let meta = match std::fs::symlink_metadata(&data_dir) {
+                Ok(meta) => meta,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+            };
+            // Windows junctions are reparse points, but may not be symlinks.
+            #[cfg(windows)]
+            let linked = std::os::windows::fs::MetadataExt::file_attributes(&meta) & 0x400 != 0;
+            #[cfg(not(windows))]
+            let linked = meta.is_symlink();
+            if linked {
+                anyhow::bail!("Cannot inherit a linked data directory. Set --data-dir explicitly.");
+            }
+            if !meta.is_dir() {
+                continue;
+            }
+        } else if !data_dir.try_exists()? || !data_dir.is_dir() {
+            continue;
+        }
+        let store = Store::new(&data_dir);
+        if !infer_project && ancestor == cwd {
+            // Direct access to the default root must allow inspection and repair.
+            if !matches!(store.primary_project(), Ok(None)) {
+                return Ok(None);
+            }
+        } else {
+            let primary = store.resolve_primary_project();
+            let primary = if repo.is_some() && ancestor != cwd {
+                primary.map_err(|_| anyhow::anyhow!(
+                    "Cannot verify the inherited primary project. Check workspace settings or set --data-dir explicitly."
+                ))?
+            } else {
+                primary?
+            };
+            if let Some(name) = primary {
+                return Ok(Some(DetectedProject { name, data_dir }));
+            }
+        }
+        if infer_project
+            && let Some(name) = ancestor.file_name().and_then(|n| n.to_str())
+            && data_dir.join(name).join("project.json").is_file()
+        {
+            return Ok(Some(DetectedProject {
+                name: name.to_string(),
+                data_dir,
+            }));
+        }
+        if repo.is_some() && !project_names(&data_dir)?.is_empty() {
+            // A nearer legacy workspace owns this subtree, even with a different name.
+            break;
+        }
+    }
+    Ok(None)
+}
+
+fn resolve_catalog_root(data_dir: &mut PathBuf, explicit: bool, cwd: &Path) -> anyhow::Result<()> {
+    if !explicit && let Some(workspace) = discover_workspace(cwd, false)? {
+        *data_dir = workspace.data_dir;
+    }
+    Ok(())
 }
 
 fn resolve_project_arg(
@@ -1223,7 +1342,7 @@ fn resolve_project_arg(
     cwd: &Path,
 ) -> anyhow::Result<()> {
     if project.is_some() {
-        return Ok(());
+        return resolve_catalog_root(data_dir, data_dir_explicit, cwd);
     }
     let detected = detect_project(data_dir, data_dir_explicit, cwd)?;
     *project = Some(detected.name);
@@ -1284,7 +1403,9 @@ fn normalize_omitted_project_args(command: &mut Command) -> anyhow::Result<()> {
                     shift_project_value(project, id, "ID", parse_omitted_id)
                 }
             },
-            TaskCmd::Import { project, file, .. } => shift_project_value(project, file, "FILE", Ok),
+            TaskCmd::Jira { project, file, .. } | TaskCmd::Import { project, file, .. } => {
+                shift_project_value(project, file, "FILE", Ok)
+            }
             TaskCmd::Comment { cmd } => match cmd {
                 CommentCmd::Add { project, id, .. } | CommentCmd::List { project, id, .. } => {
                     shift_project_value(project, id, "ID", parse_omitted_id)
@@ -1336,6 +1457,7 @@ fn resolve_command_project(
             | TaskCmd::Approve { project, .. }
             | TaskCmd::Return { project, .. }
             | TaskCmd::Export { project, .. }
+            | TaskCmd::Jira { project, .. }
             | TaskCmd::Import { project, .. }
             | TaskCmd::Claim { project, .. }
             | TaskCmd::Release { project, .. }
@@ -1369,12 +1491,10 @@ fn resolve_command_project(
         Command::Journal { cmd } => match cmd {
             JournalCmd::Append { project, .. } | JournalCmd::Read { project, .. } => project,
         },
-        Command::Mcp { .. }
-        | Command::Ui { .. }
-        | Command::Project { .. }
-        | Command::Model { .. } => {
-            return Ok(());
+        Command::Mcp { .. } | Command::Ui { .. } | Command::Project { .. } => {
+            return resolve_catalog_root(data_dir, data_dir_explicit, cwd);
         }
+        Command::Model { .. } => return Ok(()),
     };
     resolve_project_arg(project, data_dir, data_dir_explicit, cwd)
 }
@@ -1585,12 +1705,59 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
                 println!("{}", serde_json::to_string_pretty(&info)?);
             }
             ProjectCmd::List => {
-                for p in store.project_list()? {
-                    println!("{}  (created {})", p.name, p.created_at);
+                let overview = store.workspace_overview(false)?;
+                match overview.settings_error {
+                    Some("invalid") => eprintln!(
+                        "Invalid workspace settings. Run project primary --clear to back them up and reset the selection."
+                    ),
+                    Some(_) => eprintln!(
+                        "Cannot read .taskcraft-workspace.json. Check the file and permissions."
+                    ),
+                    None => {
+                        if let Some(name) = &overview.primary
+                            && !overview
+                                .projects
+                                .iter()
+                                .any(|p| p.primary && !p.unavailable)
+                        {
+                            eprintln!(
+                                "Primary project '{name}' is unavailable. Select a different project explicitly."
+                            );
+                        }
+                    }
+                }
+                for p in overview.projects {
+                    let marker = if p.primary { " [primary]" } else { "" };
+                    let health = if p.unavailable { " [unavailable]" } else { "" };
+                    println!("{}  (created {}){marker}{health}", p.name, p.created_at);
                 }
             }
-            ProjectCmd::Create { name } => {
-                let p = store.project_create(&name)?;
+            ProjectCmd::Primary { name, clear } => {
+                if clear {
+                    if let Some(backup) = store.clear_primary_project()? {
+                        eprintln!(
+                            "Saved invalid workspace settings to '{}'.",
+                            backup.display()
+                        );
+                    }
+                } else if let Some(name) = name {
+                    if name.is_empty() {
+                        anyhow::bail!("use --clear to unset the primary project");
+                    }
+                    let old = store.primary_project()?.unwrap_or_default();
+                    store.set_primary_project(&name, &old)?;
+                }
+                println!(
+                    "{}",
+                    store.primary_project()?.as_deref().unwrap_or("(none)")
+                );
+            }
+            ProjectCmd::Create {
+                name,
+                separate,
+                primary,
+            } => {
+                let p = store.create_project_with_policy(&name, separate, primary)?;
                 println!("created project '{}' at {}", p.name, p.created_at);
             }
         },
@@ -1975,6 +2142,43 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
                     &reason,
                 )?;
                 print_task_full(&v);
+            }
+            TaskCmd::Jira {
+                project,
+                file,
+                site,
+                apply,
+            } => {
+                use std::io::Read;
+                let path = file.expect("file normalized before dispatch");
+                let input: Box<dyn Read> = if path == "-" {
+                    Box::new(std::io::stdin().lock())
+                } else {
+                    Box::new(std::fs::File::open(&path)?)
+                };
+                let mut text = String::new();
+                input
+                    .take(store::jira::MAX_TEXT_BYTES as u64 + 1)
+                    .read_to_string(&mut text)?;
+                let project = project
+                    .as_deref()
+                    .expect("project resolved before dispatch");
+                let applied = apply.is_some();
+                let plan = store.jira_import(
+                    project,
+                    store::jira::JiraImport {
+                        base_url: site,
+                        text,
+                        apply,
+                    },
+                )?;
+                if let Some(warning) = &plan.journal_warning {
+                    eprintln!("{warning}");
+                }
+                let mut output = serde_json::json!(plan);
+                output["project"] = serde_json::json!(project);
+                output["applied"] = serde_json::json!(applied);
+                println!("{}", serde_json::to_string_pretty(&output)?);
             }
             TaskCmd::Import {
                 project,
@@ -2677,6 +2881,7 @@ mod tests {
 
     fn view(human_accepted: bool) -> TaskView {
         TaskView {
+            jira: None,
             parent: None,
             task: Task {
                 id: 7,
@@ -2866,7 +3071,9 @@ mod tests {
                 | TaskCmd::Export { project, .. }
                 | TaskCmd::Next { project, .. }
                 | TaskCmd::Wait { project, .. } => (project.clone(), None),
-                TaskCmd::Import { project, file, .. } => (project.clone(), file.clone()),
+                TaskCmd::Jira { project, file, .. } | TaskCmd::Import { project, file, .. } => {
+                    (project.clone(), file.clone())
+                }
                 TaskCmd::Comment { cmd } => match cmd {
                     CommentCmd::Add { project, id, .. } | CommentCmd::List { project, id, .. } => {
                         (project.clone(), id.map(|id| id.to_string()))
@@ -3063,6 +3270,287 @@ mod tests {
                 Cli::try_parse_from(args).is_err(),
                 "missing operand accepted: {args:?}"
             );
+        }
+    }
+
+    #[test]
+    fn primary_only_fills_omitted_project_in_selected_root() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let data = dir.path().join("data");
+        let store = Store::new(&data);
+        store
+            .create_project_with_policy("app", false, true)
+            .unwrap();
+        store
+            .create_project_with_policy("other", true, false)
+            .unwrap();
+        let cwd = dir.path().join("unknown");
+        assert_eq!(detect_project(&data, true, &cwd).unwrap().name, "app");
+        let mut selected = Some("other".to_string());
+        resolve_project_arg(&mut selected, &mut data.clone(), true, &cwd).unwrap();
+        assert_eq!(selected.as_deref(), Some("other"));
+        std::fs::rename(data.join("app"), data.join("elsewhere")).unwrap();
+        assert!(detect_project(&data, true, &cwd).is_err());
+    }
+
+    #[tokio::test]
+    async fn nested_cli_respects_primary_and_never_falls_back_on_damage() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let root = temp.path().join("repo");
+        let nested = root.join("src/nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        let data = root.join("data");
+        let store = Store::new(&data);
+        for project in ["repo", "app"] {
+            store.project_create(project).unwrap();
+            store
+                .task_create(project, "original", "", None, None, None, None)
+                .unwrap();
+        }
+        store.set_primary_project("app", "").unwrap();
+        let other = data.join("repo/tasks.json");
+        let unchanged = std::fs::read(&other).unwrap();
+        let update = |subject| {
+            let mut cli =
+                Cli::try_parse_from(["taskcraft-cli", "task", "update", "1", "--subject", subject])
+                    .unwrap();
+            cli.data_dir = None;
+            cli
+        };
+        for (cwd, subject) in [(&root, "root"), (&nested, "nested")] {
+            run_with_cwd(update(subject), cwd).await.unwrap();
+            assert_eq!(store.task_get("app", 1).unwrap().task.subject, subject);
+            assert_eq!(std::fs::read(&other).unwrap(), unchanged);
+        }
+
+        let primary = data.join("app");
+        let tasks = primary.join("tasks.json");
+        let before = std::fs::read(&tasks).unwrap();
+        let meta = primary.join("project.json");
+        let valid = std::fs::read(&meta).unwrap();
+        std::fs::copy(data.join("repo/project.json"), &meta).unwrap();
+        assert!(run_with_cwd(update("wrong board"), &nested).await.is_err());
+        assert_eq!(std::fs::read(&tasks).unwrap(), before);
+        std::fs::write(&meta, valid).unwrap();
+        std::fs::write(&tasks, "{").unwrap();
+        assert!(detect_project(&data, true, &nested).is_err());
+        std::fs::rename(primary, data.join("renamed")).unwrap();
+        assert!(run_with_cwd(update("missing"), &nested).await.is_err());
+        assert_eq!(std::fs::read(&other).unwrap(), unchanged);
+    }
+
+    #[tokio::test]
+    async fn primary_clear_recovers_broken_settings_without_touching_projects() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let data = temp.path().join("data");
+        let store = Store::new(&data);
+        store.project_create("existing").unwrap();
+        let tasks = data.join("existing/tasks.json");
+        let original = std::fs::read(&tasks).unwrap();
+        let settings = data.join(".taskcraft-workspace.json");
+        for broken in ["{", r#"{"primary":""}"#, r#"{"primary":".."}"#] {
+            std::fs::write(&settings, broken).unwrap();
+            assert!(detect_project(&data, true, &temp.path().join("existing")).is_err());
+            assert!(store.project_create("unexpected").is_err());
+            assert!(!data.join("unexpected").exists());
+            let mut cli =
+                Cli::try_parse_from(["taskcraft-cli", "project", "primary", "--clear"]).unwrap();
+            cli.data_dir = Some(data.clone());
+            run_with_cwd(cli, temp.path()).await.unwrap();
+            assert!(!settings.exists());
+            assert!(std::fs::read_dir(&data).unwrap().any(|entry| {
+                let path = entry.unwrap().path();
+                path.is_file() && std::fs::read(&path).unwrap() == broken.as_bytes()
+            }));
+            assert_eq!(std::fs::read(&tasks).unwrap(), original);
+        }
+    }
+
+    fn implicit_root(cwd: &Path, args: &[&str]) -> anyhow::Result<PathBuf> {
+        let mut cli =
+            Cli::try_parse_from(std::iter::once("taskcraft-cli").chain(args.iter().copied()))?;
+        let mut root = cwd.join("data");
+        resolve_command_project(&mut cli.command, &mut root, false, cwd)?;
+        Ok(root)
+    }
+
+    #[tokio::test]
+    async fn git_workspace_shares_the_primary_root_but_preserves_named_projects() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let repo = temp.path().join("Продукт А");
+        let cwd = repo.join("src/data/client");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::create_dir(repo.join(".git")).unwrap();
+        let root = repo.join("data");
+        let store = Store::new(&root);
+        store
+            .create_project_with_policy("shop", false, true)
+            .unwrap();
+        store
+            .create_project_with_policy("notes", true, false)
+            .unwrap();
+        for args in [
+            &["project", "primary"][..],
+            &["project", "list"],
+            &["project", "create", "extra"],
+            &["task", "list"],
+            &["task", "get", "notes", "1"],
+            &["mcp"],
+            &["ui"],
+        ] {
+            assert_eq!(implicit_root(&cwd, args).unwrap(), root, "{args:?}");
+        }
+        let command = |args: &[&str]| {
+            let mut cli =
+                Cli::try_parse_from(std::iter::once("taskcraft-cli").chain(args.iter().copied()))
+                    .unwrap();
+            cli.data_dir = None;
+            cli
+        };
+        run_with_cwd(command(&["task", "create", "first"]), &cwd)
+            .await
+            .unwrap();
+        run_with_cwd(command(&["task", "create", "notes", "second"]), &cwd)
+            .await
+            .unwrap();
+        assert_eq!(store.task_get("shop", 1).unwrap().task.subject, "first");
+        assert_eq!(store.task_get("notes", 1).unwrap().task.subject, "second");
+        assert!(
+            run_with_cwd(command(&["project", "create", "extra"]), &cwd)
+                .await
+                .is_err()
+        );
+        assert!(!cwd.join("data").exists());
+        assert!(!root.join("extra").exists());
+        let mut explicit = command(&["project", "create", "separate"]);
+        explicit.data_dir = Some(PathBuf::from("isolated"));
+        run_with_cwd(explicit, &cwd).await.unwrap();
+        assert!(cwd.join("isolated/separate/project.json").is_file());
+    }
+
+    #[test]
+    fn git_workspace_stops_at_nested_repositories_and_legacy_data() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let repo = temp.path();
+        std::fs::create_dir(repo.join(".git")).unwrap();
+        Store::new(repo.join("data"))
+            .create_project_with_policy("private", false, true)
+            .unwrap();
+        for kind in ["directory", "file", "legacy"] {
+            let inner = repo.join(kind);
+            let cwd = inner.join("sub");
+            std::fs::create_dir_all(&cwd).unwrap();
+            match kind {
+                "directory" => std::fs::create_dir(inner.join(".git")).unwrap(),
+                "file" => std::fs::write(inner.join(".git"), "gitdir: ../elsewhere").unwrap(),
+                _ => {
+                    Store::new(inner.join("data"))
+                        .project_create("different")
+                        .unwrap();
+                }
+            }
+            for args in [
+                &["mcp"][..],
+                &["ui"],
+                &["project", "list"],
+                &["task", "get", "private", "1"],
+            ] {
+                assert_eq!(implicit_root(&cwd, args).unwrap(), cwd.join("data"));
+            }
+            assert!(implicit_root(&cwd, &["task", "list"]).is_err());
+            let store = Store::new(inner.join("data"));
+            store.project_create(kind).unwrap();
+            assert_eq!(
+                implicit_root(&cwd, &["task", "list"]).unwrap(),
+                inner.join("data")
+            );
+            assert_eq!(implicit_root(&cwd, &["mcp"]).unwrap(), cwd.join("data"));
+            store.set_primary_project(kind, "").unwrap();
+            assert_eq!(implicit_root(&cwd, &["ui"]).unwrap(), inner.join("data"));
+        }
+    }
+
+    #[test]
+    fn git_workspace_rejects_damaged_inheritance_without_disclosing_the_project() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let repo = temp.path();
+        std::fs::create_dir(repo.join(".git")).unwrap();
+        Store::new(repo.join("data"))
+            .create_project_with_policy("outer", false, true)
+            .unwrap();
+        let inner = repo.join("inner");
+        let cwd = inner.join("src");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let root = inner.join("data");
+        std::fs::create_dir(&root).unwrap();
+        let settings = root.join(".taskcraft-workspace.json");
+        for bad in ["{", r#"{"primary":"confidential"}"#] {
+            std::fs::write(&settings, bad).unwrap();
+            for args in [
+                &["mcp"][..],
+                &["ui"],
+                &["project", "create", "new"],
+                &["task", "list"],
+            ] {
+                let error = implicit_root(&cwd, args).unwrap_err();
+                let text = format!("{error:#}");
+                assert!(
+                    text.contains("--data-dir") && !text.contains("confidential"),
+                    "{text}"
+                );
+            }
+            assert_eq!(
+                implicit_root(&inner, &["project", "primary", "--clear"]).unwrap(),
+                root
+            );
+            assert_eq!(std::fs::read_to_string(&settings).unwrap(), bad);
+            assert!(!cwd.join("data").exists());
+        }
+    }
+
+    #[test]
+    fn git_workspace_does_not_grant_catalog_access_outside_a_repository() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let cwd = temp.path().join("sub");
+        std::fs::create_dir(&cwd).unwrap();
+        let data = temp.path().join("data");
+        Store::new(&data)
+            .create_project_with_policy("shop", false, true)
+            .unwrap();
+        assert_eq!(implicit_root(&cwd, &["task", "list"]).unwrap(), data);
+        for args in [
+            &["project", "list"][..],
+            &["task", "get", "shop", "1"],
+            &["mcp"],
+            &["ui"],
+        ] {
+            assert_eq!(implicit_root(&cwd, args).unwrap(), cwd.join("data"));
+        }
+    }
+
+    #[test]
+    #[cfg(any(unix, windows))]
+    fn git_workspace_does_not_inherit_a_linked_data_directory() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let repo = temp.path().join("repo");
+        let cwd = repo.join("src");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::create_dir(repo.join(".git")).unwrap();
+        let outside = temp.path().join("private");
+        Store::new(&outside)
+            .create_project_with_policy("shop", false, true)
+            .unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, repo.join("data")).unwrap();
+        #[cfg(windows)]
+        if let Err(error) = std::os::windows::fs::symlink_dir(&outside, repo.join("data")) {
+            if error.raw_os_error() == Some(1314) {
+                return; // Windows may require a privilege to create symlinks.
+            }
+            panic!("{error}");
+        }
+        for args in [&["mcp"][..], &["ui"], &["task", "list"]] {
+            assert!(implicit_root(&cwd, args).is_err());
         }
     }
 

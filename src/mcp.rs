@@ -53,6 +53,14 @@ where
     Ok(Some(Deserialize::deserialize(de)?))
 }
 
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectListArgs {
+    /// Include the primary project and per-project counts instead of the legacy metadata array.
+    #[serde(default)]
+    pub overview: bool,
+}
+
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ProjectCreateArgs {
     /// Project name: 1-100 chars, no \ / : * ? " < > | characters, not '.'/'..',
@@ -520,15 +528,25 @@ impl TaskCraftServer {
 
 #[tool_router]
 impl TaskCraftServer {
-    #[tool(description = "List all projects (name and creation time).")]
-    fn project_list(&self) -> CallToolResult {
+    #[tool(
+        description = "Start with overview=true for the primary project, counts, availability and recent activity. Omit overview for the legacy array of names and creation times. Reuse the assigned or primary project. Never split one product into projects by agent, model, stage or run."
+    )]
+    fn project_list(&self, Parameters(args): Parameters<ProjectListArgs>) -> CallToolResult {
+        if args.overview {
+            return match self.store.workspace_overview(false) {
+                Ok(v) => ok(v),
+                Err(e) => err(e),
+            };
+        }
         match self.store.project_list() {
             Ok(v) => ok(v),
             Err(e) => err(e),
         }
     }
 
-    #[tool(description = "Create a new project (a directory under the data root).")]
+    #[tool(
+        description = "Only for an independent project requested by the user after project_list. Use task_create with parent for stages or parallel work. Disabled when the workspace has a primary project."
+    )]
     fn project_create(&self, Parameters(args): Parameters<ProjectCreateArgs>) -> CallToolResult {
         match self.store.project_create(&args.name) {
             Ok(v) => ok(v),
@@ -1175,8 +1193,11 @@ impl ServerHandler for TaskCraftServer {
             return info;
         }
         info.instructions = Some(
-            "Local per-project task tracker. Create a project first (project_create), \
-             find past work with task_search, read task_context for a compact brief \
+            "Local per-project task tracker. Start with project_list(overview=true). Reuse the assigned project \
+             or the primary one. If settings_error is present or the primary is missing, ask for \
+             an explicit project. Ask if ambiguous. Use task_create with parent to group work. \
+             Do not create projects for agents, roles, phases, tests or iterations. \
+             Find past work with task_search, read task_context for a compact brief \
              and project_get for project details, then manage tasks \
              (task_create/task_update/task_list/task_get) and keep a decision log \
              (journal_append/journal_read). Only role=manager may edit project info with \
@@ -1630,12 +1651,35 @@ mod tests {
     #[test]
     fn tool_project_list_and_create() {
         let (_dir, s) = server();
-        let v = structured(&s.project_list());
+        let v = structured(&s.project_list(Parameters(ProjectListArgs::default())));
         assert_eq!(v[0]["name"], "p");
+        assert_eq!(v[0].as_object().unwrap().len(), 2);
         let v = structured(&s.project_create(Parameters(ProjectCreateArgs { name: "q".into() })));
         assert_eq!(v["name"], "q");
         let r = s.project_create(Parameters(ProjectCreateArgs { name: "q".into() }));
         assert_eq!(error_text(&r), "project already exists: 'q'");
+    }
+
+    #[test]
+    fn mcp_discovers_primary_without_an_escape_hatch() {
+        let (_dir, s) = server();
+        s.store.set_primary_project("p", "").unwrap();
+        assert!(
+            s.get_info()
+                .instructions
+                .unwrap()
+                .contains("Start with project_list")
+        );
+        let response = structured(&s.project_list(Parameters(ProjectListArgs { overview: true })));
+        assert_eq!(response["primary"], "p");
+        let rows = &response["projects"];
+        assert_eq!(rows[0]["primary"], true);
+        assert!(rows[0].get("tasks").is_none());
+        let r = s.project_create(Parameters(ProjectCreateArgs {
+            name: "research".into(),
+        }));
+        assert!(error_text(&r).contains("Primary project: 'p'"));
+        assert_eq!(s.store.project_list().unwrap().len(), 1);
     }
 
     #[test]

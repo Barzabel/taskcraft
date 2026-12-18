@@ -79,6 +79,7 @@ mod tests {
         owner: Option<&str>,
     ) -> TaskView {
         TaskView {
+            jira: None,
             parent: None,
             task: Task {
                 id,

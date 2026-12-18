@@ -6,10 +6,16 @@ import sys
 import tempfile
 import unittest
 
-from check_public import checks
+from check_public import PRIVATE, checks
 
 
 class PublicAudit(unittest.TestCase):
+    def test_workspace_local_settings(self):
+        for path in (b".taskcraft-workspace.json", b"x/.taskcraft-workspace.json.random.bak",
+                     b"x/.taskcraft-workspace.lock/holder", b"tmp/.taskcraft-workspace.json.tmp"):
+            self.assertIsNotNone(PRIVATE.search(path))
+        self.assertIsNone(PRIVATE.search(b"docs/workspace.md"))
+
     def test_examples(self):
         for value in (b"user" + b"@example.invalid", b"42+demo" + b"@users.noreply.github.com",
                       b"https://example.org/users/test/docs", b"docs/agent-context.md"):

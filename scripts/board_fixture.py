@@ -12,8 +12,8 @@ from probe_ui import set_allowlist
 
 
 @contextmanager
-def local_board(exe, root):
-    data = root / "projects"
+def local_board(exe, root, *, discover_from=None):
+    data = root / ("projects" if discover_from is None else "data")
     assert data.is_dir()
     board = root / ("board" + Path(exe).suffix)
     shutil.copy2(exe, board)
@@ -21,9 +21,15 @@ def local_board(exe, root):
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
     env = {key: os.environ[key] for key in ("SystemRoot", "SYSTEMROOT", "TEMP", "TMP") if key in os.environ}
-    env.update(PATH=str(root), TASKCRAFT_LOCAL_DIR=str(root / "local"), TASKCRAFT_DATA_DIR=str(data))
-    with subprocess.Popen([board, "--data-dir", data, "ui", "--port", str(port)], env=env,
-                          cwd=root, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as process:
+    env.update(PATH=str(root), TASKCRAFT_LOCAL_DIR=str(root / "local"))
+    args = [board]
+    if discover_from is None:
+        env["TASKCRAFT_DATA_DIR"] = str(data)
+        args.extend(["--data-dir", data])
+    elif not discover_from.resolve().is_relative_to(root.resolve()):
+        raise ValueError("Outside the disposable fixture")
+    with subprocess.Popen([*args, "ui", "--port", str(port)], env=env,
+                          cwd=discover_from or root, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as process:
         try:
             deadline = time.monotonic() + 10
             while time.monotonic() < deadline and process.poll() is None:
