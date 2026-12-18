@@ -383,7 +383,7 @@ window.TaskCraftTeam = function ({
         ? 'Назначен ' + t.owner + ' · нет доступного исполнителя'
         : 'Нет подходящего исполнителя',
       manual: 'Вне очереди агентов' + (t.owner ? ' · ' + t.owner : ''),
-      blocked: 'Заблокирована вручную',
+      blocked: reportLabel(t) || 'Заблокирована вручную',
       human: 'Нужен человек для приёмки',
     }[t.reason];
     const tone = t.reason === 'working' && t.session_binding === 'current' && !expired(t)
@@ -742,11 +742,51 @@ window.TaskCraftTeam = function ({
     };
     return panel;
   }
+  function reportLabel(item) {
+    return ({
+      pending: 'Ответ ждёт решения менеджера',
+      confirmed: 'Черновик сохранён в истории',
+      discarded: 'Менеджер отклонил черновик',
+    })[item.report_recovery?.state];
+  }
+
+  function reportPreview(project, id, item) {
+    if (item.report_recovery?.state !== 'pending') return null;
+    // Never interpolate arbitrary project names or imported text into shell examples.
+    const safe = /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(project);
+    const event = item.report_recovery.event_id;
+    const command = Number.isSafeInteger(id) && Number.isSafeInteger(item.attempt) && /^runner-[1-9]\d*$/.test(event)
+      ? 'taskcraft-cli agent recover-report ' + (safe ? project : 'PROJECT') + ' --manager MANAGER --id ' + id
+        + ' --attempt ' + item.attempt + ' --event-id ' + event
+      : null;
+    return h('div', { class: 'hit-quote report-preview', tabindex: '-1' },
+      'Связь прервалась. Повторный запуск приостановлен.',
+      command ? h('code', {}, command.split(' ').map((word, i) => [
+        i ? ' ' : '', word.startsWith('--') ? h('span', { text: word }) : word,
+      ])) : null,
+      command ? h('p', { class: 'field-hint', text: 'Для просмотра укажите вместо MANAGER свой ID менеджера'
+        + (safe ? '.' : ', а вместо PROJECT — имя проекта в кавычках.') }) : null);
+  }
+
+  function reportEntry(recovery) {
+    if (!recovery?.manager) return null;
+    const report = recovery.report;
+    const summary = 'Решение принял ' + recovery.manager + ' · ' + fmtDateTime(recovery.decided_at);
+    return h('div', { class: 'team-entry report-decision' },
+      h('div', { class: 'hit-meta', text: summary }),
+      recovery.source === 'operator_file' ? h('div', { class: 'hit-meta', text: 'Файл менеджера. Источник не проверен.' }) : null,
+      report ? h('div', { class: 'hit-quote' }, h('strong', { text: 'Черновик ответа' }),
+        h('div', { text: report.summary }),
+        ...[['Проверки', report.checks], ['Риски', report.risks]].map(([name, items]) => items?.length
+          ? h('div', { class: 'team-entry' }, h('span', { class: 'hit-origin', text: name }), items.join('\n'))
+          : null)) : null);
+  }
+
   function history(t) {
     const latest = t.activity?.latest;
     if (!latest) return null;
     const project = state.project;
-    const label = (item) =>
+    const label = (item) => reportLabel(item) ||
       ({
         working: 'В работе',
         completed: 'Завершено',
@@ -774,7 +814,8 @@ window.TaskCraftTeam = function ({
     const note = t.activity.last_note
       ? h('div', { class: 'hit-quote team-latest', text: t.activity.last_note })
       : null;
-    const box = h('section', { class: 'team-record', 'aria-label': 'Работа команды' }, header, note, details);
+    const box = h('section', { class: 'team-record', 'aria-label': 'Работа команды' },
+      header, reportPreview(project, t.id, latest), note, details);
     let loading = false,
       loaded = false;
     details.ontoggle = async () => {
@@ -791,7 +832,7 @@ window.TaskCraftTeam = function ({
               const prefix =
                 last && item.state === 'handoff'
                   ? 'Передача'
-                  : last && item.state === 'released'
+                : last && item.state === 'released' && (!item.report_recovery || item.report_recovery.source === 'operator_file')
                     ? 'Причина возврата'
                     : 'Заметка';
               return h(
@@ -811,6 +852,7 @@ window.TaskCraftTeam = function ({
               }),
               item.intent ? h('div', { class: 'team-entry' },
                 h('span', { class: 'hit-origin', text: 'План' }), item.intent.summary) : null,
+              reportEntry(item.report_recovery),
               notes.reverse(),
               evidence(item.evidence),
               evidence(item.start, 'В начале'),

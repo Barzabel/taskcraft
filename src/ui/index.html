@@ -555,6 +555,9 @@ textarea.input.comment-input { min-height: 72px; }
 .team-record { font-size:13px; overflow-wrap:anywhere; margin:0 0 16px; }
 .team-headline { display:flex; flex-wrap:wrap; gap:4px 10px; align-items:baseline; }
 .team-latest { margin-top:6px; border-left-color:var(--accent); }
+.report-preview { margin-top:8px; border-left-color:var(--warn); }
+.report-preview code { display:block; margin-top:6px; user-select:all; }
+.report-preview code span { white-space:nowrap; }
 .team-record:has(.team-history[open]) .team-latest { display:none; }
 .team-history { margin-top:8px; }
 .team-conflicts { font-size:13px; margin-bottom:16px; overflow-wrap:anywhere; }
@@ -1177,6 +1180,12 @@ textarea.input.comment-input { min-height: 72px; }
     }
     for (const task of state.tasks) {
       const interrupted = task.activity?.recovery;
+      const last = task.activity?.latest;
+      if (last?.report_recovery?.state === 'pending') rows.push({
+        kind: 'report', task: task.id, title: task.subject,
+        detail: '#' + task.id + ' · Ответ ждёт решения менеджера · ' + last.agent,
+        verb: 'К отчёту',
+      });
       if (interrupted) rows.push({
         kind: 'recover', task: task.id, title: task.subject,
         detail: '#' + task.id + ' · Истёк срок работы · ' + interrupted.agent + ' · Попытка ' + interrupted.attempt,
@@ -1215,6 +1224,10 @@ textarea.input.comment-input { min-height: 72px; }
           }, { once: true });
         } else {
           openDrawer(row.task, button);
+          if (row.kind === 'report') {
+            el.drawerBody.querySelector('.report-preview')?.focus();
+            return;
+          }
           if (row.kind === 'recover') {
             const details = el.drawerBody.querySelector('.team-recovery');
             if (details) {
@@ -1296,12 +1309,14 @@ textarea.input.comment-input { min-height: 72px; }
     prioChip.classList.toggle('is-critical', prio.key === 'critical');
     const claimedBy = typeof t.claimed_by === 'string' ? t.claimed_by : '';
     const expired = !!t.activity?.recovery;
+    const reportPending = t.activity?.latest?.report_recovery?.state === 'pending';
     subject.setAttribute('aria-label', '#' + t.id + ' ' + statusLabel(t)
+      + (reportPending ? ', ответ ждёт решения менеджера' : '')
       + ', приоритет ' + prio.label + (claimedBy ? (expired ? ', последний агент ' : ', взято агентом ') + claimedBy : '') + ': ' + t.subject);
     const claim = card.querySelector('.card-claim');
-    claim.textContent = expired ? 'срок работы истёк' : 'взято агентом';
-    claim.classList.toggle('is-expired', expired);
-    claim.hidden = !claimedBy;
+    claim.textContent = reportPending ? 'ответ ждёт решения' : expired ? 'срок работы истёк' : 'взято агентом';
+    claim.classList.toggle('is-expired', expired || reportPending);
+    claim.hidden = !claimedBy && !reportPending;
     claim.title = claimedBy ? claimedBy + (t.lease_until ? ' · до ' + fmtDateTime(t.lease_until) : '') : '';
     // #85: ревьюер карточки — отдельный чип рядом с claim-бейджем (гайд #84: карточка/drawer).
     // #85: карточка в ревью несёт чип «Ревью» рядом с чипом ревьюера.
@@ -2032,6 +2047,8 @@ textarea.input.comment-input { min-height: 72px; }
 
   // §13/#35: поле «Статус» в drawer (7 значений, кроме deleted).
   function statusField(t) {
+    if (t.activity?.latest?.report_recovery?.state === 'pending') return field('Статус', statusLabel(t),
+      h('p', { class:'field-hint', text:'Менеджер должен сохранить или отклонить черновик, прежде чем задачу можно будет вернуть в очередь.' }));
     if (t.activity?.managed) return field('Статус', statusLabel(t),
       h('p', { class:'field-hint', text:t.activity.latest.state === 'expired'
         ? 'Задачу может забрать подходящий агент. Для смены исполнителя верните её в очередь.'
