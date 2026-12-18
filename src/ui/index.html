@@ -541,6 +541,7 @@ textarea.input.comment-input { min-height: 72px; }
 .team-link { color:var(--accent); font-size:13px; text-align:left; overflow-wrap:anywhere; }
 .team-link:hover { text-decoration:underline; }
 .team-issue { color:var(--warn); }
+.card-claim { overflow-wrap:anywhere; max-width:100%; }
 .card-claim.is-expired { color:var(--warn); border-color:currentColor; }
 .team-live { color:var(--ok); }
 .team-person { display:flex; flex-wrap:wrap; gap:4px 10px; align-items:baseline; justify-content:space-between; }
@@ -556,6 +557,7 @@ textarea.input.comment-input { min-height: 72px; }
 .team-headline { display:flex; flex-wrap:wrap; gap:4px 10px; align-items:baseline; }
 .team-latest { margin-top:6px; border-left-color:var(--accent); }
 .report-preview { margin-top:8px; border-left-color:var(--warn); }
+.team-progress { margin:8px 0 12px; border-left-color:var(--warn); overflow-wrap:anywhere; }
 .report-preview code { display:block; margin-top:6px; user-select:all; }
 .report-preview code span { white-space:nowrap; }
 .team-record:has(.team-history[open]) .team-latest { display:none; }
@@ -1181,6 +1183,12 @@ textarea.input.comment-input { min-height: 72px; }
     for (const task of state.tasks) {
       const interrupted = task.activity?.recovery;
       const last = task.activity?.latest;
+      const progress = task.activity?.progress_alert;
+      if (progress) rows.push({
+        kind: 'progress', task: task.id, title: task.subject,
+        detail: '#' + task.id + ' · ' + team.progressLabel(progress),
+        verb: 'Проверить повторы',
+      });
       if (last?.runner_call && last.state === 'expired') rows.push({
         kind: 'call', task: task.id, title: task.subject,
         detail: '#' + task.id + ' · Вызов не закрыт · ' + last.agent + ' · Попытка ' + last.attempt,
@@ -1229,6 +1237,10 @@ textarea.input.comment-input { min-height: 72px; }
           }, { once: true });
         } else {
           openDrawer(row.task, button);
+          if (row.kind === 'progress') {
+            el.drawerBody.querySelector('.team-progress')?.focus();
+            return;
+          }
           if (row.kind === 'report' || row.kind === 'call') {
             el.drawerBody.querySelector('.report-preview')?.focus();
             return;
@@ -1316,15 +1328,20 @@ textarea.input.comment-input { min-height: 72px; }
     const callExpired = t.activity?.latest?.runner_call && t.activity.latest.state === 'expired';
     const expired = !!t.activity?.recovery || callExpired;
     const reportPending = t.activity?.latest?.report_recovery?.state === 'pending';
+    const offer = t.activity?.offer;
+    const helper = claimedBy && t.activity?.latest?.agent === claimedBy &&
+      t.activity.latest.state === 'working' && !t.workflow && t.activity.latest.delegation;
     subject.setAttribute('aria-label', '#' + t.id + ' ' + statusLabel(t)
+      + (offer ? ', предложена подзадача из #' + offer.parent : '')
       + (reportPending ? ', ответ ждёт решения менеджера' : '')
       + (callExpired ? ', вызов не закрыт' : '')
       + ', приоритет ' + prio.label + (claimedBy ? (expired ? ', последний агент ' : ', взято агентом ') + claimedBy : '') + ': ' + t.subject);
     const claim = card.querySelector('.card-claim');
     claim.textContent = reportPending ? 'ответ ждёт решения' : callExpired ? 'вызов не закрыт'
-      : expired ? 'срок работы истёк' : 'взято агентом';
+      : expired ? 'срок работы истёк' : helper ? 'помогает ' + claimedBy
+        : offer ? 'нужна помощь · #' + offer.parent : 'взято агентом';
     claim.classList.toggle('is-expired', expired || reportPending);
-    claim.hidden = !claimedBy && !reportPending;
+    claim.hidden = !claimedBy && !reportPending && !offer;
     claim.title = claimedBy ? claimedBy + (t.lease_until ? ' · до ' + fmtDateTime(t.lease_until) : '') : '';
     // #85: ревьюер карточки — отдельный чип рядом с claim-бейджем (гайд #84: карточка/drawer).
     // #85: карточка в ревью несёт чип «Ревью» рядом с чипом ревьюера.
@@ -2668,7 +2685,8 @@ textarea.input.comment-input { min-height: 72px; }
       team.history(t),
       team.conflicts(t),
       team.publish(t),
-      t.activity?.managed && !t.owner ? null : field('Исполнитель', t.owner ? h('span', { text: t.owner }) : h('span', { class: 'chip-none', text: 'не назначен' })),
+      t.activity?.managed && !t.owner ? null : field(t.activity?.latest?.delegation || t.activity?.offer ? 'Владелец' : 'Исполнитель',
+        t.owner ? h('span', { text: t.owner }) : h('span', { class: 'chip-none', text: 'не назначен' })),
       t.workflow ? null : statusField(t),
       workflowField(t),
       reviewField(t),

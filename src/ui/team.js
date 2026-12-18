@@ -338,6 +338,34 @@ window.TaskCraftTeam = function ({
     };
     return button;
   }
+  function progressLabel(alert) {
+    return ({
+      repeated_checkpoint: 'Одинаковых заметок подряд',
+      failed_calls: 'Ошибок вызова подряд',
+      calls_without_checkpoint: 'Вызовов без новой заметки',
+      repeated_release: 'Возвратов с одной причиной',
+      repeated_check: 'Одинаковых отказов на одной ревизии',
+    }[alert.kind] || 'Повторов') + ' · ' + alert.count;
+  }
+  function progressNote(t) {
+    const alert = t.activity?.progress_alert;
+    if (!alert) return null;
+    const advice = {
+      repeated_checkpoint: 'Сверьте последние заметки и уточните у исполнителя, что изменилось.',
+      failed_calls: 'Проверьте причину ошибок и остаток бюджета перед новым вызовом.',
+      calls_without_checkpoint: 'Сохраните промежуточный результат, чтобы работу можно было продолжить после перезапуска.',
+      repeated_release: 'Посмотрите причины возврата в истории и уточните условия задачи.',
+      repeated_check: 'Сравните отчёты тестировщика и убедитесь, что на проверку передана новая ревизия.',
+    }[alert.kind];
+    return h('section', { class: 'hit-quote team-progress', tabindex: '-1', 'aria-label': 'Повтор действий' },
+      h('strong', { class: 'team-issue', text: progressLabel(alert) + ' · Попытка ' + alert.attempt }),
+      advice ? h('div', { class: 'team-reason', text: advice }) : null);
+  }
+  function delegation(from) {
+    return from ? h('div', { class: 'team-reason',
+      text: 'По предложению ' + from.agent + ' · Задача #' + from.parent + ' · Попытка ' + from.attempt +
+        (from.capability ? ' · ' + from.capability : '') }) : null;
+  }
   function person(a, claims) {
     const next = a.next;
     return h(
@@ -364,7 +392,8 @@ window.TaskCraftTeam = function ({
       !claims.length && a.state === 'active' ? h('div', { class: 'team-reason', text: 'Нет захваченных задач' }) : null,
       next ? taskLink(next.id, next.action === 'task_comment_add'
         ? 'Помочь ' + next.recipient + ' в #' + next.id
-        : 'Можно взять #' + next.id, 'agent-' + a.agent) : null,
+        : next.offer ? 'Подзадача #' + next.id + ' от ' + next.offer.agent
+          : 'Можно взять #' + next.id, 'agent-' + a.agent) : null,
     );
   }
   function task(t) {
@@ -372,9 +401,9 @@ window.TaskCraftTeam = function ({
     title.dataset.teamId = t.id;
     const plan = t.intent;
     const scope = plan ? [...plan.paths, ...plan.topics].join(' · ') : '';
-    const offer = !t.runner_call && (t.reason === 'ready' || t.reason === 'expired');
-    const suggestion = offer ? t.suggested_agent : null;
-    const candidates = offer ? t.available.filter((name) => name !== suggestion) : [];
+    const ready = !t.runner_call && (t.reason === 'ready' || t.reason === 'expired');
+    const suggestion = ready ? t.offer?.suggested_agent || t.suggested_agent : null;
+    const candidates = ready && !t.offer ? t.available.filter((name) => name !== suggestion) : [];
     const claim = t.claimed_by && [t.claimed_by, binding(t),
       expired(t) ? 'Срок захвата истёк' : t.lease_until ? 'Захват до ' + fmtDateTime(t.lease_until) : 'Без срока',
     ].join(' · ');
@@ -412,11 +441,19 @@ window.TaskCraftTeam = function ({
       }),
       h('div', { class: 'hit-head' }, title, contextButton(t.id)),
       claim || reason ? h('div', { class: 'team-reason ' + tone, text: [claim, reason].filter(Boolean).join(' · ') }) : null,
+      t.offer ? h('div', { class: 'team-reason' }, t.offer.agent + ' предлагает подзадачу из ',
+        taskLink(t.offer.parent, '#' + t.offer.parent, 'parent-' + t.id),
+        t.offer.capability ? ' · Нужен навык ' + t.offer.capability : '') : null,
+      delegation(t.delegation),
+      t.offerable_children?.length ? h('div', { class: 'team-reason' }, 'Можно предложить свободным агентам ',
+        t.offerable_children.map((id, i) => h('span', {}, i ? ', ' : '',
+          taskLink(id, '#' + id, 'offerable-' + t.id + '-' + id)))) : null,
       suggestion ? h('div', { class: 'team-reason team-live', text: 'Рекомендуем ' + suggestion }) : null,
       candidates.length
         ? h('div', { class: 'hit-meta', text: (suggestion ? 'Другие кандидаты' : 'Кандидаты') + ' · ' + candidates.join(', ') })
         : null,
       t.wait_reason ? h('div', { class: 'team-reason team-issue', text: reasons[t.wait_reason] + ' · сообщил исполнитель' }) : null,
+      t.progress_alert ? h('div', { class: 'team-reason team-issue', text: progressLabel(t.progress_alert) }) : null,
       t.repeated_stage ? h('div', { class: 'team-reason team-issue',
         text: 'Повторный этап. Передач с начала цикла — ' + t.handoffs }) : null,
       plan ? h('div', { class: 'team-plan', text: 'План попытки · ' + plan.summary }) : null,
@@ -797,7 +834,12 @@ window.TaskCraftTeam = function ({
 
   function history(t) {
     const latest = t.activity?.latest;
-    if (!latest) return null;
+    const offer = t.activity?.offer;
+    if (offer) return h('section', { class: 'team-record', 'aria-label': 'Предложение подзадачи' },
+      h('strong', { text: offer.agent + ' предлагает подзадачу из #' + offer.parent }),
+      h('div', { class: 'team-reason', text: 'Может взять свободный агент' +
+        (offer.capability ? ' с навыком ' + offer.capability : '') + '. Владелец сохранится.' }));
+    if (!latest) return progressNote(t);
     const project = state.project;
     const label = (item) => reportLabel(item) || (item.runner_call
       ? 'Вызов ' + item.runner_call.event_id + (item.state === 'expired' ? ' не закрыт' : ' в работе')
@@ -830,7 +872,7 @@ window.TaskCraftTeam = function ({
       ? h('div', { class: 'hit-quote team-latest', text: t.activity.last_note })
       : null;
     const box = h('section', { class: 'team-record', 'aria-label': 'Работа команды' },
-      header, reportPreview(project, t.id, latest), note, details);
+      header, delegation(latest.delegation), progressNote(t), reportPreview(project, t.id, latest), note, details);
     let loading = false,
       loaded = false;
     details.ontoggle = async () => {
@@ -865,6 +907,7 @@ window.TaskCraftTeam = function ({
                 class: 'hit-meta',
                 text: label(item) + ' · ' + fmtDateTime(item.ended_at || item.started_at),
               }),
+              delegation(item.delegation),
               item.intent ? h('div', { class: 'team-entry' },
                 h('span', { class: 'hit-origin', text: 'План' }), item.intent.summary) : null,
               reportEntry(item.report_recovery),
@@ -887,5 +930,5 @@ window.TaskCraftTeam = function ({
     openTeam();
     refresh();
   };
-  return { refresh, reset, publish, history, conflicts, evidence };
+  return { refresh, reset, publish, history, conflicts, evidence, progressLabel };
 };
