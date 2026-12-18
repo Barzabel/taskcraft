@@ -371,10 +371,22 @@ fn verified_rejections_require_two_actual_identical_measurements() {
     };
     let ts = now();
     for _ in 0..2 {
-        flow.begin("dev", "a", WorkType::Development, &ts);
+        flow.begin(
+            "dev",
+            "a",
+            WorkType::Development,
+            &ts,
+            DEFAULT_LEASE_TTL_SECS,
+        );
         flow.attempts.last_mut().unwrap().revision = Some("rev".into());
         flow.close(Outcome::Submitted, &ts);
-        flow.begin("tester", "b", WorkType::Testing, &ts);
+        flow.begin(
+            "tester",
+            "b",
+            WorkType::Testing,
+            &ts,
+            DEFAULT_LEASE_TTL_SECS,
+        );
         flow.attempts.last_mut().unwrap().report = Some(workflow::Report {
             revision: "rev".into(),
             check: "test".into(),

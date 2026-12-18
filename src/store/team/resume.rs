@@ -153,9 +153,10 @@ impl Store {
                 json!(warning.is_none() && self.can_resume(project, &data, &agents, t, &old)?);
             item["saved"] = json!(old.saved);
             if t.workflow.is_none()
-                && let Some(summary) = latest_checkpoint(&data.work.assignments, t.id)
+                && let Some((attempt, entry)) = checkpoint::latest_entry(&data, t.id)
             {
-                item["latest_checkpoint"] = json!(summary);
+                item["latest_checkpoint"] = json!(entry.summary(attempt));
+                item["checkpoint_origin"] = entry.origin(attempt, current.as_ref());
             }
             item["same_clean_checkout"] =
                 json!(old.saved.zip(current.as_ref()).map(|(a, b)| a.matches(b)));
@@ -248,7 +249,12 @@ impl Store {
             .unwrap_or(&ts)
             .to_owned();
         let t = &mut data.tasks[idx];
-        let (number, ttl) = if let Some(flow) = &mut t.workflow {
+        let number = if let Some(flow) = &mut t.workflow {
+            let ttl = flow
+                .attempts
+                .last()
+                .expect("interrupted attempt")
+                .renew(&mut t.lease_until, &ts)?;
             flow.close(
                 if expired {
                     workflow::Outcome::Expired
@@ -257,11 +263,8 @@ impl Store {
                 },
                 &until,
             );
-            flow.begin(agent, &reg.session_id, t.work_type, &ts);
-            (
-                flow.attempts.last().expect("began").id,
-                DEFAULT_LEASE_TTL_SECS,
-            )
+            flow.begin(agent, &reg.session_id, t.work_type, &ts, ttl);
+            flow.attempts.last().expect("began").id
         } else {
             let items = data
                 .work
@@ -295,10 +298,10 @@ impl Store {
                 progress: Default::default(),
                 intent: None,
             });
-            (number, ttl)
+            t.lease_until = lease_until_from(&ts, ttl);
+            number
         };
         t.claimed_at = Some(ts.clone());
-        t.lease_until = lease_until_from(&ts, ttl);
         t.updated_at = ts;
         // A crash between the two saves is retryable. The old session's fingerprint
         // and old attempt remain valid for resume, but cannot authorize a worker write.

@@ -92,7 +92,7 @@ fn cycle(revision: &str) -> Workflow {
         "attempts":[
             {"id":1,"agent":"dev","session":"private-session","work_type":"development","started_at":"t",
              "checkpoints":[],"revision":revision,"outcome":"submitted"},
-            {"id":2,"agent":"qa","session":"private-session","work_type":"testing","started_at":"t",
+            {"id":2,"agent":"qa","session":"private-session-qa","work_type":"testing","started_at":"t",
              "checkpoints":[],"outcome":"failed",
              "report":{"revision":revision,"check":"test","observed":"41","exit_code":1}},
             {"id":3,"agent":"dev","session":"private-session","work_type":"development","started_at":"t",
@@ -136,6 +136,12 @@ fn same_revision_resubmitted_has_no_current_report() {
             .text
             .contains("Нет отчёта проверки после текущей сдачи")
     );
+    let flow = data.tasks[0].workflow.as_mut().unwrap();
+    flow.attempts[3].session = flow.attempts[2].session.clone();
+    project_work::save(&dir, &mut data).unwrap();
+    let alias = store.review_packet("lab", 1, None).unwrap();
+    assert!(alias.text.contains("История проверки #4"));
+    assert!(!alias.text.contains("private-session"));
 }
 
 #[test]

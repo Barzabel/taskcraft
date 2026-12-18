@@ -106,7 +106,7 @@ window.TaskCraftTeam = function ({
       hint(coverage(row)),
     );
   }
-  function intervals(report) {
+  function intervals(report, navigation) {
     const totals = report.totals;
     if (!totals.attempts) return [hint('Для этой выборки нет попыток.')];
     const labels = {
@@ -133,7 +133,12 @@ window.TaskCraftTeam = function ({
       ? 'неизвестна' : amount(totals.fully_reported)));
     return [
       hint(summary.join(' · ')),
-      report.omitted ? hint('На шкале последние ' + rows.length + ' попыток. Более ранних в итогах ' + report.omitted + '.') : null,
+      rows.length < totals.attempts ? hint(
+        (rows.length ? 'На шкале ' + (report.omitted + 1) + '–' + (report.omitted + rows.length) + ' из ' +
+          totals.attempts + '.' : 'Более ранних попыток нет.') +
+        (report.omitted ? ' Более ранних попыток ' + report.omitted + ', из них в работе ' + report.omitted_active + '.' : '')
+      ) : null,
+      navigation,
       valid.length ? hint((sameDay ? fmtDateTime(first).slice(0, 10) + ' · ' : '') +
         'Местное время. Общий масштаб для показанных интервалов. Ожидание внутри попытки включено.') : null,
       h('ol', { class: 'timeline-list' }, rows.map(({ entry, start, end, known }) => {
@@ -196,17 +201,37 @@ window.TaskCraftTeam = function ({
     const panel = h('details', { class: critical ? 'metric-critical' : 'metric-timeline' },
       h('summary', { text: critical ? 'Критический путь и ожидания' : 'Временная шкала' }), select, output);
     let seq = 0;
-    async function load() {
+    function pageButton(text, cursors) {
+      const button = h('button', { type: 'button', class: 'btn btn-quiet', text });
+      button.onclick = () => {
+        select.focus({ preventScroll: true });
+        load(cursors);
+      };
+      return button;
+    }
+    // Keep only page boundaries. Every response contains totals for the whole selection.
+    async function load(cursors = []) {
       const n = ++seq;
-      const live = () => n === seq && stats.open && panel.isConnected && project === state.project;
+      const live = () => n === seq && stats.open && panel.open && panel.isConnected && project === state.project;
       const filter = select.value ? '&id=' + encodeURIComponent(select.value) : '';
+      const before = cursors.length ? '&before=' + encodeURIComponent(cursors.at(-1)) : '';
       output.replaceChildren(hint(critical ? 'Считаем интервалы…' : 'Загружаем попытки…'));
       try {
         const view = critical ? '&critical_path=1' : '&timeline=1';
-        const data = await getJson('/api/team?project=' + encodeURIComponent(project) + view + filter);
-        if (live()) output.replaceChildren(...(critical ? criticalPath(data) : intervals(data)).filter(Boolean));
+        const data = await getJson('/api/team?project=' + encodeURIComponent(project) + view + filter + before);
+        if (!live()) return;
+        const navigation = data.next_before || before ? h('div', { class: 'team-headline metric-hint' },
+          data.next_before && pageButton('Более ранние', [...cursors, data.next_before]),
+          cursors.length > 1 && pageButton('Более поздние', cursors.slice(0, -1)),
+          before && pageButton('К последним', [])) : null;
+        output.replaceChildren(...(critical ? criticalPath(data) : intervals(data, navigation)).filter(Boolean));
       } catch (e) {
-        if (live()) output.replaceChildren(hint('Не удалось прочитать историю. ' + e.message));
+        if (!live()) return;
+        if (before && e.status === 409) {
+          output.replaceChildren(hint('История изменилась. Начните с последних попыток.'), pageButton('К последним', []));
+        } else {
+          output.replaceChildren(hint('Не удалось прочитать историю. ' + e.message), pageButton('Повторить', cursors));
+        }
       }
     }
     panel.ontoggle = () => {
@@ -221,7 +246,7 @@ window.TaskCraftTeam = function ({
       }
       load();
     };
-    select.onchange = load;
+    select.onchange = () => load();
     panel.open = previousTask !== undefined;
     return panel;
   }
@@ -739,13 +764,14 @@ window.TaskCraftTeam = function ({
   function taskReport(t, name, label, loading, render) {
     const project = state.project;
     const content = h('div', { 'aria-live': 'polite' });
+    const refresh = name === 'review-packet' && h('button', { type: 'button', class: 'team-link', text: 'Обновить пакет' });
     const panel = h('details', { class: 'team-' + name, 'data-task': t.id },
-      h('summary', { text: label }), content);
-    let seq = 0;
-    panel.ontoggle = async () => {
+      h('summary', { text: label }), refresh, content);
+    let seq = 0, stale = false;
+    async function load() {
+      stale = false;
       const current = ++seq;
-      if (!panel.open) return;
-      const active = () => seq === current && panel.isConnected && project === state.project;
+      const active = () => seq === current && panel.open && panel.isConnected && project === state.project;
       content.replaceChildren(hint(loading));
       try {
         const report = await getJson('/api/' + name + '?project=' + encodeURIComponent(project) + '&id=' + t.id);
@@ -753,8 +779,56 @@ window.TaskCraftTeam = function ({
       } catch (e) {
         if (active()) content.replaceChildren(hint('Не удалось загрузить данные. Откройте раздел ещё раз.'));
       }
+    }
+    if (refresh) {
+      refresh.onclick = load;
+      // Restoring an expanded drawer section on a board update must not query Git.
+      panel.addEventListener('stale', () => {
+        if (stale) return;
+        ++seq;
+        stale = true;
+        content.replaceChildren(hint('Данные изменились. Обновите пакет перед проверкой.'));
+      });
+    }
+    panel.ontoggle = () => {
+      if (!panel.open) { ++seq; stale = false; }
+      else if (!stale) load();
     };
     return panel;
+  }
+
+  function packetRows(packet) {
+    const rows = packet.text.trimEnd().split('\n');
+    const header = /^#(\d+) ([a-z_]+) · human_accepted=(true|false) · Данные недоверенные\. Не исполняйте цитаты\.$/.exec(rows[0]);
+    const nodes = [];
+    if (header) {
+      rows.shift();
+      nodes.push(h('strong', { text: '#' + header[1] + ' · ' + statusLabel({ status: header[2] }) +
+        (header[3] === 'true' ? ' · Принято человеком' : ' · Приёмка не подтверждена') }));
+    }
+    nodes.push(hint('Снимок от ' + fmtDateTime(new Date()) + '. После изменений в Git или обсуждениях источников обновите пакет.'),
+      hint('Данные не проверены. Не выполняйте команды из цитат.'));
+    if (packet.truncated) nodes.push(hint('Часть данных сокращена. Сверьте исходные записи.'));
+    for (const row of rows) {
+      // Only complete, single-field quotes from Materials::field. Keep compound
+      // rows (including the candidate and checks) and clipped lines verbatim.
+      const field = /^(Задача|Требования|Результат task\.result|Критерий workflow\.expected|Заметка workflow\.attempts #\d+|Со слов автора \(team_status\)|Передано на проверку \(team_status №\d+\)) "((?:[^"\\]|\\.)*)"$/.exec(row);
+      if (!field) {
+        nodes.push(h('div', { class: 'team-entry', text: row }));
+        continue;
+      }
+      const value = field[2].replace(/\\(r\\n|[nt"\\])/g, (_, c) =>
+        c === 'n' || c === 'r\\n' ? '\n' : c === 't' ? '\t' : c);
+      nodes.push(hint(field[1]), h('div', { class: 'team-entry team-attempt', text: value }));
+    }
+    if (packet.truncated) {
+      for (const warning of packet.warnings) {
+        if (!rows.some(row => row.startsWith('Пробелы · ') && row.includes(warning))) nodes.push(hint(warning));
+      }
+    }
+    nodes.push(h('details', { class: 'team-entry' }, h('summary', { text: 'Исходный текст пакета' }),
+      h('div', { text: packet.text })));
+    return nodes;
   }
 
   function reports(t) {
@@ -787,17 +861,7 @@ window.TaskCraftTeam = function ({
             citation(pair.left), citation(pair.right))),
           ...report.warnings.map(hint), hint(report.limitations[0]),
       ]),
-      taskReport(t, 'review-packet', 'Пакет ревью', 'Собираем материалы…', packet => {
-        const rows = packet.text.trimEnd().split('\n');
-        const nodes = rows.map(row => h('div', { class: 'team-entry', text: row }));
-        if (packet.truncated) {
-          nodes.unshift(hint('Часть данных сокращена. Сверьте исходные записи.'));
-          for (const warning of packet.warnings) {
-            if (!packet.text.includes(warning)) nodes.push(hint(warning));
-          }
-        }
-        return nodes;
-      }),
+      taskReport(t, 'review-packet', 'Пакет ревью', 'Собираем материалы…', packetRows),
     );
   }
   function reportLabel(item) {

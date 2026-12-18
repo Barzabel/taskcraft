@@ -13,6 +13,9 @@ async (page) => {
   const check = (v, msg) => { if (!v) throw Error(msg); };
   const path = origin + "/?project=alpha&task=1&comment=";
   const input = a.locator("#comment-input-1");
+  const packet = a.locator(".team-review-packet");
+  let loads = 0;
+  a.on("request", req => { if (new URL(req.url()).pathname === "/api/review-packet") ++loads; });
   const nonce = "round-" + Date.now();
   try {
     await a.setViewportSize({ width: 390, height: 844 });
@@ -23,12 +26,23 @@ async (page) => {
     check(await a.locator(".comment img").count() === 0, "Unsafe markup");
     await b.goto(path + "1");
     await b.locator('.is-target[data-comment="1"]').waitFor();
+    await packet.locator("summary").first().click();
+    await packet.getByText("Исходный текст пакета").waitFor();
+    check(!await packet.locator("img, script").count(), "Unsafe packet");
+    await a.setViewportSize({ width: 320, height: 760 });
+    check(await a.locator("#drawer-body").evaluate(el => el.scrollWidth <= el.clientWidth + 1), "Mobile overflow");
+    await a.setViewportSize({ width: 390, height: 844 });
     await a.getByRole("button", { name: "Ответить на комментарий №1", exact: true }).click();
     await input.fill(nonce);
     await b.locator("#comment-input-1").fill("peer-" + nonce);
     await b.locator("#comment-input-1").press("Control+Enter");
     await b.getByText("peer-" + nonce, { exact: true }).waitFor();
     await a.getByText("peer-" + nonce, { exact: true }).waitFor();
+    await packet.getByText(/Данные изменились/).waitFor();
+    check(loads === 1 && !await packet.locator(".team-entry").count(), "Stale packet or automatic refresh");
+    await packet.getByRole("button", { name: "Обновить пакет" }).click();
+    await packet.getByText("Исходный текст пакета").waitFor();
+    check(loads === 2, "Manual refresh");
     check(await input.inputValue() === nonce, "Lost draft");
     let dropped = false;
     await a.route("**/comments?*", async route => {

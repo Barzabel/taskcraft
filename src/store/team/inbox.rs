@@ -92,6 +92,37 @@ pub(super) fn comment_files(dir: &Path) -> Result<BTreeMap<u64, u64>> {
 }
 
 impl Store {
+    /// A runner may inspect its own project mail without receiving the
+    /// registration secret or moving the durable cursor of another client.
+    pub(crate) fn runner_inbox(
+        &self,
+        scope: &RunnerScope,
+        limit: Option<usize>,
+        requests_after: Option<&Ack>,
+    ) -> Result<InboxPage> {
+        let limit = limit.unwrap_or(3);
+        if !(1..=PAGE_LIMIT).contains(&limit) {
+            return Err(invalid("expected limit 1..50"));
+        }
+        let dir = self.project_dir(&scope.project)?;
+        let agents = self.load_agents(&dir, &scope.project)?;
+        let data = self.load_tasks(&dir, &scope.project)?;
+        let task = data
+            .tasks
+            .iter()
+            .find(|task| task.id == scope.task)
+            .ok_or_else(|| StoreError::TaskNotFound(scope.task, scope.project.clone()))?;
+        scope.check_current(&agents, &data, task)?;
+        Ok(Self::project_inbox(
+            &dir,
+            &data,
+            &agents,
+            &scope.agent,
+            &comment_files(&dir)?,
+            (limit, requests_after),
+        ))
+    }
+
     fn inbox_registry(
         &self,
         dir: &Path,

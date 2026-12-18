@@ -411,7 +411,7 @@ fn task_activity(
         "managed": last.is_some_and(|a| a.outcome.is_none()
             || a.report_recovery.as_ref().is_some_and(|r| r.pending())),
         "recovery": last.and_then(|a| a.recovery(t, ts)),
-        "last_note": history.and_then(|items| last_note(items)),
+        "last_note": last_note(data.cycle_attempts(t.id)),
         "source_revision": book.map(|b| b.revision),
         "source_ids": book.into_iter().flat_map(|b| b.items.iter().map(|item| item.id)).collect::<Vec<_>>(),
     });
@@ -500,47 +500,53 @@ pub(super) fn expire(history: &mut History, id: u64, ts: &str) -> Result<()> {
 }
 
 pub(super) fn evidence(
-    history: &History,
+    data: &TasksFile,
     id: u64,
     compact: bool,
     mut add: impl FnMut(&'static str, String, String),
 ) {
-    if let Some(items) = history.get(&id) {
-        for a in items.iter().rev() {
-            let name = format!(
-                "№{} · {} · {} · {}",
-                a.number,
-                a.agent,
-                a.work_type,
-                a.ended_at.as_ref().unwrap_or(&a.started_at)
+    let items = if compact {
+        data.cycle_attempts(id)
+    } else {
+        data.work
+            .assignments
+            .get(&id)
+            .map_or(&[][..], Vec::as_slice)
+    };
+    for a in items.iter().rev() {
+        let name = format!(
+            "№{} · {} · {} · {}",
+            a.number,
+            a.agent,
+            a.work_type,
+            a.ended_at.as_ref().unwrap_or(&a.started_at)
+        );
+        if let Some((manager, text)) = a.report_recovery.as_ref().and_then(|r| r.evidence()) {
+            add(
+                "progress",
+                format!("{name} · восстановленный черновик · {manager}"),
+                text,
             );
-            if let Some((manager, text)) = a.report_recovery.as_ref().and_then(|r| r.evidence()) {
+        }
+        if !compact {
+            for entry in a.checkpoints.iter().rev().filter(|e| e.structured()) {
                 add(
                     "progress",
-                    format!("{name} · восстановленный черновик · {manager}"),
-                    text,
+                    format!("{name} · контрольная точка"),
+                    entry.summary(a),
                 );
             }
-            if !compact {
-                for entry in a.checkpoints.iter().rev().filter(|e| e.structured()) {
-                    add(
-                        "progress",
-                        format!("{name} · контрольная точка"),
-                        entry.summary(a),
-                    );
-                }
-            }
-            for (i, note) in a.notes.iter().rev().enumerate() {
-                let (source, kind) = match (i, a.outcome.as_deref()) {
-                    (0, Some(to)) if to.starts_with('→') => ("handoff", to),
-                    (0, Some("released")) => ("progress", "возврат в очередь"),
-                    _ => ("progress", "заметка"),
-                };
-                add(source, format!("{name} · {kind}"), note.clone());
-            }
-            if let Some(snapshot) = &a.evidence {
-                add("progress", format!("{name} · версия"), snapshot.short());
-            }
+        }
+        for (i, note) in a.notes.iter().rev().enumerate() {
+            let (source, kind) = match (i, a.outcome.as_deref()) {
+                (0, Some(to)) if to.starts_with('→') => ("handoff", to),
+                (0, Some("released")) => ("progress", "возврат в очередь"),
+                _ => ("progress", "заметка"),
+            };
+            add(source, format!("{name} · {kind}"), note.clone());
+        }
+        if let Some(snapshot) = &a.evidence {
+            add("progress", format!("{name} · версия"), snapshot.short());
         }
     }
 }
@@ -913,9 +919,24 @@ impl Store {
             return self.usage(project, worker(attempt), id, event);
         }
         let dir = self.project_dir(project)?;
+        if matches!(action, WorkAction::Take { .. })
+            && filter.idle_before_capture(self, project, &dir, agent, session)?
+        {
+            if let Capture::Verified(binding) = capture {
+                self.check_binding(project, binding)?;
+            }
+            return Ok(None);
+        }
+        let mut checkpoint_capture = Ok(None);
         let snapshot = match (&action, capture) {
             // Never re-read a changed or unavailable checkout for a draft.
             (WorkAction::Checkpoint { .. }, Capture::ReportDraft(_)) => None,
+            (WorkAction::Checkpoint { .. }, _) => {
+                // Capture outside the writer lock, defer errors until after
+                // checking the session, attempt and idempotency key.
+                checkpoint_capture = self.snapshot(project);
+                None
+            }
             (WorkAction::Take { .. } | WorkAction::Submit { .. }, Capture::Verified(binding))
             | (_, Capture::Delivery(Some(binding), _)) => {
                 self.check_binding(project, binding)?;
@@ -923,7 +944,6 @@ impl Store {
             }
             (
                 WorkAction::Take { .. }
-                | WorkAction::Checkpoint { .. }
                 | WorkAction::Handoff { .. }
                 | WorkAction::Finish { .. }
                 | WorkAction::Submit { .. },
@@ -1143,7 +1163,7 @@ impl Store {
                 details,
                 ..
             } => {
-                if !a.checkpoint(note, client_checkpoint_id, details, snapshot.as_ref(), &ts)? {
+                if !a.checkpoint(note, client_checkpoint_id, details, checkpoint_capture, &ts)? {
                     let response = receipt(t, attempt);
                     return Ok(Some(response.with_intent(&data, &data.tasks[idx], &ts)));
                 }
@@ -1168,7 +1188,7 @@ impl Store {
                     candidate: None,
                     attempts: vec![],
                 };
-                flow.begin(agent, session, t.work_type, &a.started_at);
+                flow.begin(agent, session, t.work_type, &a.started_at, a.ttl);
                 let first = &mut flow.attempts[0];
                 first.from_team = true;
                 first.checkpoints = a.notes.clone();
@@ -1444,7 +1464,7 @@ fn queue_entry(
     let note = active_attempt
         .and_then(|a| a.checkpoints.last())
         .cloned()
-        .or_else(|| history.and_then(|items| last_note(items)));
+        .or_else(|| last_note(data.cycle_attempts(t.id)));
     let mut entry = json!({
         "id":t.id, "subject":t.subject, "work_type":t.work_type, "status":t.status,
         "owner":t.owner, "claimed_by":t.claimed_by, "lease_until":t.lease_until,

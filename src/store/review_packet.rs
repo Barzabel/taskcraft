@@ -126,6 +126,9 @@ impl Materials {
                         && a.work_type == WorkType::Testing
                         && !a.agent.trim().is_empty()
                         && a.agent != candidate.developer
+                        && !a.session.is_empty()
+                        && !attempt.session.is_empty()
+                        && a.session != attempt.session
                         && a.report.as_ref().is_some_and(|r| {
                             let passed =
                                 r.exit_code == 0 && r.observed.trim() == flow.expected.trim();
@@ -207,6 +210,10 @@ impl Materials {
             self.warn("Нет закреплённых источников task_sources.");
             return;
         };
+        if book.items.len() > 5 {
+            self.truncated = true;
+            self.warn("Показаны только первые пять закреплённых источников.");
+        }
         for link in book.items.iter().take(5) {
             let n = link.id;
             let Some(task) = data
@@ -343,7 +350,27 @@ impl Store {
         } else {
             materials.field("Результат task.result", &task.result, 3000);
         }
-        if let Some(note) = team::latest_checkpoint(&data.work.assignments, id) {
+        // A plain handoff has no workflow candidate or task.result. Its summary
+        // lives in the terminal note of the sending attempt. Do not reach
+        // across a later completion or a handoff to a different role.
+        if task.workflow.is_none()
+            && task.work_type == WorkType::Testing
+            && let Some(handoff) = data.cycle_attempts(id).iter().rev().find(|a| {
+                a.outcome
+                    .as_deref()
+                    .is_some_and(|outcome| outcome == "completed" || outcome.starts_with("→ "))
+            })
+            && handoff.outcome.as_deref() == Some("→ testing")
+            && let Some(summary) = handoff.notes.last()
+            && summary != &task.result
+        {
+            materials.field(
+                &format!("Передано на проверку (team_status №{})", handoff.number),
+                summary,
+                1800,
+            );
+        }
+        if let Some(note) = team::latest_checkpoint(&data, id) {
             materials.field("Со слов автора (team_status)", &note, 900);
         }
         if !task.attachments.is_empty() {

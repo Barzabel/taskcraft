@@ -87,6 +87,38 @@ def probe(exe, root):
         assert result["duration_ms"] >= 40 and result["recorded_at"] == verified[-1]["until"]
         assert "private" not in json.dumps(verified)
 
+        def page(**fields):
+            return client.call_tool("team_status", dict(P, timeline=True, **fields))
+
+        assert page(id=2, before="2:v:2")["entries"] == verified[:1]
+        for fields in (dict(before="2:v:2"), dict(timeline=True, id=1, before="2:v:2"),
+                       dict(timeline=True, before="private-invalid")):
+            error = client.call_tool_raw("team_status", dict(P, **fields))
+            assert error["isError"] and "private-invalid" not in json.dumps(error)
+        cli("agent", "team", PROJECT, "--before", "2:v:2", fail=True)
+
+        register(client, "watch", ["developer"])
+        create(client, "Long open attempt")
+        client.call_tool("agent_work", work("watch", "take", id=3))
+        create(client, "Repeated attempts")
+        for attempt in range(1, 102):
+            client.call_tool("agent_work", work("dev", "take", id=4))
+            client.call_tool("agent_work", work("dev", "release", id=4, attempt=attempt, reason="retry"))
+        newest = page()
+        assert newest["omitted_active"] == 1 and newest["omitted"] == 6
+        assert newest["totals"]["attempts"] == 106 and len(newest["entries"]) == 100
+        cursor = newest["next_before"]
+        assert cursor == page(id=4)["next_before"] == "4:o:2"
+        client.call_tool("agent_work", work("dev", "take", id=4))
+        older = page(before=cursor)
+        assert older["totals"]["attempts"] == 107 and older["totals"]["active"] == 2
+        assert older["omitted_active"] == older["omitted"] == 0 and older["next_before"] is None
+        assert [e["id"] for e in older["entries"]] == [1, 2, 2, 2, 3, 4]
+        assert older["entries"][-2]["state"] == "active"
+        scoped = json.loads(cli("agent", "team", PROJECT, "--timeline", "--id", "4", "--before", cursor))
+        assert scoped["entries"] == page(id=4, before=cursor)["entries"] == older["entries"][-1:]
+        assert scoped["totals"]["attempts"] == 102
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)

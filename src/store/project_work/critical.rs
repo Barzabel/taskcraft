@@ -160,6 +160,50 @@ fn timestamp(s: &str) -> Option<i64> {
         .map(|d| d.timestamp())
 }
 
+impl TasksFile {
+    // A board or CLI completion can follow a release or handoff without
+    // closing a worker attempt. Use event order, since a close, a reopen
+    // and a new claim may all happen in the same second. Retain the last
+    // cycle while reviewing a completed task, and keep full history for
+    // focused searches, audit, limits and independent-review fences.
+    pub(in crate::store) fn cycle_attempts(&self, id: u64) -> &[team::Assignment] {
+        let Some(attempts) = self.work.assignments.get(&id) else {
+            return &[];
+        };
+        let Some(events) = self.work.timing.events.get(&id) else {
+            return attempts;
+        };
+        let mut first = None;
+        for event in events
+            .iter()
+            .rev()
+            .skip_while(|e| e.status == Status::Completed)
+        {
+            if event.status == Status::Completed {
+                let Some(start) = first else { return &[] };
+                return &attempts[attempts.partition_point(|a| a.number < start)..];
+            }
+            if let Some((false, number)) = event.claim.as_ref().and_then(|c| c.attempt) {
+                first = Some(number);
+            }
+        }
+        attempts
+    }
+
+    // Only the producer knows that this is a new card. On migration even an
+    // untouched legacy card may have no timing events at its first save.
+    pub(in crate::store) fn push_created(&mut self, task: Task) {
+        if let Some(at) = timestamp(&task.created_at) {
+            self.work
+                .timing
+                .events
+                .entry(task.id)
+                .or_insert_with(|| vec![Event::initial(&task, at)]);
+        }
+        self.tasks.push(task);
+    }
+}
+
 pub(super) fn observe(data: &mut TasksFile, at: i64) {
     let questions: BTreeSet<_> = data.work.open_questions().map(|d| d.task).collect();
     let materials: BTreeSet<_> = data.work.pending_materials().map(|s| s.task).collect();
@@ -168,14 +212,10 @@ pub(super) fn observe(data: &mut TasksFile, at: i64) {
     for t in &mut data.tasks {
         let events = history.events.entry(t.id).or_default();
         let mut next = Event {
-            at,
-            status: t.status,
-            work_type: t.work_type,
-            blocked_by: t.blocked_by.clone(),
             question: questions.contains(&t.id),
             material: materials.contains(&t.id),
             claim: Claim::snapshot(t, &data.work.assignments),
-            wait: None,
+            ..Event::initial(t, at)
         };
         if let Some(last) = events.last_mut()
             && let (Some(old), Some(new)) = (&mut last.claim, &next.claim)
@@ -367,7 +407,7 @@ impl<'a> Track<'a> {
 
     // Intersect edge lifetimes with the prerequisite's unresolved intervals.
     // A change of lease or role on the target must not split an unchanged edge.
-    fn dependencies(&self, tracks: &BTreeMap<u64, Track>) -> Gate {
+    fn dependencies(&self, tracks: &BTreeMap<u64, Track>) -> (Gate, Option<Gate>) {
         let mut edges = BTreeMap::<u64, i64>::new();
         let mut waits = Vec::new();
         let mut finish = |id: u64, start: i64, end: i64| {
@@ -399,7 +439,22 @@ impl<'a> Track<'a> {
         for (id, start) in edges {
             finish(id, start, self.to);
         }
-        Gate::new(waits)
+        // Keep possible waits for tracing the path. A local dependency signal,
+        // however, requires at least one observed open prerequisite. The winner
+        // may be unknown while a shorter, overlapping wait is fully observed.
+        let first = |id: &u64| tracks.get(id)?.events.first().map(|e| e.at);
+        let confirmed = waits
+            .iter()
+            .any(|&(a, b, id)| a < b && first(&id).is_none_or(|at| at > a))
+            .then(|| {
+                Gate::new(
+                    waits
+                        .iter()
+                        .filter_map(|&(a, b, id)| Some((a.max(first(&id)?), b, id)))
+                        .collect(),
+                )
+            });
+        (Gate::new(waits), confirmed)
     }
 
     fn cuts(&self) -> BTreeSet<i64> {
@@ -449,14 +504,36 @@ impl<'a> Track<'a> {
         }
     }
 
-    fn summarize(&self, id: u64, cuts: &BTreeSet<i64>) -> Value {
+    fn summarize(
+        &self,
+        id: u64,
+        cuts: &BTreeSet<i64>,
+        confirmed: &Gate,
+        tracks: &BTreeMap<u64, Track>,
+    ) -> (Value, Gaps) {
+        let mut gaps = self.gaps.clone();
         let mut by_reason = Counts::new();
         let mut signals = Counts::new();
         let mut ready_at = None;
         let mut observed = 0;
         for (&at, &end) in cuts.iter().zip(cuts.iter().skip(1)) {
             let seconds = end - at;
-            let reason = self.reason(at);
+            let dependency = confirmed.at(at).is_some();
+            let mut reason = self.reason(at);
+            if !dependency && let Some(blocker) = self.gate.at(at) {
+                match tracks.get(&blocker) {
+                    Some(t) if !t.gaps.is_empty() => gaps.extend(&t.gaps),
+                    Some(_) => {
+                        gaps.insert("unknown_state");
+                    }
+                    None => {
+                        gaps.insert("missing_dependency");
+                    }
+                }
+                if reason == "dependency" {
+                    reason = "unknown";
+                }
+            }
             *by_reason.entry(reason).or_default() += seconds;
             if reason != "unknown" {
                 observed += seconds;
@@ -468,7 +545,7 @@ impl<'a> Track<'a> {
                 && !closed(e.status)
             {
                 for (key, active) in [
-                    ("dependency", self.gate.at(at).is_some()),
+                    ("dependency", dependency),
                     ("claimed", e.held(at)),
                     ("question", e.question),
                     ("material", e.material),
@@ -479,12 +556,28 @@ impl<'a> Track<'a> {
                 }
             }
         }
-        json!({"id":id, "from":self.from, "to":self.to, "ready_at":ready_at,
-            "observed_seconds":observed, "by_reason":by_reason, "signals_seconds":signals, "gaps":self.gaps})
+        (
+            json!({"id":id, "from":self.from, "to":self.to, "ready_at":ready_at,
+            "observed_seconds":observed, "by_reason":by_reason, "signals_seconds":signals, "gaps":gaps}),
+            gaps,
+        )
     }
 }
 
 impl Event {
+    fn initial(task: &Task, at: i64) -> Self {
+        Self {
+            at,
+            status: task.status,
+            work_type: task.work_type,
+            blocked_by: task.blocked_by.clone(),
+            question: false,
+            material: false,
+            claim: None,
+            wait: None,
+        }
+    }
+
     fn held(&self, at: i64) -> bool {
         self.claim
             .as_ref()
@@ -670,14 +763,23 @@ fn report(data: &TasksFile, id: Option<u64>, now: i64) -> Result<Value> {
         let Some(track) = tracks.get(&i) else {
             continue;
         };
-        let gate = track.dependencies(&tracks);
+        let (gate, confirmed) = track.dependencies(&tracks);
         pending.extend(gate.0.values().flatten().copied());
-        let track = tracks.get_mut(&i).unwrap();
-        track.gate = gate;
-        let times = track.cuts();
+        tracks.get_mut(&i).unwrap().gate = gate;
+        let track = &tracks[&i];
+        let mut times = track.cuts();
         if targets.contains(&i) {
-            gaps.extend(&track.gaps);
-            tasks.push(track.summarize(i, &times));
+            if let Some(observed) = &confirmed {
+                times.extend(observed.0.keys().copied());
+            }
+            let (task, local_gaps) = track.summarize(
+                i,
+                &times,
+                confirmed.as_ref().unwrap_or(&track.gate),
+                &tracks,
+            );
+            gaps.extend(local_gaps);
+            tasks.push(task);
         }
         cuts.extend(times);
     }
@@ -980,6 +1082,50 @@ mod tests {
     }
 
     #[test]
+    fn creation_is_observed_before_a_delayed_save_only_for_new_cards() {
+        let mut d = graph(&[&[], &[1]]);
+        let new = d.tasks.pop().unwrap();
+        d.push_created(new);
+        observe(&mut d, 8);
+        assert_eq!(d.work.timing.events[&1][0].at, 8);
+        assert_eq!(d.work.timing.events[&2].len(), 1);
+        assert_eq!(d.work.timing.events[&2][0].at, 0);
+        let r = report(&d, Some(2), 12).unwrap();
+        assert_eq!(r["by_reason"], json!({"unknown":8,"ready":4}));
+        let task = &r["tasks"][0];
+        assert_eq!(task["gaps"], json!(["missing_history"]));
+        assert_eq!(task["by_reason"], json!({"unknown":8,"dependency":4}));
+        assert_eq!(task["signals_seconds"], json!({"dependency":4}));
+        assert_eq!(task["observed_seconds"], 4);
+    }
+
+    #[test]
+    fn stale_blocker_does_not_erase_adjacent_or_overlapping_observations() {
+        let mut d = graph(&[&[], &[], &[]]);
+        observe(&mut d, 0);
+        d.tasks[2].blocked_by = vec![1, 2];
+        observe(&mut d, 2);
+        d.tasks[1].status = Status::Completed;
+        observe(&mut d, 5);
+        d.tasks[2].blocked_by.clear();
+        observe(&mut d, 7);
+        // Simulate a writer bypassing save on the blocker that wins the path.
+        d.tasks[0].status = Status::Review;
+        let r = report(&d, Some(3), 11).unwrap();
+        assert_eq!(r["complete"], false);
+        assert_eq!(r["unknown_seconds"], 5);
+        let task = &r["tasks"][0];
+        assert_eq!(task["gaps"], json!(["missing_history", "stale_snapshot"]));
+        assert_eq!(
+            task["by_reason"],
+            json!({"ready":6,"dependency":3,"unknown":2})
+        );
+        assert_eq!(task["signals_seconds"], json!({"dependency":3}));
+        assert_eq!(task["observed_seconds"], 9);
+        assert_eq!(task["ready_at"], 0);
+    }
+
+    #[test]
     fn cycles_and_missing_targets_are_unknown_and_do_not_recurse() {
         let mut d = graph(&[&[2], &[1], &[99]]);
         observe(&mut d, 0);
@@ -987,6 +1133,12 @@ mod tests {
             let r = report(&d, Some(id), 20).unwrap();
             assert_eq!(r["gaps"], json!([cause]));
             assert_eq!(r["unknown_seconds"], 20);
+            if id == 3 {
+                let task = &r["tasks"][0];
+                assert_eq!(task["gaps"], json!([cause]));
+                assert_eq!(task["by_reason"], json!({"unknown":20}));
+                assert_eq!(task["signals_seconds"], json!({}));
+            }
         }
     }
 

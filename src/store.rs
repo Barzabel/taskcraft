@@ -553,6 +553,7 @@ impl Serialize for TaskView {
             for attempt in attempts {
                 if let Some(obj) = attempt.as_object_mut() {
                     obj.remove("session");
+                    obj.remove("ttl");
                     obj.remove("usage");
                     obj.remove("progress");
                 }
@@ -645,6 +646,32 @@ impl RunnerScope {
             role,
             attempt,
         })
+    }
+    fn check_current(&self, agents: &AgentsFile, data: &TasksFile, task: &Task) -> Result<()> {
+        let ts = now();
+        let current = agents
+            .agents
+            .iter()
+            .find(|a| a.agent_id == self.agent)
+            .is_some_and(|a| {
+                !registration_expired(a, &ts)
+                    && a.roles.iter().any(|r| r == &self.role)
+                    && allowed_claimant_roles(task.work_type).contains(&self.role.as_str())
+                    && data
+                        .work
+                        .assignments
+                        .get(&self.task)
+                        .and_then(|v| v.last())
+                        .is_some_and(|w| {
+                            w.is_current(task, &self.agent, &a.session_id, self.attempt, &ts)
+                        })
+            });
+        if !current {
+            return Err(StoreError::Workflow(
+                "stale or expired runner attempt".into(),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -1509,7 +1536,7 @@ fn spawn_next_instance(data: &mut TasksFile, idx: usize, ts: &str) -> Option<u64
     next.created_at = ts.to_string();
     next.updated_at = ts.to_string();
     data.next_id += 1;
-    data.tasks.push(next);
+    data.push_created(next);
     Some(id)
 }
 
@@ -2260,7 +2287,7 @@ impl Store {
         );
         self.validate_task_owner(&dir, project, &task)?;
         data.next_id += 1;
-        data.tasks.push(task.clone());
+        data.push_created(task.clone());
         if let Some(parent) = parent {
             project_work::set_parent(&mut data, task.id, Some(parent))?;
         }
@@ -2415,7 +2442,7 @@ impl Store {
                     )?;
                 }
                 data.next_id += 1;
-                data.tasks.push(task.clone());
+                data.push_created(task.clone());
                 in_file.push((item.subject.clone(), item.line, Some(task.id)));
                 report.created.push(self.view(&data, &task));
             }
@@ -3152,6 +3179,7 @@ impl Store {
                 session_id.expect("validated workflow session"),
                 updated.work_type,
                 &ts,
+                ttl,
             );
         }
         updated.claimed_by = Some(agent.to_string());
@@ -3457,7 +3485,7 @@ impl Store {
             (&scope.agent, &scope.role),
             text,
             options,
-            Some(scope.attempt),
+            Some(scope),
         )
     }
 
@@ -3468,7 +3496,7 @@ impl Store {
         (author, role): (&str, &str),
         text: &str,
         mut options: CommentOptions,
-        runner_attempt: Option<u64>,
+        runner: Option<&RunnerScope>,
     ) -> Result<Comment> {
         if options
             .max_reply_depth
@@ -3511,37 +3539,14 @@ impl Store {
         if options.exchange.is_some() && task.status == Status::Deleted {
             return Err(StoreError::TaskNotFound(task_id, project.into()));
         }
-        if options.session.is_some() && (runner_attempt.is_some() || options.exchange.is_none()) {
+        if options.session.is_some() && (runner.is_some() || options.exchange.is_none()) {
             return Err(StoreError::InvalidQuery(
                 "unexpected comment session".into(),
             ));
         }
-        if let Some(attempt) = runner_attempt {
-            // Check before even an idempotent retry, under the same lock as the append.
-            let agents = self.load_agents(&dir, project)?;
-            let ts = now();
-            let current = agents
-                .agents
-                .iter()
-                .find(|a| a.agent_id == author)
-                .is_some_and(|a| {
-                    !registration_expired(a, &ts)
-                        && a.roles.iter().any(|r| r == role)
-                        && allowed_claimant_roles(task.work_type).contains(&role)
-                        && data
-                            .work
-                            .assignments
-                            .get(&task_id)
-                            .and_then(|v| v.last())
-                            .is_some_and(|w| {
-                                w.is_current(task, author, &a.session_id, attempt, &ts)
-                            })
-                });
-            if !current {
-                return Err(StoreError::Workflow(
-                    "stale or expired runner attempt".into(),
-                ));
-            }
+        if let Some(scope) = runner {
+            // Fence even an exact retry under the same lock as the append.
+            scope.check_current(&self.load_agents(&dir, project)?, &data, task)?;
         } else if options.exchange.is_some() {
             let session = options.session.as_deref().ok_or_else(|| {
                 StoreError::InvalidQuery("peer exchange requires an author session".into())

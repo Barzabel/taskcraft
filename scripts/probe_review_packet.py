@@ -154,6 +154,7 @@ def probe(exe, root):
             ("candidate", "developer", "another"),
             ("submission", "work_type", "testing"),
             ("review", "agent", "dev"),
+            ("review", "session", "s-dev"),
             ("review", "work_type", "development"),
         ):
             imported = json.loads(saved)

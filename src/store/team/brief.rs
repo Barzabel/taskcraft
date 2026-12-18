@@ -116,11 +116,7 @@ fn summarize(data: &TasksFile, agents: &AgentsFile, ts: &str, budget: usize) -> 
                 .map(stamp)
                 .unwrap_or_else(|| "—".into())
         };
-        let mut note = data
-            .work
-            .assignments
-            .get(&task.id)
-            .and_then(|items| last_note(items));
+        let mut note = last_note(data.cycle_attempts(task.id));
         let (group, label) = match task.status {
             Status::Deleted => continue,
             Status::Completed => {

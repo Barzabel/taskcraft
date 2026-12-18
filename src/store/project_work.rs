@@ -380,7 +380,7 @@ fn launch(
     let end = parent
         .checked_add(tpl.steps.len() as u64 + 1)
         .ok_or_else(|| invalid("Исчерпаны номера задач"))?;
-    data.tasks.push(new_task(
+    data.push_created(new_task(
         parent,
         &data.project,
         &tpl.name,
@@ -396,7 +396,7 @@ fn launch(
         let id = parent + 1 + i as u64;
         let dependencies = s.after.iter().map(|n| parent + *n as u64).collect();
         let owner = (!s.owner.is_empty()).then(|| s.owner.clone());
-        data.tasks.push(new_task(
+        data.push_created(new_task(
             id,
             &data.project,
             &s.subject,

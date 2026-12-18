@@ -472,7 +472,7 @@ impl Store {
             }
         }
         data.work.evidence(t.id, &mut add);
-        team::evidence(&data.work.assignments, t.id, compact, &mut add);
+        team::evidence(data, t.id, compact, &mut add);
         if let Some(flow) = &t.workflow {
             if compact && let Some(candidate) = &flow.candidate {
                 add(
@@ -1043,7 +1043,7 @@ fn brief_card(
     // Searches and focused contexts use the complete progress history instead.
     if focus.is_default()
         && !reviewing
-        && let Some(body) = team::latest_checkpoint(&data.work.assignments, id)
+        && let Some(body) = team::latest_checkpoint(data, id)
     {
         fragments.push(Fragment {
             order: 0,

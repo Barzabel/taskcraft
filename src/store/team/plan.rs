@@ -64,6 +64,44 @@ impl<'a> PickupFilter<'a> {
         }
     }
 
+    // An advisory read can only defer pickup. Both ordinary placement and
+    // offers require a free claim and completed dependencies, even if an
+    // owner explicitly allows someone else to help. Never reuse this read
+    // (including its reservations) to issue a claim.
+    pub(super) fn idle_before_capture(
+        &mut self,
+        store: &Store,
+        project: &str,
+        dir: &Path,
+        agent: &str,
+        session: &str,
+    ) -> Result<bool> {
+        if self.plan.is_none() || store.binding(project)?.is_none() {
+            return Ok(false);
+        }
+        let data = store.load_tasks(dir, project)?;
+        let agents = store.load_agents(dir, project)?;
+        let ts = now();
+        let Some(reg) = active_claimant(&agents, agent, Some(session), &ts)? else {
+            // Report expiration, draining or removal via the normal path.
+            return Ok(false);
+        };
+        let mut preview = Self::new(self.skipped, self.plan);
+        if preview.admit(&data, project)? {
+            if data.tasks.iter().any(|t| {
+                preview.allows(t)
+                    && t.workflow.is_none()
+                    && compatible(t, reg)
+                    && eligible_without_role(&data, t, agent, false, &ts)
+            }) {
+                return Ok(false);
+            }
+            preview.describe_idle(&data, &ts);
+        }
+        self.state = preview.state;
+        Ok(true)
+    }
+
     pub(super) fn timed_out(&mut self) -> bool {
         if self
             .plan
@@ -116,9 +154,14 @@ impl<'a> PickupFilter<'a> {
     pub(super) fn allows(&self, t: &Task) -> bool {
         self.plan
             .is_none_or(|(p, _)| p.ids.contains(&t.id) && !self.reserved.contains(&t.id))
-            && !self.skipped.contains(&t.id)
-            && !t
-                .recurring_from
+            && !self.already_processed(t)
+    }
+
+    // A successor of a card processed in this run is deliberately ineligible,
+    // even when the successor already existed when the plan started.
+    fn already_processed(&self, t: &Task) -> bool {
+        self.skipped.contains(&t.id)
+            || t.recurring_from
                 .is_some_and(|parent| self.skipped.contains(&parent))
     }
 
@@ -134,7 +177,7 @@ impl<'a> PickupFilter<'a> {
                 continue;
             }
             if t.claimed_by.is_some() && !lease_expired(t, ts) {
-                if !self.skipped.contains(&t.id) {
+                if !self.already_processed(t) {
                     state = PlanState::Busy;
                 }
             } else if has_runner_call(data, t.id)
@@ -149,7 +192,7 @@ impl<'a> PickupFilter<'a> {
             {
                 state = PlanState::RecoveryRequired;
                 break;
-            } else if !self.skipped.contains(&t.id) {
+            } else if !self.already_processed(t) {
                 if matches!(t.status, Status::Blocked | Status::Deleted) {
                     state = PlanState::Blocked;
                     break;

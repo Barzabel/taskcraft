@@ -872,7 +872,8 @@ def main():
               and ".comment-time { font-family: var(--mono); font-size: 12px; "
                   "color: var(--text-3); font-variant-numeric: tabular-nums; }" in html)
         check("HTML §10.1: role-чип нейтральный (копия id-чипа, без семанческого цвета)",
-              ".comment-role { flex: none; padding: 2px 6px; border-radius: var(--radius-chip); "
+              ".comment-role { max-width: 100%; overflow-wrap: anywhere; "
+              "padding: 2px 6px; border-radius: var(--radius-chip); "
               "background: var(--bg); font-family: var(--mono); font-size: 12px; "
               "font-weight: 400; color: var(--text-2); }" in html)
         check("HTML §10.1: текст комментария 14/400, pre-wrap, overflow-wrap anywhere",

@@ -42,12 +42,13 @@ def probe_scope(exe, data, admin):
         "project_get": P, "task_list": P, "task_get": dict(P, id=2),
         "task_search": dict(P, query="Implement"), "team_status": P, "journal_read": P,
         "task_context": card, "task_comments_read": card, "task_conflicts": card,
-        "task_review_packet": card,
+        "task_review_packet": card, "runner_inbox": P,
     }
     post = dict(card, author="dev", role="developer", recipient="qa", text="Ready",
                 client_message_id="dev-1", exchange="request")
     full = admin.request("tools/list", {})["tools"]
     assert {t["name"] for t in full} == EXPECTED_TOOLS
+    denied(admin, "runner_inbox", P)
     with connected(exe, data, mcp_args=scope) as dev:
         limited = dev.request("tools/list", {})["tools"]
         assert {t["name"] for t in limited} == set(reads) | {"task_comment_add"}
@@ -59,6 +60,8 @@ def probe_scope(exe, data, admin):
         denied(dev, "task_create", dict(P, subject="Must not exist"))
         denied(dev, "agent_list", P)
         denied(dev, "agent_work", work("dev", "finish", id=1, attempt=attempt, result="invalid"))
+        for extra in [dict(agent="qa"), dict(session="s-dev"), dict(ack=[]), dict(limit=0)]:
+            denied(dev, "runner_inbox", dict(P, **extra))
         for change in [dict(id=2), dict(author="qa"), dict(role="manager"), dict(project="other")]:
             denied(dev, "task_comment_add", dict(post, **change))
         denied(dev, "task_comment_add", dict(post, session="s-dev"))
@@ -72,12 +75,23 @@ def probe_scope(exe, data, admin):
         admin.call_tool("agent_work", work("dev", "handoff", id=1, attempt=attempt,
                                            to="testing", summary="Check independently"))
         review = admin.call_tool("agent_work", work("qa", "take", id=1))
+        packet = admin.call_tool("task_review_packet", card)
+        assert "Check independently" in packet["text"] and packet["trusted"] is False
         denied(restarted, "task_comment_add", post)
+        denied(restarted, "runner_inbox", P)
         denied(restarted, "task_comment_add", dict(post, client_message_id="dev-2"))
         with connected(exe, data, mcp_args=profile(1, "qa", "tester", review["attempt"])) as qa:
+            assert qa.call_tool("task_review_packet", card) == packet
+            before = qa.call_tool("runner_inbox", P)
+            assert before["unread"] == 1 and before["requests"]["incoming"] == 1
+            assert qa.call_tool("runner_inbox", P) == before
+            admin.call_tool("agent_inbox", dict(worker("qa"), ack=[{"task_id": 1, "comment_id": first["id"]}]))
+            read = qa.call_tool("runner_inbox", P)
+            assert read["unread"] == 0 and read["requests"] == before["requests"]
             reply = dict(card, author="qa", role="tester", text="Checked", reply_to=1, recipient="dev",
                          exchange="answer", client_message_id="qa-1")
             qa.call_tool("task_comment_add", reply)
+            assert "requests" not in qa.call_tool("runner_inbox", P)
             admin.call_tool("agent_work", work("qa", "finish", id=1, attempt=review["attempt"], result="OK"))
             denied(qa, "task_comment_add", reply)
     assert len(admin.call_tool("task_list", P)) == 2

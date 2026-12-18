@@ -294,14 +294,29 @@ impl Store {
     }
 
     pub fn team_stats(&self, project: &str) -> Result<Value> {
-        self.metrics(project, None, false)
+        self.metrics(project, None, false, None)
     }
 
     pub fn team_timeline(&self, project: &str, id: Option<u64>) -> Result<Value> {
-        self.metrics(project, id, true)
+        self.team_timeline_page(project, id, None)
     }
 
-    fn metrics(&self, project: &str, id: Option<u64>, timeline: bool) -> Result<Value> {
+    pub fn team_timeline_page(
+        &self,
+        project: &str,
+        id: Option<u64>,
+        before: Option<&str>,
+    ) -> Result<Value> {
+        self.metrics(project, id, true, before)
+    }
+
+    fn metrics(
+        &self,
+        project: &str,
+        id: Option<u64>,
+        timeline: bool,
+        before: Option<&str>,
+    ) -> Result<Value> {
         const MAX_ENTRIES: usize = 100;
         let data = self.load_tasks(&self.project_dir(project)?, project)?;
         let ts = now();
@@ -397,16 +412,31 @@ impl Store {
             // Stable ties retain attempt order inside a task, including the
             // ordinary -> verified boundary in the same timestamp second.
             entries.sort_by_key(|s| (s.started_at, s.id));
+            // Locate the same attempt even when newer attempts have arrived.
+            if let Some(cursor) = before {
+                let end = entries
+                    .iter()
+                    .rposition(|s| s.cursor() == cursor)
+                    .ok_or_else(|| conflict("unknown timeline cursor for this selection"))?;
+                entries.truncate(end);
+            }
             let omitted = entries.len().saturating_sub(MAX_ENTRIES);
+            let (older, page) = entries.split_at(omitted);
             result["id"] = json!(id);
             result["omitted"] = json!(omitted);
+            result["omitted_active"] = json!(
+                older
+                    .iter()
+                    .filter(|s| matches!(s.state, End::Active))
+                    .count()
+            );
+            result["next_before"] = json!((omitted > 0).then(|| page[0].cursor()));
             let as_of = chrono::DateTime::parse_from_rfc3339(&ts)
                 .expect("now() returns UTC")
                 .timestamp();
             let mut clocks = BTreeMap::new();
             result["entries"] = Value::Array(
-                entries[omitted..]
-                    .iter()
+                page.iter()
                     .map(|span| {
                         let clock = clocks.entry(span.id).or_insert_with(|| {
                             project_work::critical::AttemptClock::new(&data, span.task, as_of)
@@ -463,6 +493,11 @@ struct Span<'a> {
 }
 
 impl Span<'_> {
+    fn cursor(&self) -> String {
+        let kind = if self.verified { 'v' } else { 'o' };
+        format!("{}:{kind}:{}", self.id, self.attempt)
+    }
+
     fn observed(&self, clock: &project_work::critical::AttemptClock) -> Value {
         let mut calls = CallTotals::default();
         // A budget receipt without an agent event has no observed action.
@@ -482,6 +517,7 @@ impl Span<'_> {
             "last_checkpoint":self.progress.last_checkpoint,
             "calls":{
                 "count":calls.calls, "failed":calls.failed_calls, "timed":calls.timed_calls,
+                "recovered_reservations": self.events.len() as u64 - calls.calls,
                 "known_duration_ms":calls.duration_ms,
                 "last_recorded_at":self.progress.last_call_recorded_at
             },
@@ -903,7 +939,26 @@ mod tests {
         );
         assert_eq!(observed["calls"]["last_recorded_at"], old);
         assert_eq!(observed["calls"]["count"], 1);
+        assert_eq!(observed["calls"]["recovered_reservations"], 0);
         assert_eq!(r["totals"]["fully_reported"]["duration_ms"], 0);
+
+        work(json!({"operation":"reserve","id":1,"attempt":1,"event_id":"lost","max_microusd":30}));
+        for tokens in [None, Some((4, 3))] {
+            let receipt = budget::ProviderReceipt {
+                cost_microusd: 17,
+                tokens,
+            };
+            s.reconcile_budget("p", 1, 1, false, "lost", Some(receipt))
+                .unwrap();
+            let r = s.team_timeline("p", Some(1)).unwrap();
+            let calls = &r["entries"][0]["observed"]["calls"];
+            assert_eq!(calls["last_recorded_at"], old);
+            assert_eq!(calls["count"], 1);
+            assert_eq!(calls["failed"], 0);
+            assert_eq!(calls["recovered_reservations"], 1);
+            assert_eq!(r["totals"]["calls"], 2);
+            assert_eq!(r["totals"]["cost_microusd"], 17);
+        }
         work(json!({"operation":"usage","id":1,"attempt":1,"event_id":"unknown","failed":true}));
         let r = s.team_timeline("p", Some(1)).unwrap();
         let calls = &r["entries"][0]["observed"]["calls"];
@@ -918,7 +973,7 @@ mod tests {
     }
 
     #[test]
-    fn timeline_limits_entries_only_and_hides_sessions_and_deleted_tasks() {
+    fn observed_timeline_limits_entries_only_and_hides_sessions_and_deleted_tasks() {
         let root = tempfile::tempdir().unwrap();
         let s = Store::new(root.path());
         s.project_create("p").unwrap();
@@ -950,12 +1005,27 @@ mod tests {
         let timeline = s.team_timeline("p", Some(1)).unwrap();
         assert_eq!(timeline["entries"].as_array().unwrap().len(), 100);
         assert_eq!(timeline["omitted"], 1);
+        assert_eq!(timeline["omitted_active"], 0);
+        assert_eq!(timeline["next_before"], "1:o:2");
         assert_eq!(timeline["entries"][0]["attempt"], 2);
         assert_eq!(timeline["totals"]["attempts"], 101);
         assert!(!timeline.to_string().contains("hidden"));
+        let cursor = timeline["next_before"].as_str();
+        let mut newest: Assignment = serde_json::from_value(sample).unwrap();
+        newest.number = 102;
+        data.work.assignments.get_mut(&1).unwrap().push(newest);
+        project_work::save(&dir, &mut data).unwrap();
+        let older = s.team_timeline_page("p", Some(1), cursor).unwrap();
+        assert_eq!(older["totals"]["attempts"], 102);
+        assert_eq!(older["entries"].as_array().unwrap().len(), 1);
+        assert_eq!(older["entries"][0]["attempt"], 1);
+        assert_eq!(older["omitted"], 0);
+        assert_eq!(older["next_before"], Value::Null);
+        assert!(s.team_timeline_page("p", None, Some("1:v:2")).is_err());
         data.tasks[0].status = Status::Deleted;
         project_work::save(&dir, &mut data).unwrap();
         assert!(s.team_timeline("p", Some(1)).is_err());
+        assert!(s.team_timeline_page("p", None, cursor).is_err());
         assert_eq!(s.team_timeline("p", None).unwrap()["entries"], json!([]));
     }
 }

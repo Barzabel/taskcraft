@@ -247,6 +247,9 @@ enum AgentCmd {
         /// List the last 100 observed attempts and totals across all attempts. Optional --id.
         #[arg(long, conflicts_with = "brief")]
         timeline: bool,
+        /// Continue the timeline with next_before from the previous page.
+        #[arg(long, requires = "timeline")]
+        before: Option<String>,
         /// Trace observed dependencies and waits for the project or --id.
         #[arg(long, conflicts_with_all = ["brief", "timeline"])]
         critical_path: bool,
@@ -2305,6 +2308,7 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
                 id,
                 brief,
                 timeline,
+                before,
                 critical_path,
                 max_chars,
                 json,
@@ -2313,7 +2317,7 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
                 let view = if critical_path {
                     store.critical_path(&project, id)?
                 } else if timeline {
-                    store.team_timeline(&project, id)?
+                    store.team_timeline_page(&project, id, before.as_deref())?
                 } else {
                     store.team_view(&project, id, brief.then_some(max_chars.unwrap_or(6000)))?
                 };

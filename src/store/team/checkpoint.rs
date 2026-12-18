@@ -110,11 +110,58 @@ pub(super) struct Entry {
     at: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     client_checkpoint_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    checkout: Option<Checkout>,
     #[serde(flatten)]
     details: Details,
 }
 
+// A later note or handoff may replace Assignment.evidence. Keep the
+// checkpoint's own content identity, without copying the artifact list.
+#[derive(Debug, Serialize, Deserialize)]
+struct Checkout {
+    revision: String,
+    clean_digest: Option<String>,
+}
+
+impl Checkout {
+    fn digest(snapshot: &workspace::Snapshot) -> Option<String> {
+        if snapshot.dirty {
+            return None;
+        }
+        // Same fields as Snapshot::matches on a clean checkout. Capture and
+        // build timestamps alone do not identify a different work product.
+        let bytes =
+            serde_json::to_vec(&(&snapshot.revision, &snapshot.artifacts, &snapshot.missing))
+                .ok()?;
+        Some(crate::sha256::hex(&bytes))
+    }
+
+    fn capture(snapshot: &workspace::Snapshot) -> Self {
+        Self {
+            revision: snapshot.revision.clone(),
+            clean_digest: Self::digest(snapshot),
+        }
+    }
+}
+
 impl Entry {
+    pub(super) fn origin(
+        &self,
+        attempt: &Assignment,
+        current: Option<&workspace::Snapshot>,
+    ) -> Value {
+        let matches = self.checkout.as_ref().zip(current).map(|(saved, now)| {
+            saved.revision == now.revision
+                && saved.clean_digest.is_some()
+                && saved.clean_digest == Checkout::digest(now)
+        });
+        json!({
+            "attempt":attempt.number,"agent":attempt.agent,"note_number":self.note_number,"at":self.at,
+            "revision":self.checkout.as_ref().map(|c| &c.revision),"same_clean_checkout":matches
+        })
+    }
+
     pub(super) fn structured(&self) -> bool {
         self.details != Details::default()
     }
@@ -139,7 +186,7 @@ impl Assignment {
         note: String,
         client_checkpoint_id: Option<String>,
         details: Details,
-        snapshot: Option<&workspace::Snapshot>,
+        capture: Result<Option<workspace::Snapshot>>,
         ts: &str,
     ) -> Result<bool> {
         required(&note)?;
@@ -165,12 +212,15 @@ impl Assignment {
                 ));
             }
         }
+        // A lost receipt is recoverable even if the checkout has since
+        // disappeared. Only a new checkpoint requires a successful capture.
+        let snapshot = capture?;
         let previous = self
             .checkpoints
             .last()
             .filter(|entry| entry.note_number == self.notes.len() && entry.structured())
             .map(|entry| &entry.details);
-        let changed_checkout = snapshot.is_some_and(|next| {
+        let changed_checkout = snapshot.as_ref().is_some_and(|next| {
             self.evidence
                 .as_ref()
                 .is_none_or(|prev| !prev.same_content(next))
@@ -189,15 +239,26 @@ impl Assignment {
                 note_number: self.notes.len(),
                 at: ts.into(),
                 client_checkpoint_id,
+                checkout: details
+                    .as_ref()
+                    .and(snapshot.as_ref())
+                    .map(Checkout::capture),
                 details: details.unwrap_or_default(),
             });
+        }
+        if snapshot.is_some() {
+            self.evidence = snapshot;
         }
         Ok(true)
     }
 }
 
-pub(in crate::store) fn latest_checkpoint(history: &History, id: u64) -> Option<String> {
-    let attempts = history.get(&id)?;
+pub(in crate::store) fn latest_checkpoint(data: &TasksFile, id: u64) -> Option<String> {
+    latest_entry(data, id).map(|(attempt, entry)| entry.summary(attempt))
+}
+
+pub(super) fn latest_entry(data: &TasksFile, id: u64) -> Option<(&Assignment, &Entry)> {
+    let attempts = data.cycle_attempts(id);
     for (index, attempt) in attempts.iter().rev().enumerate() {
         if index > 0 && attempt.outcome.as_deref() == Some("completed") {
             break;
@@ -208,7 +269,7 @@ pub(in crate::store) fn latest_checkpoint(history: &History, id: u64) -> Option<
             .rev()
             .find(|entry| entry.structured())
         {
-            return Some(entry.summary(attempt));
+            return Some((attempt, entry));
         }
     }
     None

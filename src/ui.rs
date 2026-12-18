@@ -1016,6 +1016,12 @@ fn route(req: &Request, store: &Store) -> Vec<u8> {
                 mode = Some(field);
             }
         }
+        if let Some(before) = query_param(&req.query, "before") {
+            if mode != Some("timeline") {
+                return json_response(400, &error_body("before requires timeline=1"));
+            }
+            return process_json(store.team_timeline_page(&project, id, Some(&before)));
+        }
         return match mode {
             Some("timeline") => process_json(store.team_timeline(&project, id)),
             Some("critical_path") => process_json(store.critical_path(&project, id)),
@@ -1344,6 +1350,37 @@ mod tests {
             );
         }
         assert_eq!(std::fs::read(path).unwrap(), before);
+    }
+
+    #[test]
+    fn team_timeline_before_is_exclusive_and_scoped() {
+        let (_dir, store) = write_store();
+        for name in ["First", "Second"] {
+            store
+                .task_create("p", name, "", Some("pending"), None, None, None)
+                .unwrap();
+        }
+        store
+            .agent_register(
+                "p",
+                "dev",
+                Some("s"),
+                vec!["developer".into()],
+                vec![],
+                None,
+            )
+            .unwrap();
+        let take = serde_json::from_value(serde_json::json!({"operation":"take","id":1})).unwrap();
+        store.agent_work("p", "dev", "s", take).unwrap();
+        let get = |q| resp_parts(&route(&req("GET", "/api/team", q), &store));
+        let (code, _, page) = get("project=p&timeline=1&before=1%3Ao%3A1");
+        assert_eq!(code, 200);
+        assert_eq!(page["entries"], serde_json::json!([]));
+        assert_eq!(page["totals"]["attempts"], 1);
+        assert_eq!(page["omitted_active"], 0);
+        assert_eq!(get("project=p&timeline=1&id=2&before=1:o:1").0, 409);
+        assert_eq!(get("project=p&before=1:o:1").0, 400);
+        assert_eq!(get("project=p&stats=1&before=1:o:1").0, 400);
     }
 
     #[test]

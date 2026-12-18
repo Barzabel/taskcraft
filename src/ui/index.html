@@ -308,8 +308,10 @@ textarea.input { height: auto; min-height: 96px; padding: 8px 12px; line-height:
 .comment-quote { display: block; max-width: 100%; text-align: left; font-size: 13px; color: var(--text-2); overflow-wrap: anywhere; border-left: 2px solid var(--border-hover); padding: 4px 10px; margin: 4px 0; }
 button.comment-quote:hover { color: var(--accent); }
 .comment-meta { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px; margin-bottom: 4px; }
+.comment-actions { display: inline-flex; gap: 8px; max-width: 100%; }
+.comment-exchange { font-weight: 600; }
 .comment .request-open { color: var(--warn); }
-.comment-role { flex: none; padding: 2px 6px; border-radius: var(--radius-chip); background: var(--bg); font-family: var(--mono); font-size: 12px; font-weight: 400; color: var(--text-2); }
+.comment-role { max-width: 100%; overflow-wrap: anywhere; padding: 2px 6px; border-radius: var(--radius-chip); background: var(--bg); font-family: var(--mono); font-size: 12px; font-weight: 400; color: var(--text-2); }
 .comment-author { font-family: var(--mono); font-size: 12px; color: var(--text-3); overflow-wrap: anywhere; }
 .comment-time { font-family: var(--mono); font-size: 12px; color: var(--text-3); font-variant-numeric: tabular-nums; }
 .comment-text { margin: 0; font-size: 14px; font-weight: 400; line-height: 1.5; color: var(--text); white-space: pre-wrap; overflow-wrap: anywhere; }
@@ -569,6 +571,8 @@ textarea.input.comment-input { min-height: 72px; }
 .team-attempt { border-left:2px solid var(--border); padding-left:12px; margin-top:14px; }
 .team-attempt:first-child { border-color:var(--accent); }
 .team-entry { white-space:pre-wrap; margin-top:8px; }
+.team-review-packet .team-link { margin-top:8px; min-height:26px; }
+.team-review-packet .team-attempt { margin-top:4px; }
 .context-tools { margin-bottom:16px; display:flex; flex-wrap:wrap; align-items:center; gap:8px; }
 @media(max-width:1020px) {
   .team-layout { display:flex; flex-direction:column; gap:16px; align-items:stretch; }
@@ -2318,13 +2322,16 @@ textarea.input.comment-input { min-height: 72px; }
       const parentEntry = entries.get(c.reply_to);
       const original = parentEntry?.comment;
       const request = c.exchange === 'request'
-        ? h('span', { class: 'hit-origin request-open', text: 'Запрос ожидает ответа' }) : null;
+        ? h('span', { class: 'hit-origin comment-exchange request-open', text: 'Запрос ожидает ответа' }) : null;
+      let resolution = null;
       if (parentEntry?.request?.classList.contains('request-open')) {
         const answered = c.exchange === 'answer' && c.author === original.recipient && c.recipient === original.author;
         const withdrawn = c.exchange === 'withdraw' && c.author === original.author && c.recipient === original.recipient;
         if (answered || withdrawn) {
           parentEntry.request.classList.remove('request-open');
           parentEntry.request.textContent = (answered ? 'Получен ответ' : 'Запрос снят') + ' · №' + c.id;
+          resolution = h('span', { class: 'hit-origin comment-exchange',
+            text: (answered ? 'Ответ адресата на запрос №' : 'Автор снял запрос №') + original.id });
         }
       }
       const citation = original ? action(quote(original), () => jump(original.id)) : null;
@@ -2332,17 +2339,20 @@ textarea.input.comment-input { min-height: 72px; }
       const node = h('div', { class: 'comment', 'data-comment': c.id },
         h('div', { class: 'comment-meta' }, link,
           h('span', { class: 'comment-role', text: c.role || COMMENT_HUMAN }),
-          h('span', { class: 'comment-author', text: (c.author === c.role ? '' : c.author) + (c.recipient ? ' → ' + c.recipient : '') }),
+          h('span', { class: 'comment-author' },
+            c.author !== c.role && h('bdi', { text: c.author }),
+            c.recipient && [' → ', h('bdi', { text: c.recipient })]),
           h('span', { class: 'comment-time', text: fmtDateTime(c.created_at) }),
-          action('Ответить', () => choose(c), 'Ответить на комментарий №' + c.id),
-          action('Закрепить', (event) => {
-            const button = event.currentTarget;
-            knowledge.pinComment(state.byId.get(t.id), c.id, id => {
-              button.textContent = 'Закреплено в #' + id;
-              setTimeout(() => { button.textContent = 'Закрепить'; }, 3000);
-            });
-          }, 'Закрепить комментарий №' + c.id + ' в другой задаче')),
-        request,
+          h('span', { class: 'comment-actions' },
+            action('Ответить', () => choose(c), 'Ответить на комментарий №' + c.id),
+            action('Закрепить', (event) => {
+              const button = event.currentTarget;
+              knowledge.pinComment(state.byId.get(t.id), c.id, id => {
+                button.textContent = 'Закреплено в #' + id;
+                setTimeout(() => { button.textContent = 'Закрепить'; }, 3000);
+              });
+            }, 'Закрепить комментарий №' + c.id + ' в другой задаче'))),
+        request, resolution,
         citation || (c.reply_to ? h('span', { class: 'comment-quote', text: 'Комментарий №' + c.reply_to + ' недоступен' }) : null),
         h('p', { class: 'comment-text', text: c.text }));
       entries.set(c.id, { comment: c, node, request });
@@ -2352,6 +2362,7 @@ textarea.input.comment-input { min-height: 72px; }
         requestAnimationFrame(() => requestAnimationFrame(() => node.classList.remove('is-changed')));
       }
     }
+    let caughtUp = false;
     async function refresh() {
       if (loading) { again = true; return; }
       loading = true;
@@ -2362,6 +2373,8 @@ textarea.input.comment-input { min-height: 72px; }
           if (activeComments !== panel) return;
           clearTimeout(skeleton);
           if (first) list.replaceChildren();
+          if (caughtUp && page.comments.length) invalidatePacket();
+          if (page.comments.length < 100) caughtUp = true;
           for (const c of page.comments) append(c);
           cursor = page.after_id; // Only a completed read can advance this cursor.
           list.hidden = !entries.size;
@@ -2785,6 +2798,9 @@ textarea.input.comment-input { min-height: 72px; }
     }
     closeDrawer();
   }
+  function invalidatePacket() {
+    el.drawerBody.querySelector('.team-review-packet[open]')?.dispatchEvent(new Event('stale'));
+  }
   function refreshDrawer() {
     if (el.drawerRoot.hidden) return;
     while (drawerStack.length && !state.byId.has(drawerStack[drawerStack.length - 1])) drawerStack.pop();
@@ -2795,15 +2811,16 @@ textarea.input.comment-input { min-height: 72px; }
       updateAddress();
     }
     if (editingTaskId === id) { markOpen(id); return; }
-    if (el.drawerBody.querySelector('.comment-form [aria-busy="true"]')) { markOpen(id); return; }
-    if (el.drawerBody.contains(document.activeElement) && document.activeElement.matches('.pr-watch input')) {
-      markOpen(id);
-      return;
-    }
     // Данные таски не менялись — не перерисовываем: polling не должен сбрасывать
     // ввод в блоке передачи (§8.3) и уводить фокус из drawerBody.
     const snap = drawerSnapshot(id);
     if (snap !== null && snap === drawerSnap) { markOpen(id); return; }
+    if (el.drawerBody.querySelector('.comment-form [aria-busy="true"]') ||
+        el.drawerBody.contains(document.activeElement) && document.activeElement.matches('.pr-watch input')) {
+      invalidatePacket();
+      markOpen(id);
+      return;
+    }
     // Polling re-render destroys the focused node inside drawerBody; without this,
     // focus falls to <body> and the drawer-scoped Escape/focus-trap handler dies.
     // Disabling a focused submit button can already have moved focus to the document.
@@ -2820,12 +2837,13 @@ textarea.input.comment-input { min-height: 72px; }
       el.drawerBody.querySelector(selector + '[open]')?.dataset.task === String(id));
     const draft = $('comment-input-' + id);
     const writing = draft && document.activeElement === draft;
-    const focused = sections.find(selector => document.activeElement?.matches(selector + ' summary'));
+    const focused = sections.find(selector => document.activeElement?.closest(selector));
     renderDrawer(state.byId.get(id));
     for (const selector of expanded) {
       const section = el.drawerBody.querySelector(selector);
       if (section) section.open = true;
     }
+    invalidatePacket();
     const summary = focused && el.drawerBody.querySelector(focused + ' summary');
     const currentInput = $('comment-input-' + id);
     if (draft && currentInput && draft.value) {

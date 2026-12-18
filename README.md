@@ -537,7 +537,7 @@ POST /api/tasks/{id}/review?project=<name>      { action, reason?, to?, author?,
 
 ## Model routing (P0)
 
-`taskcraft-cli model list|resolve|check` reads a local model/provider registry. It is the first slice of the role → model → fallback contract; the runner that executes tasks through these models is a later slice.
+`taskcraft-cli model list|resolve|check` reads a local model/provider registry. The same registry supplies role and fallback choices to `agent run`.
 
 Config path: `--model-config <path>` (global flag), then env `TASKCRAFT_MODELS`, then `~/.taskcraft/models.json` (`%USERPROFILE%\.taskcraft\models.json` on Windows). A missing file affects only `model *` commands.
 
@@ -579,6 +579,7 @@ taskcraft-cli --model-config models.json agent run myproject --role developer --
 
 - `--task <id>` targets a specific card. Otherwise the worker atomically takes eligible work via the session-bound assignment protocol. By default it respects owner assignments (`--require-owner` remains accepted). Use `--any-owner` to explicitly opt out.
 - With `--balanced --accept-offers`, an idle worker can pick up a named subtask offered by its owner. Register a required skill with `--capability rust`. Repeat the flag for additional skills. This mode conflicts with `--task`, `--resume-attempt` and `--any-owner`. Resume uses the capabilities already on the registration.
+- For a bounded shift, use `--plan 2,4 --deadline-secs 900` and optionally `--max-tasks 2`. The worker waits for dependencies and renews its registration. The deadline controls new claims. Active calls keep their own timeouts. Inspect `plan_stop` in the run log.
 - `--once` stops after one task. Otherwise the runner works until idle, skipping cards already attempted in this run and new repeats it just spawned.
 - After stopping the old process, inspect `agent resume myproject`. To continue an eligible ordinary attempt, supply the same `--agent-id`, `--task` and the old `--resume-attempt N` to `agent run`. The new attempt keeps the original lease length. The runner schedules renewals from the actual deadlines and keeps renewing across model changes.
 - `--approval-mode auto` opts into the [Qwen Code classifier](https://qwenlm.github.io/qwen-code-docs/en/users/features/approval-mode/). The existing default is `yolo`, which automatically approves tools. Use an isolated working directory. The runner sends the multiline brief over stdin.
@@ -594,7 +595,7 @@ taskcraft-cli --model-config models.json agent run myproject --role developer --
 - A reopened dependency prevents new reservations and fallback launches. If the model already returned `done` and a workflow rule prevents delivery, the runner tries to save an **unaccepted report** as a checkpoint on the same attempt. The command still fails. Look for `report_checkpointed` and inspect `agent team myproject --id 12` before starting another paid call. [Recover without another invocation](docs/agent-context.md#сохранённый-ответ-при-отказе-в-сдаче).
 - `model check --probe` additionally checks each provider's `/models` endpoint through the system `curl` (any HTTP status means reachable).
 
-The MCP process started by `agent run` exposes ten project reads and `task_comment_add`. Use the task ID, author and role from the brief. A stale assignment can no longer post, even on retry. Standalone `taskcraft-cli mcp` keeps all 33 tools. The profile only limits that MCP connection. Shell commands, filesystem access and other clients need separate controls. Custom `--qwen-bin` wrappers must support a temporary JSON file as the `--mcp-config` argument.
+The MCP process started by `agent run` exposes ten project reads, `runner_inbox` and `task_comment_add`. Call `runner_inbox` with `{"project":"myproject"}` to check for new messages and questions without advancing the cursor. It uses the current assignment and accepts no session secret or agent name. Use the task ID, author and role from the brief. A stale assignment loses the inbox preview and cannot post, even on retry. Standalone `taskcraft-cli mcp` keeps all 33 tools. The profile only limits that MCP connection. Shell commands, filesystem access and other clients need separate controls. Custom `--qwen-bin` wrappers must support a temporary JSON file as the `--mcp-config` argument.
 
 See the [runner contract, §29](docs/storage-and-tools-spec.md), [report and MCP measurements](docs/flash-research.md), [resume and fallback experiment](docs/ergo-research.md) and [original design](docs/superpowers/specs/2026-12-03-multi-model-role-runner-design.md).
 
@@ -631,11 +632,13 @@ cargo build --release --locked   # build the binary used by the probes
 python scripts/probe_team.py     # two MCP processes, exclusive claim, role handoff and cited context
 python scripts/probe_balanced.py # compare ordinary and balanced claims across independent sessions
 python scripts/probe_team_load.py # owner consent, concurrent pickup, mock runner, recovery and progress alerts
-python scripts/probe_checkpoint.py # structured recovery and idempotent retries
+python scripts/probe_checkpoint.py # recovery across attempts, a manual reopen and idempotent retries
+python scripts/probe_verified_lease.py # renewal of a verified attempt and legacy data
 python scripts/probe_peers.py     # independent requests, concurrent answer and withdrawal
 python scripts/probe_review_packet.py # exact Git evidence, stale reports and read-only access
 python scripts/probe_observed.py  # activity, unknown time and explicit waits
 python scripts/probe_chain.py --real-expiry # two bounded workers over a dependency graph
+python scripts/probe_shift.py    # offline crash, transfer, changed requirement and independent check
 python scripts/probe_coordination.py # three MCP processes, inbox, overlap, help, retry and read comparison
 python scripts/probe_continuity.py   # restart, verification of a Git revision and usage coverage
 python scripts/probe_mcp.py      # MCP stdio end-to-end probe → PROBE OK

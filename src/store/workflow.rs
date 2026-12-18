@@ -22,6 +22,8 @@ pub struct Attempt {
     pub session: String,
     pub work_type: WorkType,
     pub started_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ttl: Option<u64>,
     pub ended_at: Option<String>,
     pub outcome: Option<Outcome>,
     pub checkpoints: Vec<String>,
@@ -41,6 +43,17 @@ pub struct Attempt {
     pub(super) progress: team::progress::Boundary,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) intent: Option<team::Intent>,
+}
+
+impl Attempt {
+    /// Extend the lease and return the TTL to carry over if resuming this attempt.
+    pub(super) fn renew(&self, until: &mut Option<String>, ts: &str) -> Result<u64> {
+        // Older attempts never stored the TTL. Time since claim can span many renewals.
+        let ttl = validate_lease_ttl(self.ttl.unwrap_or(DEFAULT_LEASE_TTL_SECS))?;
+        // A legacy lease or a clock adjustment may leave a later deadline in place.
+        *until = until.take().max(lease_until_from(ts, ttl));
+        Ok(ttl)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -89,7 +102,7 @@ pub enum WorkflowAction {
         #[arg(long)]
         expected: String,
     },
-    /// Add a durable note describing completed work and the next step.
+    /// Save a note describing completed work and the next step, and renew the task lease.
     Checkpoint {
         #[command(flatten)]
         #[serde(flatten)]
@@ -195,7 +208,14 @@ impl Workflow {
         }
     }
 
-    pub(super) fn begin(&mut self, agent: &str, session: &str, work_type: WorkType, ts: &str) {
+    pub(super) fn begin(
+        &mut self,
+        agent: &str,
+        session: &str,
+        work_type: WorkType,
+        ts: &str,
+        ttl: u64,
+    ) {
         self.close(Outcome::Expired, ts);
         self.attempts.push(Attempt {
             id: self.attempts.len() as u64 + 1,
@@ -203,6 +223,7 @@ impl Workflow {
             session: session.into(),
             work_type,
             started_at: ts.into(),
+            ttl: Some(ttl),
             ended_at: None,
             outcome: None,
             revision: self.candidate.as_ref().map(|c| c.revision.clone()),
@@ -480,10 +501,11 @@ impl Store {
                         }
                         if attempt.checkpoints.last() != Some(&note) {
                             attempt.checkpoints.push(note);
+                            attempt.renew(&mut task.lease_until, &ts)?;
                         }
                     }
                     WorkflowAction::Renew { .. } => {
-                        task.lease_until = lease_until_from(&ts, DEFAULT_LEASE_TTL_SECS)
+                        attempt.renew(&mut task.lease_until, &ts)?;
                     }
                     WorkflowAction::Release { .. } => {
                         flow.close(Outcome::Released, &ts);
@@ -599,6 +621,41 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verified_lease_keeps_bounds_and_legacy_deadlines() {
+        let ts = "2026-01-01T00:00:00Z";
+        let mut flow = Workflow {
+            expected: "ok".into(),
+            candidate: None,
+            attempts: vec![],
+        };
+        for (ttl, expected) in [
+            (60, "2026-01-01T00:01:00Z"),
+            (86400, "2026-01-02T00:00:00Z"),
+        ] {
+            flow.begin("dev", "s", WorkType::Development, ts, ttl);
+            let mut until = None;
+            let attempt = flow.attempts.last().unwrap();
+            assert_eq!(attempt.renew(&mut until, ts).unwrap(), ttl);
+            assert_eq!(until.as_deref(), Some(expected));
+        }
+        let mut old = serde_json::to_value(flow.attempts.last().unwrap()).unwrap();
+        old.as_object_mut().unwrap().remove("ttl");
+        let mut attempt: Attempt = serde_json::from_value(old).unwrap();
+        let original = Some("2026-01-01T04:00:00Z".to_owned());
+        let mut until = original.clone();
+        assert_eq!(attempt.renew(&mut until, ts).unwrap(), 600);
+        assert_eq!(until, original);
+        attempt.renew(&mut until, "2026-01-01T03:59:00Z").unwrap();
+        assert_eq!(until.as_deref(), Some("2026-01-01T04:09:00Z"));
+
+        for invalid in [59, 86401, u64::MAX] {
+            attempt.ttl = Some(invalid);
+            assert!(attempt.renew(&mut until, ts).is_err());
+            assert_eq!(until.as_deref(), Some("2026-01-01T04:09:00Z"));
+        }
+    }
 
     #[test]
     fn local_check_requires_the_same_binding_even_for_identical_commits() {
