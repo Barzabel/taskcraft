@@ -465,6 +465,12 @@ On the board the review panel lives in the task drawer: **«На ревью»** 
 API refusals are rendered in human language (`409` → «Задача уже не на ревью (сейчас: Готово)…»). `reviewer` is read back in
 `task_get`/`task_list` and printed by `task get` only when set.
 
+## Checking a contribution for private data
+
+Run `python scripts/check_public.py --identity` from the repository root after staging files. It reads the Git index and the configured author and committer. Add `--history` in a complete clone to include reachable commits, annotated tags and file contents across local refs. Findings report a category, object ID or identity field and line number without echoing the matched text.
+
+The check looks for local paths, private data files in the index, email addresses and common credential formats. GitHub noreply addresses and synthetic addresses ending in `.invalid` are allowed. Review project names, logs and examples by hand too. Untracked files, previous filenames, detached objects and copies on other hosts are outside this check. It never updates Git or sends a report.
+
 ## MCP server
 
 ```sh
@@ -502,7 +508,7 @@ Success: `isError: false`, `structuredContent` + same JSON in `content[0].text`.
 }
 ```
 
-Use absolute paths — the data root must not depend on the client's working directory. On Windows, escape backslashes (`C:\\path\\taskcraft-cli.exe`).
+Use absolute paths so the data root stays the same across client working directories. In Windows JSON settings, escape each backslash with a second backslash.
 
 ## Kanban board
 
