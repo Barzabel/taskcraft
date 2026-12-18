@@ -1181,6 +1181,11 @@ textarea.input.comment-input { min-height: 72px; }
     for (const task of state.tasks) {
       const interrupted = task.activity?.recovery;
       const last = task.activity?.latest;
+      if (last?.runner_call && last.state === 'expired') rows.push({
+        kind: 'call', task: task.id, title: task.subject,
+        detail: '#' + task.id + ' · Вызов не закрыт · ' + last.agent + ' · Попытка ' + last.attempt,
+        verb: 'Проверить вызов',
+      });
       if (last?.report_recovery?.state === 'pending') rows.push({
         kind: 'report', task: task.id, title: task.subject,
         detail: '#' + task.id + ' · Ответ ждёт решения менеджера · ' + last.agent,
@@ -1224,7 +1229,7 @@ textarea.input.comment-input { min-height: 72px; }
           }, { once: true });
         } else {
           openDrawer(row.task, button);
-          if (row.kind === 'report') {
+          if (row.kind === 'report' || row.kind === 'call') {
             el.drawerBody.querySelector('.report-preview')?.focus();
             return;
           }
@@ -1308,13 +1313,16 @@ textarea.input.comment-input { min-height: 72px; }
     prioChip.dataset.priority = prio.key;
     prioChip.classList.toggle('is-critical', prio.key === 'critical');
     const claimedBy = typeof t.claimed_by === 'string' ? t.claimed_by : '';
-    const expired = !!t.activity?.recovery;
+    const callExpired = t.activity?.latest?.runner_call && t.activity.latest.state === 'expired';
+    const expired = !!t.activity?.recovery || callExpired;
     const reportPending = t.activity?.latest?.report_recovery?.state === 'pending';
     subject.setAttribute('aria-label', '#' + t.id + ' ' + statusLabel(t)
       + (reportPending ? ', ответ ждёт решения менеджера' : '')
+      + (callExpired ? ', вызов не закрыт' : '')
       + ', приоритет ' + prio.label + (claimedBy ? (expired ? ', последний агент ' : ', взято агентом ') + claimedBy : '') + ': ' + t.subject);
     const claim = card.querySelector('.card-claim');
-    claim.textContent = reportPending ? 'ответ ждёт решения' : expired ? 'срок работы истёк' : 'взято агентом';
+    claim.textContent = reportPending ? 'ответ ждёт решения' : callExpired ? 'вызов не закрыт'
+      : expired ? 'срок работы истёк' : 'взято агентом';
     claim.classList.toggle('is-expired', expired || reportPending);
     claim.hidden = !claimedBy && !reportPending;
     claim.title = claimedBy ? claimedBy + (t.lease_until ? ' · до ' + fmtDateTime(t.lease_until) : '') : '';
@@ -2047,6 +2055,8 @@ textarea.input.comment-input { min-height: 72px; }
 
   // §13/#35: поле «Статус» в drawer (7 значений, кроме deleted).
   function statusField(t) {
+    if (t.activity?.latest?.runner_call) return field('Статус', statusLabel(t),
+      h('p', { class:'field-hint', text:'До завершения или проверки вызова задачу нельзя передать другому исполнителю.' }));
     if (t.activity?.latest?.report_recovery?.state === 'pending') return field('Статус', statusLabel(t),
       h('p', { class:'field-hint', text:'Менеджер должен сохранить или отклонить черновик, прежде чем задачу можно будет вернуть в очередь.' }));
     if (t.activity?.managed) return field('Статус', statusLabel(t),

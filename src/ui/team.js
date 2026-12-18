@@ -313,6 +313,8 @@ window.TaskCraftTeam = function ({
   $('stats-close').onclick = () => stats.close();
   function restart(t) {
     if (t.status !== 'in_progress' || !t.claimed_by || !t.attempt) return null;
+    if (t.runner_call) return h('details', { class: 'team-restart' },
+      h('summary', { text: 'Проверить вызов' }), reportPreview(state.project, t.id, t));
     const quote = (s) => "'" + s.replaceAll("'", "''") + "'";
     const preview = 'taskcraft-cli agent resume ' + quote(state.project) + ' --agent ' + quote(t.claimed_by) + ' --id ' + t.id;
     return h('details', { class: 'team-restart' },
@@ -370,13 +372,15 @@ window.TaskCraftTeam = function ({
     title.dataset.teamId = t.id;
     const plan = t.intent;
     const scope = plan ? [...plan.paths, ...plan.topics].join(' · ') : '';
-    const offer = t.reason === 'ready' || t.reason === 'expired';
+    const offer = !t.runner_call && (t.reason === 'ready' || t.reason === 'expired');
     const suggestion = offer ? t.suggested_agent : null;
     const candidates = offer ? t.available.filter((name) => name !== suggestion) : [];
     const claim = t.claimed_by && [t.claimed_by, binding(t),
       expired(t) ? 'Срок захвата истёк' : t.lease_until ? 'Захват до ' + fmtDateTime(t.lease_until) : 'Без срока',
     ].join(' · ');
-    const reason = {
+    const reason = t.runner_call ? (expired(t) || t.reason === 'disconnected'
+      ? 'Вызов не закрыт. Проверьте ответ перед повторным запуском.'
+      : 'Вызов модели ' + (t.runner_call.model || t.runner_call.event_id)) : {
       disconnected: 'Сессия недоступна для задачи. Проверьте возможность возобновления.',
       dependencies: 'Ждёт ' + t.blockers.map((id) => '#' + id).join(', '),
       unstaffed: t.owner
@@ -399,7 +403,7 @@ window.TaskCraftTeam = function ({
         text: [
           '#' + t.id,
           types[t.work_type],
-          t.status === 'in_progress' ? (t.recovery ? 'Работа прервана' : 'В работе') : statusLabel(t),
+          t.status === 'in_progress' ? (t.recovery || expired(t) ? 'Работа прервана' : 'В работе') : statusLabel(t),
           t.verified ? 'С проверкой тестировщиком' : '',
           t.attempt ? 'Попытка ' + t.attempt : '',
         ]
@@ -751,21 +755,30 @@ window.TaskCraftTeam = function ({
   }
 
   function reportPreview(project, id, item) {
-    if (item.report_recovery?.state !== 'pending') return null;
+    const inspecting = !!item.runner_call;
+    if (!inspecting && item.report_recovery?.state !== 'pending') return null;
     // Never interpolate arbitrary project names or imported text into shell examples.
     const safe = /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(project);
-    const event = item.report_recovery.event_id;
-    const command = Number.isSafeInteger(id) && Number.isSafeInteger(item.attempt) && /^runner-[1-9]\d*$/.test(event)
-      ? 'taskcraft-cli agent recover-report ' + (safe ? project : 'PROJECT') + ' --manager MANAGER --id ' + id
-        + ' --attempt ' + item.attempt + ' --event-id ' + event
-      : null;
+    const event = (item.runner_call || item.report_recovery).event_id;
+    const name = safe ? project : 'PROJECT';
+    let command = null;
+    if (Number.isSafeInteger(id) && id > 0) {
+      if (inspecting) command = 'taskcraft-cli agent recover-runs ' + name + ' --id ' + id;
+      else if (Number.isSafeInteger(item.attempt) && typeof event === 'string' && /^runner-[1-9]\d*$/.test(event))
+        command = 'taskcraft-cli agent recover-report ' + name + ' --manager MANAGER --id ' + id
+          + ' --attempt ' + item.attempt + ' --event-id ' + event;
+    }
+    const help = inspecting
+      ? 'Команда пропустит работающий процесс. Сохранённый ответ будет ждать решения менеджера.'
+      : 'Для просмотра укажите вместо MANAGER свой ID менеджера.';
     return h('div', { class: 'hit-quote report-preview', tabindex: '-1' },
-      'Связь прервалась. Повторный запуск приостановлен.',
+      inspecting ? 'Проверьте ответ на компьютере исполнителя. Нового запроса к модели не будет.'
+        : 'Связь прервалась. Повторный запуск приостановлен.',
       command ? h('code', {}, command.split(' ').map((word, i) => [
         i ? ' ' : '', word.startsWith('--') ? h('span', { text: word }) : word,
       ])) : null,
-      command ? h('p', { class: 'field-hint', text: 'Для просмотра укажите вместо MANAGER свой ID менеджера'
-        + (safe ? '.' : ', а вместо PROJECT — имя проекта в кавычках.') }) : null);
+      command ? h('p', { class: 'field-hint', text: help
+        + (safe ? '' : ' Вместо PROJECT укажите имя проекта в кавычках.') }) : null);
   }
 
   function reportEntry(recovery) {
@@ -786,7 +799,9 @@ window.TaskCraftTeam = function ({
     const latest = t.activity?.latest;
     if (!latest) return null;
     const project = state.project;
-    const label = (item) => reportLabel(item) ||
+    const label = (item) => reportLabel(item) || (item.runner_call
+      ? 'Вызов ' + item.runner_call.event_id + (item.state === 'expired' ? ' не закрыт' : ' в работе')
+      : item.state === 'released' && item.attempt === latest.attempt && t.status === 'blocked' ? 'Работа остановлена' : '') ||
       ({
         working: 'В работе',
         completed: 'Завершено',
@@ -807,7 +822,7 @@ window.TaskCraftTeam = function ({
       'div',
       { class: 'team-headline' },
       h('strong', { text: t.workflow ? 'До проверки · ' + label(latest) : label(latest) }),
-      latest.state === 'working' || t.activity.recovery
+      latest.state === 'working' || t.activity.recovery || latest.runner_call
         ? h('span', { class: 'hit-meta', text: latest.agent + ' · до ' + fmtDateTime(t.lease_until) })
         : null,
     );

@@ -48,7 +48,32 @@ async (page) => {
       check(!await drawer.locator(".report-preview").count(), "Obsolete preview");
       await checkLayout();
     }
+    await p.goto(url.origin + "/?project=" + project);
+    const expired = p.locator('#attention [data-key^="call:"]');
+    await expired.waitFor();
+    const id = (await expired.getAttribute("data-key")).split(":")[1];
+    check(!await p.locator('#attention [data-key="recover:' + id + '"]').count(), "Concurrent requeue offered");
+    await expired.focus();
+    await p.keyboard.press("Enter");
+    await preview.waitFor();
+    check(await preview.evaluate(el => el === document.activeElement), "Call focus");
+    const command = "taskcraft-cli agent recover-runs " + project + " --id " + id;
+    check(await preview.locator("code").textContent() === command, "Wrong recovery command");
+    check(!await drawer.locator(".team-recovery, select[aria-label^='Статус задачи']").count(), "Unprotected call");
+    await checkLayout();
+    await p.goto(url.origin + "/?project=" + project + "&view=team");
+    const row = p.locator("article").filter({has:p.locator('[data-team-id="' + id + '"]')});
+    await row.locator(".team-restart summary").click();
+    check(await row.locator("code").textContent() === command, "Team offers a restart");
+    check(!(await row.innerText()).includes("--apply"), "Wrong resume advice");
+    for (const [task, original] of [[id, command], [1,
+      "taskcraft-cli agent recover-report " + project + " --manager MANAGER --id 1 --attempt 1 --event-id runner-1"]]) {
+      await p.goto(url.origin + "/?project=" + encodeURIComponent("Test R&D") + "&task=" + task);
+      await preview.waitFor();
+      check(await preview.locator("code").textContent() === original.replace(project, "PROJECT"),
+            "Unsafe project name in recovery command");
+    }
     check(!errors.length, errors.join(", "));
-    return "Report recovery board OK. Keyboard, pending, confirmed, discarded, untrusted text and four widths.";
+    return "Report recovery board OK. Keyboard, pending, confirmed, discarded, expired call, untrusted text and four widths.";
   } finally { await ctx.close(); }
 }
