@@ -2,7 +2,7 @@
 // The workspace is a view over the individual projects. A task key always includes its project.
 window.TaskCraftWorkspace = function ({
   $, h, state, statusLabel, statusDot, priorityInfo, fmtDateTime, postJson, openDrawer,
-  renderState, loadProjects, showView, selectTask, chooseProject, focusProject, openProjectCreate,
+  renderState, loadProjects, showView, selectTask, chooseProject, focusProject, openProjectCreate, updateAddress,
 }) {
   const date = new Intl.DateTimeFormat('ru-RU', { day: 'numeric', month: 'short' });
   const clean = text => String(text ?? '').toLocaleLowerCase('ru').replaceAll('ё', 'е').trim();
@@ -330,6 +330,7 @@ window.TaskCraftWorkspace = function ({
   $('workspace-project').onchange = () => {
     focusProject($('workspace-project').value);
     resetResults();
+    updateAddress();
   };
   $('only-mine').onclick = () => {
     mine = !mine;

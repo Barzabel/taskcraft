@@ -1940,7 +1940,8 @@ textarea.input.comment-input { min-height: 72px; }
     try { localStorage.setItem(STORAGE_KEY, name); } catch (e) { /* storage unavailable */ }
   }
 
-  // Only explicit comment targets go into the URL. Searches, forms and drafts stay private.
+  // Keep the project filter distinct from the project of an open card.
+  // Searches, form contents and drafts stay private.
   function updateAddress() {
     if (!state.project) return;
     const url = new URL(location.href);
@@ -1950,6 +1951,10 @@ textarea.input.comment-input { min-height: 72px; }
     const linked = target?.project === state.project;
     const task = linked ? target.task : (view === 'board' || view === 'workspace') && drawerStack.at(-1);
     if (workspace.isWorkspace() && !task) url.searchParams.delete('project');
+    const filter = $('workspace-project').value;
+    if (view === 'workspace' && filter && (!task || filter === state.project)) {
+      url.searchParams.set('filter_project', filter);
+    } else url.searchParams.delete('filter_project');
     if (task) url.searchParams.set('task', task);
     else url.searchParams.delete('task');
     if (linked && target.comment) url.searchParams.set('comment', target.comment);
@@ -1992,13 +1997,20 @@ textarea.input.comment-input { min-height: 72px; }
     if (reselect && missing && state.projects.length) {
       const requested = params.get('project');
       const linked = state.projects.find((p) => p.name === requested);
+      const filter = params.getAll('filter_project');
+      const scope = params.get('view') === 'workspace' && filter.length === 1 &&
+        (!requested || requested === filter[0]) ? filter[0] : '';
+      const filtered = state.projects.find(p => p.name === scope && !p.unavailable);
       const saved = storedProject();
-      const next = linked || workspace.selected() || state.projects.find(p => p.name === saved && !p.unavailable)
+      const next = linked || filtered || workspace.selected() || state.projects.find(p => p.name === saved && !p.unavailable)
         || state.projects.find(p => !p.unavailable) || state.projects[0];
       state.project = next.name;
       // Another client can create the first project while someone is typing.
       resetBoard(true);
-      state.missingLink = !!(requested && !linked && next);
+      // An absent destination remains a disabled option, never a different
+      // project with the same task number. Only project+task can open a card.
+      if (scope) workspace.projectOptions($('workspace-project'), 'Все проекты', scope);
+      state.missingLink = !!(requested && !linked && !scope);
       const hasComment = params.has('comment');
       if (hasComment || params.has('task')) {
         const valid = key => params.getAll(key).length === 1 &&
@@ -2010,8 +2022,9 @@ textarea.input.comment-input { min-height: 72px; }
           };
         } else state.linkError = hasComment ? 'Неверная ссылка на комментарий.' : 'Неверная ссылка на задачу.';
       }
-      // Restore once, only for a project returned by the server, never on a poll.
-      if (next && (!requested || linked)) {
+      // A filtered view can still explain that its project disappeared.
+      // Never resolve the linked task against a fallback project.
+      if (!requested || linked || scope) {
         const view = params.get('view');
         if (view === 'workspace' || (view === 'projects' && !pendingLink)) state.view = view;
         else if (!requested && (state.projects.length > 1 || state.settingsError || (state.primary && !workspace.selected()))) state.view = 'workspace';
@@ -3752,7 +3765,7 @@ textarea.input.comment-input { min-height: 72px; }
   const personal = window.TaskCraftPersonal({ $, h, state, postJson, refreshTasks, schedule, selectStage, waitingFor, openDrawer });
   const workspace = window.TaskCraftWorkspace({
     $, h, state, statusLabel, statusDot, priorityInfo, fmtDateTime, postJson, openDrawer,
-    renderState, loadProjects, chooseProject, openProjectCreate, openForm,
+    renderState, loadProjects, chooseProject, openProjectCreate, openForm, updateAddress,
     showView(view) {
       closeSelector();
       closeDrawer();

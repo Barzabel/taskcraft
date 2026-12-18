@@ -555,7 +555,7 @@ Use absolute paths so the data root stays the same across client working directo
 taskcraft-cli ui [--port 7878] [--data-dir <path>]
 ```
 
-- With several projects, the landing page is **Все задачи**. Switch between open, completed and all work. **Мои** selects tasks owned by the local label **Я**. **Входящие** opens decisions across projects.
+- With several projects, the landing page is **Все задачи**. Switch between open, completed and all work. Choose a project in the overview and bookmark the resulting URL (`?view=workspace&filter_project=myproject`) to return to its tasks. Search text stays in the tab. **Мои** selects tasks owned by the local label **Я**. **Входящие** opens decisions across projects.
 - The project view offers a board and a list, a stage filter, search by title, number, owner, Jira key or full Jira issue link, and links to parent and child tasks. Polling refreshes the visible view every five seconds. The overview skips the full project read until a task opens.
 - Binds to `127.0.0.1` with embedded HTML, JavaScript and CSS.
 - Stop with `Ctrl+C` (exit code 0, port released).
