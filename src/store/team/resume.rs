@@ -160,15 +160,8 @@ impl Store {
             }
             item["same_clean_checkout"] =
                 json!(old.saved.zip(current.as_ref()).map(|(a, b)| a.matches(b)));
-            item["registration_expired"] = json!(
-                agents
-                    .agents
-                    .iter()
-                    .find(|r| r.agent_id == old.agent)
-                    .is_none_or(
-                        |reg| reg.session_id != old.session || registration_expired(reg, &ts)
-                    )
-            );
+            item["registration_expired"] =
+                json!(presence::binding(&data, &agents, t, &ts) != "current");
             work.push(item);
         }
         Ok(
@@ -238,6 +231,7 @@ impl Store {
             reg.registered_at = ts.clone();
             self.remember_local(project, reg)?;
         }
+        reg.plan_wait = None;
         reg.last_seen_at = ts.clone();
         reg.registration_expires_at =
             lease_until_from(&ts, registration_ttl).expect("UTC timestamp");
@@ -281,6 +275,7 @@ impl Store {
                 number,
                 agent: agent.into(),
                 session: reg.session_id.clone(),
+                runner_registration_id: runner_role.and(reg.registration_id.clone()),
                 work_type: t.work_type,
                 started_at: ts.clone(),
                 ttl,

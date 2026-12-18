@@ -309,7 +309,7 @@ impl Store {
                 .assignments
                 .get_mut(&id)
                 .and_then(|h| h.last_mut())
-                .filter(|a| a.is_current(task, &worker.agent, &worker.session, worker.attempt, &ts))
+                .filter(|a| a.is_current(task, reg, worker.attempt, &ts))
                 .ok_or_else(|| conflict("stale or expired work attempt"))?;
             if !a
                 .runner_call

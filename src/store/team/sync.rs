@@ -68,6 +68,7 @@ impl Store {
             roster,
             suggestions: suggested,
             busy,
+            waiting_plans,
             offers,
             offerable,
         } = coordination::recommend(&data, &agents, &queue, &ts);
@@ -75,6 +76,7 @@ impl Store {
             BTreeMap::from([("active", 0usize), ("draining", 0), ("expired", 0)]);
         let mut active = HashSet::new();
         let mut next = Value::Null;
+        let mut plan_wait = None;
         let mut advice = BTreeMap::new();
         for a in &agents.agents {
             let state = if registration_expired(a, &ts) {
@@ -90,6 +92,7 @@ impl Store {
         for row in &roster {
             if row["agent"] == agent {
                 next = row["next"].clone();
+                plan_wait = row.get("plan_wait");
             }
             if let Some(id) = row["next"]["id"].as_u64() {
                 advice.insert(id, &row["next"]);
@@ -225,14 +228,19 @@ impl Store {
             ]
             .into_iter()
             .any(|n| n > limit);
-        Ok(json!({
+        let mut view = json!({
             "project":project,"agent":agent,"as_of":ts,"state":reg.state.as_str(),
             "last_seen_at":reg.last_seen_at,"expires_at":reg.registration_expires_at,
             "held":held,"next":next,"inbox":inbox,"attention":attention,"suggestions":suggestions,
             "truncated":truncated,"partial":unavailable>0,
-            "counts":{"queue":counts,"registrations":registrations,"busy":busy,"idle":active.len()-busy,
+            "counts":{"queue":counts,"registrations":registrations,"busy":busy,"waiting_plans":waiting_plans,
+                "idle":active.len()-busy-waiting_plans,
                 "held":held_count,"attention":attention_count,"suggestions":suggested.len(),"unavailable":unavailable}
-        }))
+        });
+        if let Some(wait) = plan_wait {
+            view["plan_wait"] = wait.clone();
+        }
+        Ok(view)
     }
 }
 
@@ -386,6 +394,229 @@ mod tests {
             assert_eq!(item["blockers"], json!(&[1, 2, 3][..limit]));
             assert_eq!(page["truncated"], limit < 3);
         }
+    }
+
+    #[test]
+    fn plan_wait_is_one_session_of_capacity_without_a_claim_or_renewal() {
+        let (root, store) = setup();
+        let reg = store.agent_list("p").unwrap().remove(0);
+        store
+            .agent_register(
+                "p",
+                "alias",
+                Some(SECRET),
+                vec!["agent".into()],
+                vec![],
+                None,
+            )
+            .unwrap();
+        let tasks = || fs::read(root.path().join("p/tasks.json")).unwrap();
+        let registry = || fs::read(root.path().join("p/agents.json")).unwrap();
+        let before = tasks();
+        let wait = |reason, id| store.record_plan_wait("p", &reg, reason, id);
+        wait(plan::PlanState::Dependencies, 2).unwrap();
+        let saved = registry();
+        wait(plan::PlanState::Dependencies, 2).unwrap();
+        assert_eq!(registry(), saved);
+        let current = store.agent_list("p").unwrap().remove(0);
+        assert_eq!(current.last_seen_at, reg.last_seen_at);
+        assert_eq!(current.registration_expires_at, reg.registration_expires_at);
+        let view = store.agent_sync(request()).unwrap();
+        assert_eq!(view["counts"]["registrations"]["active"], 2);
+        assert_eq!(view["counts"]["waiting_plans"], 1);
+        assert_eq!(view["counts"]["busy"], 0);
+        assert_eq!(view["counts"]["idle"], 0);
+        assert_eq!(view["counts"]["suggestions"], 0);
+        assert_eq!(view["plan_wait"]["reason"], "dependencies");
+        assert_eq!(view["plan_wait"]["task_id"], 2);
+        assert!(!view.to_string().contains(SECRET));
+        let roster = store.team_status("p", None).unwrap();
+        assert_eq!(roster["agents"][0]["plan_wait"], view["plan_wait"]);
+        assert!(roster["agents"][1].get("plan_wait").is_none());
+        assert!(
+            !roster
+                .to_string()
+                .contains(reg.registration_id.as_deref().unwrap())
+        );
+        assert!(
+            roster["agents"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|a| a["next"].is_null())
+        );
+        store.agent_heartbeat("p", "a", SECRET, None, None).unwrap();
+        assert_eq!(
+            store.agent_sync(request()).unwrap()["plan_wait"],
+            view["plan_wait"]
+        );
+        wait(plan::PlanState::Dependencies, 3).unwrap();
+        assert_eq!(
+            store.agent_sync(request()).unwrap()["plan_wait"]["task_id"],
+            3
+        );
+        wait(plan::PlanState::Busy, 3).unwrap();
+        assert_eq!(
+            store.agent_sync(request()).unwrap()["plan_wait"]["reason"],
+            "busy"
+        );
+        assert_eq!(tasks(), before);
+        // Held work, including via an alias, takes precedence over an earlier wait.
+        let take = serde_json::from_value(json!({"operation":"take","id":1})).unwrap();
+        store
+            .agent_work("p", "alias", SECRET, take)
+            .unwrap()
+            .unwrap();
+        let view = store.agent_sync(request()).unwrap();
+        assert_eq!(view["counts"]["busy"], 1);
+        assert_eq!(view["counts"]["waiting_plans"], 0);
+        assert_eq!(view["counts"]["idle"], 0);
+        assert!(view.get("plan_wait").is_none());
+    }
+
+    #[test]
+    fn plan_wait_cannot_cross_a_registration_boundary() {
+        let (_root, store) = setup();
+        let reg = store.agent_list("p").unwrap().remove(0);
+        let record = |r| store.record_plan_wait("p", r, plan::PlanState::Idle, 1);
+        record(&reg).unwrap();
+        let drained = store.agent_drain("p", "a", SECRET).unwrap();
+        assert!(drained.plan_wait.is_none());
+        assert!(matches!(
+            record(&reg),
+            Err(StoreError::AgentSessionDraining(_))
+        ));
+        store.agent_deregister("p", "a", SECRET).unwrap();
+        let newer = store
+            .agent_register("p", "a", Some(SECRET), vec!["agent".into()], vec![], None)
+            .unwrap();
+        assert_ne!(reg.registration_id, newer.registration_id);
+        assert!(matches!(
+            record(&reg),
+            Err(StoreError::AgentSessionMismatch(_))
+        ));
+        assert!(
+            store
+                .agent_sync(request())
+                .unwrap()
+                .get("plan_wait")
+                .is_none()
+        );
+        assert_eq!(store.agent_sync(request()).unwrap()["counts"]["idle"], 1);
+        assert!(
+            store
+                .record_plan_wait("p", &newer, plan::PlanState::Deadline, 1)
+                .is_err()
+        );
+        record(&newer).unwrap();
+        let dir = store.project_dir("p").unwrap();
+        let mut agents = store.load_agents(&dir, "p").unwrap();
+        agents.agents[0].registration_expires_at = "2000-01-01T00:00:00Z".into();
+        write_json_atomic(&dir, "agents.json", &agents).unwrap();
+        assert!(matches!(
+            record(&newer),
+            Err(StoreError::AgentSessionExpired(_))
+        ));
+        assert!(store.agent_list("p").unwrap()[0].plan_wait.is_none());
+        assert!(
+            store.team_status("p", None).unwrap()["agents"][0]
+                .get("plan_wait")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn runner_heartbeat_repairs_a_missing_or_unknown_wait_without_starting_over() {
+        let (root, store) = setup();
+        let reg = store.agent_list("p").unwrap().remove(0);
+        let wait = store
+            .record_plan_wait("p", &reg, plan::PlanState::Idle, 1)
+            .unwrap();
+        let dir = root.path().join("p");
+        let report = || store.team_status("p", None).unwrap()["agents"][0].clone();
+        assert_eq!(report()["plan_wait"], json!(wait));
+        for legacy in [true, false] {
+            let mut rows: Value =
+                serde_json::from_slice(&fs::read(dir.join("agents.json")).unwrap()).unwrap();
+            let row = &mut rows["agents"][0];
+            if legacy {
+                row.as_object_mut().unwrap().remove("plan_wait");
+            } else {
+                row["plan_wait"]["reason"] = json!("future_reason");
+            }
+            write_json_atomic(&dir, "agents.json", &rows).unwrap();
+            assert!(report().get("plan_wait").is_none());
+            store.runner_heartbeat("p", &reg, Some(&wait)).unwrap();
+            assert_eq!(report()["plan_wait"], json!(wait));
+        }
+        store.agent_drain("p", "a", SECRET).unwrap();
+        store.runner_heartbeat("p", &reg, Some(&wait)).unwrap();
+        assert!(report().get("plan_wait").is_none());
+    }
+
+    #[test]
+    fn reusing_a_session_does_not_inherit_the_managed_attempt_or_its_inbox() {
+        let (root, store) = setup();
+        let reg = store.agent_list("p").unwrap().remove(0);
+        store.remember_local("p", &reg).unwrap();
+        let claim = || serde_json::from_value(json!({"operation":"take","id":1})).unwrap();
+        store
+            .runner_work("p", &reg, claim(), Capture::Current)
+            .unwrap()
+            .unwrap();
+        let scope = RunnerScope::new("p".into(), 1, "a".into(), "agent".into(), 1).unwrap();
+        store.runner_inbox(&scope, None, None).unwrap();
+        store.agent_deregister("p", "a", SECRET).unwrap();
+        let other = store
+            .agent_register("p", "a", Some(SECRET), vec!["agent".into()], vec![], None)
+            .unwrap();
+        let file = || fs::read(root.path().join("p/tasks.json")).unwrap();
+        let before = file();
+        let status = store.team_status("p", None).unwrap();
+        assert_eq!(status["agents"][0]["held"], json!([]));
+        assert_eq!(
+            status["queue"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["id"] == 1)
+                .unwrap()["session_binding"],
+            "replaced"
+        );
+        assert_eq!(
+            store.resume_preview("p", Some("a"), Some(1)).unwrap()["work"][0]["registration_expired"],
+            true
+        );
+        assert!(store.runner_inbox(&scope, None, None).is_err());
+        assert!(store.runner_heartbeat("p", &reg, None).is_err());
+        assert!(store.unregister_runner("p", &reg).is_err());
+        assert!(store.agent_work("p", "a", SECRET, claim()).is_err());
+        for mutation in [
+            json!({"operation":"renew"}),
+            json!({"operation":"reserve","event_id":"runner-1","max_microusd":10}),
+            json!({"operation":"usage","event_id":"runner-1","cost_microusd":1}),
+            json!({"operation":"checkpoint","note":"stale"}),
+            json!({"operation":"finish","result":"stale"}),
+        ] {
+            let mut input = mutation;
+            input["id"] = json!(1);
+            input["attempt"] = json!(1);
+            let action = serde_json::from_value(input).unwrap();
+            assert!(store.agent_work("p", "a", SECRET, action).is_err());
+        }
+        assert_eq!(file(), before);
+        assert_eq!(store.agent_list("p").unwrap(), vec![other.clone()]);
+        // Only explicit local restart can transfer this claim. It opens a
+        // new attempt. The previous tool process stays fenced out.
+        store.remember_local("p", &other).unwrap();
+        let resumed = store
+            .resume_attempt("p", "a", 1, 1, Some("agent"), None)
+            .unwrap();
+        assert_eq!(resumed.attempt, 2);
+        assert!(store.runner_inbox(&scope, None, None).is_err());
+        let next = RunnerScope::new("p".into(), 1, "a".into(), "agent".into(), 2).unwrap();
+        store.runner_inbox(&next, None, None).unwrap();
+        assert_eq!(store.agent_sync(request()).unwrap()["counts"]["held"], 1);
     }
 
     #[test]

@@ -42,6 +42,17 @@ pub(super) fn binding(
     {
         None => "missing",
         Some(reg) if reg.session_id != session => "replaced",
+        Some(reg)
+            if task.workflow.is_none()
+                && data
+                    .work
+                    .assignments
+                    .get(&task.id)
+                    .and_then(|h| h.last())
+                    .is_some_and(|a| !a.belongs_to(reg)) =>
+        {
+            "replaced"
+        }
         Some(reg) if registration_expired(reg, ts) => "expired",
         Some(_) => "current",
     }

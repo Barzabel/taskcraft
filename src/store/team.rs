@@ -196,6 +196,10 @@ pub(super) struct Assignment {
     pub(super) number: u64,
     pub(super) agent: String,
     session: String,
+    // A managed process is tied to one registration generation. Explicit
+    // restart opens a new attempt. Legacy and manual claims keep their rules.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    runner_registration_id: Option<String>,
     work_type: WorkType,
     started_at: String,
     ttl: u64,
@@ -308,17 +312,24 @@ impl Assignment {
             && t.claimed_by.as_ref() == Some(&self.agent)
     }
 
+    fn belongs_to(&self, reg: &AgentRegistration) -> bool {
+        self.agent == reg.agent_id
+            && self.session == reg.session_id
+            && self
+                .runner_registration_id
+                .as_ref()
+                .is_none_or(|id| reg.registration_id.as_ref() == Some(id))
+    }
+
     pub(super) fn is_current(
         &self,
         t: &Task,
-        agent: &str,
-        session: &str,
+        reg: &AgentRegistration,
         attempt: u64,
         ts: &str,
     ) -> bool {
         self.number == attempt
-            && self.agent == agent
-            && self.session == session
+            && self.belongs_to(reg)
             && self.matches_claim(t)
             && !lease_expired(t, ts)
     }
@@ -645,7 +656,7 @@ impl Store {
                 .assignments
                 .get(&t.id)
                 .and_then(|v| v.last())
-                .is_some_and(|a| a.is_current(t, &w.agent, &w.session, w.attempt, &ts))
+                .is_some_and(|a| a.is_current(t, reg, w.attempt, &ts))
         {
             return Err(conflict("stale or expired work attempt"));
         }
@@ -757,6 +768,25 @@ impl Store {
             action,
             &HashSet::new(),
             Capture::Current,
+        )
+    }
+
+    /// A managed runner retains the generation returned by registration,
+    /// even if a different client reuses its public session value.
+    pub(crate) fn runner_work(
+        &self,
+        project: &str,
+        worker: &AgentRegistration,
+        action: WorkAction,
+        capture: Capture<'_>,
+    ) -> Result<Option<Receipt>> {
+        self.work_filtered(
+            project,
+            &worker.agent_id,
+            &worker.session_id,
+            action,
+            &mut plan::PickupFilter::new(&HashSet::new(), None).for_runner(worker),
+            capture,
         )
     }
 
@@ -953,8 +983,10 @@ impl Store {
         };
         let lock = acquire_lock(&dir)?;
         let mut data = self.load_tasks(&dir, project)?;
-        let agents = self.load_agents(&dir, project)?;
-        let reg = &agents.agents[Self::agent_session_index(&agents, agent, session)?];
+        let mut agents = self.load_agents(&dir, project)?;
+        let reg_index = Self::agent_session_index(&agents, agent, session)?;
+        let reg = &agents.agents[reg_index];
+        filter.check_worker(reg)?;
         let ts = now();
         if registration_expired(reg, &ts) {
             return Err(StoreError::AgentSessionExpired(agent.into()));
@@ -1030,7 +1062,7 @@ impl Store {
                             return Err(pending_call_error());
                         }
                         if let Some(a) = data.work.assignments.get(id).and_then(|v| v.last())
-                            && a.is_current(t, agent, session, a.number, &ts)
+                            && a.is_current(t, reg, a.number, &ts)
                             && compatible(t, reg)
                         {
                             drop(lock);
@@ -1067,6 +1099,7 @@ impl Store {
                     number,
                     agent: agent.into(),
                     session: session.into(),
+                    runner_registration_id: filter.runner_generation().map(str::to_owned),
                     work_type: t.work_type,
                     started_at: ts.clone(),
                     ttl,
@@ -1090,6 +1123,11 @@ impl Store {
                 t.claimed_at = Some(ts.clone());
                 t.lease_until = lease_until_from(&ts, ttl);
                 t.updated_at = ts;
+                // Clear the advisory notice before committing a claim. A crash
+                // between the two writes can only lose a hint, never a task.
+                if agents.agents[reg_index].plan_wait.take().is_some() {
+                    write_json_atomic(&dir, "agents.json", &agents)?;
+                }
                 project_work::save(&dir, &mut data)?;
                 // Read optional comments, attachments and documents outside the writer lock.
                 drop(lock);
@@ -1123,7 +1161,7 @@ impl Store {
             .assignments
             .get_mut(&id)
             .and_then(|items| items.last_mut())
-            .filter(|a| a.is_current(t, agent, session, attempt, &ts))
+            .filter(|a| a.is_current(t, reg, attempt, &ts))
             .ok_or_else(|| conflict("stale or expired work attempt"))?;
         if !matches!(action, WorkAction::Release { .. }) && !compatible(t, reg) {
             return Err(conflict("the registered role no longer matches this task"));

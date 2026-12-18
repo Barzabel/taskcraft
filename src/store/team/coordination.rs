@@ -265,7 +265,10 @@ fn capacity<'a>(data: &'a TasksFile, agents: &'a AgentsFile, ts: &str) -> Capaci
             // attribute the previous session's claim to its replacement.
             busy.extend(original);
             busy.extend(registered);
-            if original.is_none() || original == registered {
+            if original.is_none()
+                || (original == registered
+                    && presence::binding(data, agents, task, ts) != "replaced")
+            {
                 held.entry(agent).or_default().push(task.id);
             }
         }
@@ -382,6 +385,7 @@ pub(super) struct Recommendations<'a> {
     pub offerable: BTreeMap<u64, Vec<u64>>,
     // Internal only. Session identifiers must never enter the public view.
     pub busy: HashSet<&'a str>,
+    pub waiting_plans: usize,
 }
 
 fn can_help(
@@ -553,6 +557,17 @@ pub(super) fn recommend<'a>(
     ts: &str,
 ) -> Recommendations<'a> {
     let mut capacity = capacity(data, agents, ts);
+    // A runner waiting for its own list cannot accept an unrelated suggestion.
+    // Exclude all its aliases here only. Real balanced pickup must still work
+    // as soon as the dependency clears, including explicitly offered tasks.
+    let waiting: HashSet<_> = agents
+        .agents
+        .iter()
+        .filter(|a| a.current_plan_wait(ts).is_some())
+        .map(|a| a.session_id.as_str())
+        .filter(|session| !capacity.busy.contains(session))
+        .collect();
+    capacity.busy.extend(waiting.iter().copied());
     let offers = offers::open(data, agents, ts);
     let mut suggestions = BTreeMap::new();
     let mut next = BTreeMap::new();
@@ -594,13 +609,21 @@ pub(super) fn recommend<'a>(
         .iter()
         .map(|a| {
             let name = a.agent_id.as_str();
-            json!({"agent":name,"roles":a.roles,"capabilities":a.capabilities,
+            let mut row = json!({"agent":name,"roles":a.roles,"capabilities":a.capabilities,
             "state":if registration_expired(a,ts){"expired"}else{a.state.as_str()},
             "last_seen_at":a.last_seen_at,"expires_at":a.registration_expires_at,
-            "held":capacity.held.remove(name).unwrap_or_default(),"next":next.remove(name)})
+            "held":capacity.held.remove(name).unwrap_or_default(),"next":next.remove(name)});
+            if waiting.contains(a.session_id.as_str())
+                && let Some(wait) = a.current_plan_wait(ts)
+            {
+                row["plan_wait"] = json!(wait);
+            }
+            row
         })
         .collect();
+    capacity.busy.retain(|session| !waiting.contains(session));
     Recommendations {
+        waiting_plans: waiting.len(),
         roster,
         suggestions,
         offers,

@@ -235,6 +235,26 @@ pub struct AgentRegistration {
     pub registered_at: String,
     pub last_seen_at: String,
     pub registration_expires_at: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "team::plan::read_wait"
+    )]
+    pub(crate) plan_wait: Option<team::plan::PlanWait>,
+}
+
+impl AgentRegistration {
+    // Managed processes remember the generation as well as the client-supplied
+    // session. A deliberate re-registration may reuse the same session ID.
+    fn check_instance(&self, expected: &Self) -> Result<()> {
+        if self.agent_id != expected.agent_id
+            || self.session_id != expected.session_id
+            || self.registration_id != expected.registration_id
+        {
+            return Err(StoreError::AgentSessionMismatch(expected.agent_id.clone()));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -662,9 +682,7 @@ impl RunnerScope {
                         .assignments
                         .get(&self.task)
                         .and_then(|v| v.last())
-                        .is_some_and(|w| {
-                            w.is_current(task, &self.agent, &a.session_id, self.attempt, &ts)
-                        })
+                        .is_some_and(|w| w.is_current(task, a, self.attempt, &ts))
             });
         if !current {
             return Err(StoreError::Workflow(
@@ -1977,6 +1995,7 @@ impl Store {
         let registration = AgentRegistration {
             agent_id: agent_id.to_string(),
             registration_id: Some(uuid::Uuid::new_v4().to_string()),
+            plan_wait: None,
             session_id: session_id
                 .filter(|_| existing.is_none())
                 .map(str::to_string)
@@ -2007,6 +2026,34 @@ impl Store {
         capabilities: Option<Vec<String>>,
         lease_ttl: Option<u64>,
     ) -> Result<AgentRegistration> {
+        self.heartbeat(project, agent_id, session_id, capabilities, lease_ttl, None)
+    }
+
+    pub(crate) fn runner_heartbeat(
+        &self,
+        project: &str,
+        worker: &AgentRegistration,
+        waiting: Option<&team::plan::PlanWait>,
+    ) -> Result<AgentRegistration> {
+        self.heartbeat(
+            project,
+            &worker.agent_id,
+            &worker.session_id,
+            None,
+            None,
+            Some((worker, waiting)),
+        )
+    }
+
+    fn heartbeat(
+        &self,
+        project: &str,
+        agent_id: &str,
+        session_id: &str,
+        capabilities: Option<Vec<String>>,
+        lease_ttl: Option<u64>,
+        runner: Option<(&AgentRegistration, Option<&team::plan::PlanWait>)>,
+    ) -> Result<AgentRegistration> {
         validate_agent(agent_id)?;
         validate_session_id(session_id)?;
         let capabilities = capabilities.map(normalize_capabilities).transpose()?;
@@ -2027,6 +2074,14 @@ impl Store {
             None => current_registration_ttl(&original),
         };
         let mut updated = original;
+        if let Some((worker, waiting)) = runner {
+            updated.check_instance(worker)?;
+            // Repair a hint dropped by a legacy writer using this normal
+            // heartbeat. Never restore a notice to a draining registration.
+            if updated.state == AgentState::Active {
+                updated.plan_wait = waiting.cloned();
+            }
+        }
         if let Some(capabilities) = capabilities {
             updated.capabilities = capabilities;
         }
@@ -2060,6 +2115,7 @@ impl Store {
         }
         let mut updated = original;
         updated.state = AgentState::Draining;
+        updated.plan_wait = None;
         data.agents[idx] = updated.clone();
         write_json_atomic(&dir, "agents.json", &data)?;
         Ok(updated)
@@ -2072,12 +2128,33 @@ impl Store {
         agent_id: &str,
         session_id: &str,
     ) -> Result<AgentRegistration> {
+        self.remove_registration(project, agent_id, session_id, None)
+    }
+
+    pub(crate) fn unregister_runner(
+        &self,
+        project: &str,
+        worker: &AgentRegistration,
+    ) -> Result<AgentRegistration> {
+        self.remove_registration(project, &worker.agent_id, &worker.session_id, Some(worker))
+    }
+
+    fn remove_registration(
+        &self,
+        project: &str,
+        agent_id: &str,
+        session_id: &str,
+        worker: Option<&AgentRegistration>,
+    ) -> Result<AgentRegistration> {
         validate_agent(agent_id)?;
         validate_session_id(session_id)?;
         let dir = self.project_dir(project)?;
         let _lock = acquire_lock(&dir)?;
         let mut data = self.load_agents(&dir, project)?;
         let idx = Self::agent_session_index(&data, agent_id, session_id)?;
+        if let Some(expected) = worker {
+            data.agents[idx].check_instance(expected)?;
+        }
         let removed = data.agents.remove(idx);
         write_json_atomic(&dir, "agents.json", &data)?;
         Ok(removed)
@@ -2086,7 +2163,14 @@ impl Store {
     /// Expired records remain visible for diagnostics; expiry is derived, never a registry write.
     pub fn agent_list(&self, project: &str) -> Result<Vec<AgentRegistration>> {
         let dir = self.project_dir(project)?;
-        Ok(self.load_agents(&dir, project)?.agents)
+        let mut agents = self.load_agents(&dir, project)?.agents;
+        let ts = now();
+        for reg in &mut agents {
+            if registration_expired(reg, &ts) {
+                reg.plan_wait = None;
+            }
+        }
+        Ok(agents)
     }
 
     fn load_tasks(&self, dir: &Path, project: &str) -> Result<TasksFile> {

@@ -1,4 +1,5 @@
-//! Process-local limits for runner pickup. No new stored state or client authority.
+//! Pickup limits stay process-local. The registry contains only the last
+//! observed wait, never the plan or additional claim authority.
 use super::*;
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
@@ -33,7 +34,7 @@ impl TaskPlan {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum PlanState {
     Idle,
@@ -47,11 +48,97 @@ pub(crate) enum PlanState {
     MaxTasks,
 }
 
+/// The task is one example from the last unsuccessful pickup. Its current
+/// blockers belong to the queue and may already have changed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PlanWait {
+    reason: PlanState,
+    task_id: u64,
+    since: String,
+}
+
+impl PlanWait {
+    pub(crate) fn matches(&self, reason: PlanState, task_id: u64) -> bool {
+        self.reason == reason && self.task_id == task_id
+    }
+}
+
+// This optional hint must not make an entire registry unreadable when a
+// newer runner uses a different representation or a new reason.
+pub(crate) fn read_wait<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<PlanWait>, D::Error> {
+    let value = Value::deserialize(d)?;
+    Ok(serde_json::from_value::<PlanWait>(value).ok().filter(|w| {
+        matches!(
+            w.reason,
+            PlanState::Busy | PlanState::Dependencies | PlanState::Idle
+        ) && w.task_id > 0
+    }))
+}
+
+impl AgentRegistration {
+    pub(super) fn current_plan_wait(&self, ts: &str) -> Option<&PlanWait> {
+        self.plan_wait
+            .as_ref()
+            .filter(|_| self.state == AgentState::Active && !registration_expired(self, ts))
+    }
+}
+
+impl Store {
+    // Advisory only. A transition is not a heartbeat and cannot revive an
+    // expired runner or update a re-registration that reused its session ID.
+    pub(crate) fn record_plan_wait(
+        &self,
+        project: &str,
+        worker: &AgentRegistration,
+        reason: PlanState,
+        task_id: u64,
+    ) -> Result<PlanWait> {
+        if task_id == 0
+            || !matches!(
+                reason,
+                PlanState::Busy | PlanState::Dependencies | PlanState::Idle
+            )
+        {
+            return Err(conflict("not a plan wait"));
+        }
+        let dir = self.project_dir(project)?;
+        let _lock = acquire_lock(&dir)?;
+        let mut agents = self.load_agents(&dir, project)?;
+        let index = Self::agent_session_index(&agents, &worker.agent_id, &worker.session_id)?;
+        let reg = &mut agents.agents[index];
+        let ts = now();
+        reg.check_instance(worker)?;
+        if registration_expired(reg, &ts) {
+            return Err(StoreError::AgentSessionExpired(worker.agent_id.clone()));
+        }
+        if reg.state != AgentState::Active {
+            return Err(StoreError::AgentSessionDraining(worker.agent_id.clone()));
+        }
+        if let Some(wait) = &reg.plan_wait
+            && wait.matches(reason, task_id)
+        {
+            return Ok(wait.clone());
+        }
+        let wait = PlanWait {
+            reason,
+            task_id,
+            since: ts,
+        };
+        reg.plan_wait = Some(wait.clone());
+        write_json_atomic(&dir, "agents.json", &agents)?;
+        Ok(wait)
+    }
+}
+
 pub(crate) struct PickupFilter<'a> {
     skipped: &'a HashSet<u64>,
     plan: Option<(&'a TaskPlan, Instant)>,
     reserved: HashSet<u64>,
+    registration: Option<&'a AgentRegistration>,
     pub state: PlanState,
+    pub waiting_on: Option<u64>,
 }
 
 impl<'a> PickupFilter<'a> {
@@ -60,8 +147,26 @@ impl<'a> PickupFilter<'a> {
             skipped,
             plan,
             reserved: HashSet::new(),
+            registration: None,
             state: PlanState::Idle,
+            waiting_on: None,
         }
+    }
+
+    pub(crate) fn for_runner(mut self, worker: &'a AgentRegistration) -> Self {
+        self.registration = Some(worker);
+        self
+    }
+
+    pub(super) fn runner_generation(&self) -> Option<&str> {
+        self.registration?.registration_id.as_deref()
+    }
+
+    pub(super) fn check_worker(&self, current: &AgentRegistration) -> Result<()> {
+        if let Some(expected) = self.registration {
+            current.check_instance(expected)?;
+        }
+        Ok(())
     }
 
     // An advisory read can only defer pickup. Both ordinary placement and
@@ -86,6 +191,7 @@ impl<'a> PickupFilter<'a> {
             // Report expiration, draining or removal via the normal path.
             return Ok(false);
         };
+        self.check_worker(reg)?;
         let mut preview = Self::new(self.skipped, self.plan);
         if preview.admit(&data, project)? {
             if data.tasks.iter().any(|t| {
@@ -99,6 +205,7 @@ impl<'a> PickupFilter<'a> {
             preview.describe_idle(&data, &ts);
         }
         self.state = preview.state;
+        self.waiting_on = preview.waiting_on;
         Ok(true)
     }
 
@@ -179,6 +286,7 @@ impl<'a> PickupFilter<'a> {
             if t.claimed_by.is_some() && !lease_expired(t, ts) {
                 if !self.already_processed(t) {
                     state = PlanState::Busy;
+                    self.waiting_on = Some(t.id);
                 }
             } else if has_runner_call(data, t.id)
                 || self.reserved.contains(&t.id)
@@ -199,8 +307,10 @@ impl<'a> PickupFilter<'a> {
                 }
                 if !blockers_done(&data.tasks, t) {
                     state = PlanState::Dependencies;
+                    self.waiting_on = Some(t.id);
                 } else if state == PlanState::Exhausted {
                     state = PlanState::Idle;
+                    self.waiting_on = Some(t.id);
                 }
             }
         }

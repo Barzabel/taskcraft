@@ -37,9 +37,10 @@ fn registered<'a>(
     a: &Assignment,
     ts: &str,
 ) -> Option<&'a AgentRegistration> {
-    agents.agents.iter().find(|reg| {
-        reg.agent_id == a.agent && reg.session_id == a.session && active_for(parent, reg, ts)
-    })
+    agents
+        .agents
+        .iter()
+        .find(|reg| a.belongs_to(reg) && active_for(parent, reg, ts))
 }
 
 fn ready(data: &TasksFile, parent: u64, agent: &str, child: &Task) -> bool {

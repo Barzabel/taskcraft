@@ -411,8 +411,21 @@ window.TaskCraftTeam = function ({
       text: 'По предложению ' + from.agent + ' · Задача #' + from.parent + ' · Попытка ' + from.attempt +
         (from.capability ? ' · ' + from.capability : '') }) : null;
   }
+  function planWait(a) {
+    const wait = a.plan_wait;
+    if (!wait) return null;
+    const link = () => taskLink(wait.task_id, '#' + wait.task_id, 'plan-wait-' + a.agent);
+    const reason = wait.reason === 'dependencies' ? ['У задачи ', link(), ' есть незакрытые зависимости'] :
+      wait.reason === 'busy' ? ['Задача ', link(), ' занята'] :
+      wait.reason === 'idle' ? 'Нет подходящих задач' : null;
+    return reason && h('div', { class: 'team-reason' },
+      'Ждёт по плану с ' + fmtDateTime(wait.since) + ' · ', reason);
+  }
   function person(a, claims) {
-    const next = a.next;
+    const free = !claims.length && a.state === 'active';
+    const wait = free && planWait(a);
+    // The general queue can suggest tasks outside the runner's plan.
+    const next = !wait && a.next;
     return h(
       'div',
       { class: 'find-entry' },
@@ -434,7 +447,7 @@ window.TaskCraftTeam = function ({
               t.session_binding === 'current' ? 'Сессия недоступна для задачи' : binding(t) }),
           own && t.wait_reason ? h('div', { class: 'team-issue', text: reasons[t.wait_reason] }) : null);
       }),
-      !claims.length && a.state === 'active' ? h('div', { class: 'team-reason', text: 'Нет захваченных задач' }) : null,
+      free ? wait || h('div', { class: 'team-reason', text: 'Нет захваченных задач' }) : null,
       next ? taskLink(next.id, next.action === 'task_comment_add'
         ? 'Помочь ' + next.recipient + ' в #' + next.id
         : next.offer ? 'Подзадача #' + next.id + ' от ' + next.offer.agent

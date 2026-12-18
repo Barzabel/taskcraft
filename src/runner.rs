@@ -9,7 +9,7 @@ pub(crate) use crate::store::team::plan::TaskPlan;
 use crate::store::team::plan::{PickupFilter, PlanState};
 use crate::store::team::reports::{ReportSource, RunOutcome, RunReport};
 use crate::store::{
-    Store, WorkType,
+    AgentRegistration, Store, WorkType,
     team::{Capture, Receipt, WorkAction},
     workspace::Binding,
 };
@@ -258,26 +258,30 @@ struct Heartbeat {
 }
 
 impl Heartbeat {
-    fn start(run: &Run<'_>, session_id: &str, task: &Receipt, interval: Duration) -> Self {
+    fn start(
+        run: &Run<'_>,
+        worker: &AgentRegistration,
+        task: &Receipt,
+        interval: Duration,
+    ) -> Self {
         let store = run.store.clone();
         let trace = run.trace.clone();
         let project = run.opts.project.clone();
-        let agent_id = run.opts.agent_id.clone();
-        let session_id = session_id.to_string();
+        let worker = worker.clone();
         let task_id = task.id;
         let attempt = task.attempt;
         let (stop, receiver) = mpsc::channel();
         let handle = std::thread::spawn(move || {
             while let Err(mpsc::RecvTimeoutError::Timeout) = receiver.recv_timeout(interval) {
-                let agent = store.agent_heartbeat(&project, &agent_id, &session_id, None, None);
-                let task = store.agent_work(
+                let agent = store.runner_heartbeat(&project, &worker, None);
+                let task = store.runner_work(
                     &project,
-                    &agent_id,
-                    &session_id,
+                    &worker,
                     WorkAction::Renew {
                         id: task_id,
                         attempt,
                     },
+                    Capture::Current,
                 );
                 trace.emit(
                     "heartbeat",
@@ -1335,7 +1339,7 @@ impl RunTotals {
 
 fn deliver_report(
     run: &Run<'_>,
-    session_id: &str,
+    registration: &AgentRegistration,
     task: &Receipt,
     result: &str,
     journal: Option<&mut Journal>,
@@ -1365,16 +1369,7 @@ fn deliver_report(
             result: result.to_owned(),
         }
     };
-    let write = |action, capture| {
-        store.work_excluding(
-            &opts.project,
-            &opts.agent_id,
-            session_id,
-            action,
-            &HashSet::new(),
-            capture,
-        )
-    };
+    let write = |action, capture| store.runner_work(&opts.project, registration, action, capture);
     let nonce = journal.as_ref().map(|j| j.call.nonce.as_str());
     if let Err(error) = write(
         action,
@@ -1422,7 +1417,7 @@ fn deliver_report(
 
 fn process_task(
     run: &Run<'_>,
-    session_id: &str,
+    registration: &AgentRegistration,
     task: &Receipt,
     totals: &mut RunTotals,
     interval: Duration,
@@ -1452,19 +1447,20 @@ fn process_task(
     // A fallback changes the model but keeps the assignment. Renew through
     // setup, usage recording and retries, then stop before closing the claim.
     anyhow::ensure!(!interval.is_zero(), "no time left to renew this assignment");
-    let mut heartbeat = Heartbeat::start(run, session_id, task, interval);
+    let session_id = registration.session_id.as_str();
+    let mut heartbeat = Heartbeat::start(run, registration, task, interval);
     let mut release = |reason| {
         heartbeat.stop();
         store
-            .agent_work(
+            .runner_work(
                 &opts.project,
-                &opts.agent_id,
-                session_id,
+                registration,
                 WorkAction::Release {
                     id: task_id,
                     attempt: task.attempt,
                     reason,
                 },
+                Capture::Current,
             )
             .map(|_| totals.released += 1)
     };
@@ -1499,7 +1495,7 @@ fn process_task(
                 );
                 if error.is::<crate::store::StoreError>() {
                     if opts.resume_attempt.is_none() {
-                        let _ = store.agent_deregister(&opts.project, &opts.agent_id, session_id);
+                        let _ = store.unregister_runner(&opts.project, registration);
                     }
                     return Err(error);
                 }
@@ -1624,7 +1620,7 @@ fn process_task(
                 );
                 let result = format_result(&report, model, &attempts);
                 heartbeat.stop();
-                deliver_report(run, session_id, task, &result, journal.as_mut())?;
+                deliver_report(run, registration, task, &result, journal.as_mut())?;
                 let (event, verb) = if opts.handoff_to.is_some() || opts.verify_output.is_some() {
                     totals.handed_off += 1;
                     ("task_handed_off", "handed off")
@@ -1751,7 +1747,12 @@ fn process_task(
     Ok(())
 }
 
-fn run_loop(run: &Run<'_>, session_id: &str, totals: &mut RunTotals) -> anyhow::Result<()> {
+fn run_loop(
+    run: &Run<'_>,
+    registration: &AgentRegistration,
+    totals: &mut RunTotals,
+) -> anyhow::Result<()> {
+    let session_id = registration.session_id.as_str();
     let Run {
         store, opts, trace, ..
     } = *run;
@@ -1766,7 +1767,7 @@ fn run_loop(run: &Run<'_>, session_id: &str, totals: &mut RunTotals) -> anyhow::
     let mut registered = Instant::now();
     loop {
         if registered.elapsed() >= Duration::from_secs(opts.registration_ttl) / 3 {
-            store.agent_heartbeat(&opts.project, &opts.agent_id, session_id, None, None)?;
+            store.runner_heartbeat(&opts.project, registration, waiting.as_ref())?;
             if plan.is_some() {
                 trace.emit("plan_heartbeat", serde_json::json!({}));
             }
@@ -1781,7 +1782,8 @@ fn run_loop(run: &Run<'_>, session_id: &str, totals: &mut RunTotals) -> anyhow::
             context_chars: Some(6000),
             max_handoffs: opts.max_handoffs,
         };
-        let mut filter = PickupFilter::new(&skipped, plan.map(|p| (p, start)));
+        let mut filter =
+            PickupFilter::new(&skipped, plan.map(|p| (p, start))).for_runner(registration);
         let Some(claimed) = store
             .work_filtered(
                 &opts.project,
@@ -1794,7 +1796,7 @@ fn run_loop(run: &Run<'_>, session_id: &str, totals: &mut RunTotals) -> anyhow::
             .inspect_err(|_| {
                 // No attempt was started. A rejected pickup (e.g. handoff
                 // limit) must not block a new run until registration expiry.
-                let _ = store.agent_deregister(&opts.project, &opts.agent_id, session_id);
+                let _ = store.unregister_runner(&opts.project, registration);
             })?
         else {
             if let Some(plan) = plan {
@@ -1806,10 +1808,24 @@ fn run_loop(run: &Run<'_>, session_id: &str, totals: &mut RunTotals) -> anyhow::
                     totals.plan_stop = Some(state);
                     break;
                 }
-                if waiting != Some(state) {
-                    eprintln!("plan waiting: {}", serde_json::json!(state));
-                    trace.emit("plan_wait", serde_json::json!({"reason":state}));
-                    waiting = Some(state);
+                let task_id = filter
+                    .waiting_on
+                    .ok_or_else(|| anyhow::anyhow!("plan wait has no task"))?;
+                if waiting
+                    .as_ref()
+                    .is_none_or(|wait| !wait.matches(state, task_id))
+                {
+                    waiting = Some(store.record_plan_wait(
+                        &opts.project,
+                        registration,
+                        state,
+                        task_id,
+                    )?);
+                    eprintln!("plan waiting: {} (#{task_id})", serde_json::json!(state));
+                    trace.emit(
+                        "plan_wait",
+                        serde_json::json!({"reason":state, "task_id":task_id}),
+                    );
                 }
                 let remaining =
                     Duration::from_secs(plan.deadline_secs).saturating_sub(start.elapsed());
@@ -1827,7 +1843,7 @@ fn run_loop(run: &Run<'_>, session_id: &str, totals: &mut RunTotals) -> anyhow::
             "task_taken",
             serde_json::json!({"task_id":claimed.id,"attempt":claimed.attempt}),
         );
-        process_task(run, session_id, &claimed, totals, opts.heartbeat_period())?;
+        process_task(run, registration, &claimed, totals, opts.heartbeat_period())?;
         if plan.is_some() && totals.reports_pending > 0 {
             totals.plan_stop = Some(PlanState::RecoveryRequired);
         }
@@ -2056,7 +2072,7 @@ fn run_registered(run: &Run<'_>, totals: &mut RunTotals) -> anyhow::Result<()> {
             &reg.registration_expires_at,
             task.lease_until.as_deref(),
         );
-        return process_task(run, &reg.session_id, &task, totals, interval);
+        return process_task(run, &reg, &task, totals, interval);
     }
     let registration = store.agent_register(
         &opts.project,
@@ -2071,13 +2087,11 @@ fn run_registered(run: &Run<'_>, totals: &mut RunTotals) -> anyhow::Result<()> {
         .inspect_err(|_| {
             // The new session has not taken work. A failed local write must not
             // strand its registration until expiry.
-            let _ = store.agent_deregister(&opts.project, &opts.agent_id, &registration.session_id);
+            let _ = store.unregister_runner(&opts.project, &registration);
         })?;
-    let session_id = registration.session_id;
-    let result = run_loop(run, &session_id, totals);
+    let result = run_loop(run, &registration, totals);
     if result.is_ok() {
-        let _ = store.agent_drain(&opts.project, &opts.agent_id, &session_id);
-        let _ = store.agent_deregister(&opts.project, &opts.agent_id, &session_id);
+        let _ = store.unregister_runner(&opts.project, &registration);
     }
     result
 }
@@ -2647,7 +2661,7 @@ print(json.dumps([{"type": "result", "subtype": "success", "is_error": False,
             .unwrap()
             .unwrap();
         // The expected checkout is no longer bound when the answer arrives.
-        let error = deliver_report(&run, worker, &claimed, "unique draft", None).unwrap_err();
+        let error = deliver_report(&run, &reg, &claimed, "unique draft", None).unwrap_err();
         assert!(error.to_string().contains("clean checkout"));
         let task = store.task_get("p", id).unwrap().task;
         assert_eq!(task.status, Status::InProgress);
@@ -2658,7 +2672,7 @@ print(json.dumps([{"type": "result", "subtype": "success", "is_error": False,
         assert!(resumed.context.unwrap().text.contains("unique draft"));
         let bytes = || std::fs::read(dir.path().join("p/tasks.json")).unwrap();
         let before = bytes();
-        assert!(deliver_report(&run, worker, &claimed, "stale draft", None).is_err());
+        assert!(deliver_report(&run, &reg, &claimed, "stale draft", None).is_err());
         assert_eq!(bytes(), before);
         let log = trace_text(dir.path());
         assert_eq!(log.matches("report_checkpointed").count(), 1);
