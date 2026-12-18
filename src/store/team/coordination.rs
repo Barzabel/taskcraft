@@ -243,11 +243,19 @@ fn capacity<'a>(data: &'a TasksFile, agents: &'a AgentsFile, ts: &str) -> Capaci
         .collect();
     for task in &data.tasks {
         if task.status != Status::Deleted
-            && !lease_expired(task, ts)
             && let Some(agent) = task.claimed_by.as_deref()
         {
-            let registered = sessions.get(agent).copied();
             let original = presence::claim_session(data, task);
+            if lease_expired(task, ts) {
+                // An expired lease conveys no rights, but the corresponding
+                // runner can still be inside a model call. Reserve only its
+                // original session's capacity, including any aliases.
+                if has_runner_call(data, task.id) {
+                    busy.extend(original);
+                }
+                continue;
+            }
+            let registered = sessions.get(agent).copied();
             // Keep both sessions out of advice until lease expiry, but never
             // attribute the previous session's claim to its replacement.
             busy.extend(original);

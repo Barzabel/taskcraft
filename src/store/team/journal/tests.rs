@@ -244,6 +244,88 @@ fn invalid_project_marker_cannot_hide_an_independent_answer_or_print_arbitrary_i
 }
 
 #[test]
+fn a_guarded_call_keeps_its_own_session_busy_until_recovery_even_after_expiry() {
+    let (_tmp, s, mut slot) = setup(None);
+    slot.started().unwrap();
+    fs::write(slot.adapter_path(), DONE).unwrap();
+    expire(&s);
+    s.task_create_with_work_type(
+        "p",
+        "other",
+        "",
+        Some("pending"),
+        None,
+        None,
+        None,
+        Some("development"),
+    )
+    .unwrap();
+    for (name, session) in [("alias", "private-session"), ("peer", "free-session")] {
+        s.agent_register(
+            "p",
+            name,
+            Some(session),
+            vec!["developer".into()],
+            vec![],
+            None,
+        )
+        .unwrap();
+    }
+    let take = || serde_json::from_value(json!({"operation":"take","balanced":true})).unwrap();
+    for name in ["dev", "alias"] {
+        assert!(
+            s.agent_work("p", name, "private-session", take())
+                .unwrap()
+                .is_none()
+        );
+    }
+    let team = s.team_status("p", None).unwrap();
+    assert_eq!(team["queue"][1]["suggested_agent"], "peer");
+    let sync = s.agent_sync_local("p", "dev", None).unwrap();
+    assert!(sync["held"].as_array().unwrap().is_empty());
+    assert_eq!(sync["counts"]["busy"], 1);
+    assert_eq!(sync["attention"][0]["runner_call"]["event_id"], "runner-1");
+    s.agent_deregister("p", "dev", "private-session").unwrap();
+    s.agent_register(
+        "p",
+        "dev",
+        Some("replacement"),
+        vec!["developer".into()],
+        vec![],
+        None,
+    )
+    .unwrap();
+    let other = s
+        .agent_work("p", "dev", "replacement", take())
+        .unwrap()
+        .unwrap();
+    assert_eq!(other.id, 2);
+    let release =
+        json!({"operation":"release", "id":2, "attempt":other.attempt, "reason":"reassign"});
+    s.agent_work(
+        "p",
+        "dev",
+        "replacement",
+        serde_json::from_value(release).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        s.agent_work("p", "alias", "private-session", take())
+            .unwrap()
+            .is_none()
+    );
+    drop(slot);
+    assert_eq!(state(&s), "pending");
+    assert_eq!(
+        s.agent_work("p", "alias", "private-session", take())
+            .unwrap()
+            .unwrap()
+            .id,
+        2
+    );
+}
+
+#[test]
 fn a_live_lock_outlasts_the_lease_and_reservation_is_not_a_launch() {
     let (_tmp, s, slot) = setup(Some(100));
     expire(&s);
