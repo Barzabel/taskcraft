@@ -30,10 +30,11 @@ import tempfile
 import threading
 from pathlib import Path
 
+from probe_mcp import EXPECTED_TOOLS
+
 DEFAULT_EXE = str(
     Path(__file__).resolve().parent.parent / "target" / "release" / "taskcraft-cli.exe"
 )
-EXPECTED_TOOLS = 32
 WEEKLY = {"interval_days": 7, "anchor": "completion"}
 
 results: list[tuple[bool, str]] = []
@@ -407,8 +408,8 @@ def main() -> int:
         store.notify("notifications/initialized")
         tools = store.request("tools/list").get("tools", [])
         check(
-            f"tools/list: {EXPECTED_TOOLS} tools (#80 adds none; #85 added task_review)",
-            len(tools) == EXPECTED_TOOLS,
+            f"tools/list: {len(EXPECTED_TOOLS)} tools",
+            len(tools) == len(EXPECTED_TOOLS) and {t["name"] for t in tools} == EXPECTED_TOOLS,
             str(sorted(t["name"] for t in tools)),
         )
         task = store.call_tool("task_get", {"project": "probe", "id": 1})

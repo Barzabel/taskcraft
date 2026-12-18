@@ -4,7 +4,7 @@ pick up tasks via task_wait, claim, comment, set result, complete. No live data 
 
 Since #66 it also covers the two robustness scenarios of the runner:
 DB-1 claim race (2 agents, 1 task, loser survives and keeps working) and
-DB-2 quiet bus (client request timeout is "no work", the agent stays alive), plus DB-3 tools=32."""
+DB-2 quiet bus (client request timeout is "no work", the agent stays alive), plus DB-3 tool discovery."""
 
 import argparse
 import hashlib
@@ -19,6 +19,7 @@ import time
 from pathlib import Path
 
 from probe_coordination import connected
+from probe_mcp import EXPECTED_TOOLS
 
 DEFAULT_EXE = str(Path(__file__).resolve().parent.parent / "target" / "release" / "taskcraft-cli.exe")
 AGENT_SCRIPT = str(Path(__file__).resolve().parent.parent / "tasks" / "bus_agent.py")
@@ -152,7 +153,7 @@ def scenario_claim_race(exe: str, script: str, data_dir: str, project: str, obse
         check(f"race: {agent_id} вышел штатно (rc 0)", rc == 0, stderr[-400:])
         check(f"race: {agent_id} без traceback", "Traceback" not in stderr, stderr[-400:])
         check(f"race: {agent_id} видит все инструменты",
-              "Tools OK: 32 tools" in stderr and "tools mismatch" not in stderr, stderr[:400])
+              f"Tools OK: {len(EXPECTED_TOOLS)} tools" in stderr and "tools mismatch" not in stderr, stderr[:400])
     losses = sum(stderr.count("lost claim race") for _, _, stderr in outs.values())
     check("race: гонка claim реально произошла (проигравший не упал)", losses >= 1, f"losses={losses}")
     log(f"[race] observed claim-race losses: {losses}")

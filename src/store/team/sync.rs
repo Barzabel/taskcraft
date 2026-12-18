@@ -59,7 +59,7 @@ impl Store {
             &agents,
             agent,
             &inbox::comment_files(&dir)?,
-            limit,
+            (limit, None),
         );
         let unavailable = inbox.unavailable.len();
         inbox.unavailable.truncate(limit);
@@ -212,6 +212,10 @@ impl Store {
             }
         }
         let truncated = nested_cut
+            || inbox
+                .requests
+                .as_ref()
+                .is_some_and(|r| r.next_after.is_some())
             || [
                 held_count,
                 attention_count,

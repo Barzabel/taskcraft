@@ -467,7 +467,6 @@ fn header_value<'a>(req: &'a Request, name: &str) -> Option<&'a str> {
 /// Origin if present (403), then Host (403). Rejections never touch the store.
 /// The allowlist is derived from the port the request arrived on (#59/DEF-10).
 fn write_security(req: &Request) -> Option<Vec<u8>> {
-    let port = req.server_port;
     let media = header_value(req, "content-type")
         .unwrap_or("")
         .split(';')
@@ -478,6 +477,11 @@ fn write_security(req: &Request) -> Option<Vec<u8>> {
     if media != "application/json" {
         return Some(json_response(415, &error_body(ERR_MEDIA_TYPE)));
     }
+    local_origin_error(req)
+}
+
+fn local_origin_error(req: &Request) -> Option<Vec<u8>> {
+    let port = req.server_port;
     if let Some(origin) = header_value(req, "origin")
         && origin != format!("http://127.0.0.1:{port}")
         && origin != format!("http://localhost:{port}")
@@ -749,6 +753,7 @@ fn handle_comment_post(req: &Request, store: &Store, id: u64) -> Vec<u8> {
             recipient: payload.recipient,
             client_message_id: payload.client_message_id,
             max_reply_depth: payload.max_reply_depth,
+            ..Default::default()
         },
     ) {
         Ok(c) => json_response(201, &serde_json::to_vec(&c).expect("serialize comment")),
@@ -1019,6 +1024,11 @@ fn route(req: &Request, store: &Store) -> Vec<u8> {
             _ => process_json(store.team_view(&project, id, brief_chars)),
         };
     }
+    // The packet may consult a locally bound Git revision. Keep that read
+    // on the same loopback allowlist as the board's JSON actions.
+    if req.path == "/api/review-packet" {
+        return local_origin_error(req).unwrap_or_else(|| knowledge_response(req, store));
+    }
     if matches!(
         req.path.as_str(),
         "/api/search" | "/api/context" | "/api/sources" | "/api/source-preview" | "/api/conflicts"
@@ -1131,11 +1141,18 @@ fn knowledge_response(req: &Request, store: &Store) -> Vec<u8> {
     process_json((|| {
         if matches!(
             req.path.as_str(),
-            "/api/context" | "/api/sources" | "/api/source-preview" | "/api/conflicts"
+            "/api/context"
+                | "/api/sources"
+                | "/api/source-preview"
+                | "/api/conflicts"
+                | "/api/review-packet"
         ) {
             let id = param("id")
                 .and_then(|n| n.parse().ok())
                 .ok_or_else(|| StoreError::InvalidQuery("invalid id".into()))?;
+            if req.path == "/api/review-packet" {
+                return Ok(serde_json::json!(store.review_packet(&project, id, None)?));
+            }
             if req.path == "/api/sources" {
                 return Ok(serde_json::json!(store.task_sources(
                     &project,
@@ -1277,6 +1294,56 @@ mod tests {
             .to_string();
         let value = serde_json::from_str(&body).unwrap_or(serde_json::Value::Null);
         (status, text, value)
+    }
+
+    #[test]
+    fn review_packet_is_a_local_read_and_agent_exchanges_cannot_be_posted() {
+        let (dir, store) = write_store();
+        store
+            .task_create("p", "Metrics", "Budget", None, None, None, None)
+            .unwrap();
+        let path = dir.path().join("p/tasks.json");
+        let before = std::fs::read(&path).unwrap();
+        let url = "/api/review-packet";
+        let query = "project=p&id=1";
+        let get = |q, headers| {
+            let mut request = write_req(url, q, headers, &[]);
+            request.method = "GET".into();
+            resp_parts(&route(&request, &store))
+        };
+        let local = &[("host", "127.0.0.1:7878")][..];
+        let (status, _, packet) = get(query, local);
+        assert_eq!(status, 200);
+        assert_eq!(packet["trusted"], false);
+        assert_eq!(
+            packet,
+            serde_json::json!(store.review_packet("p", 1, None).unwrap())
+        );
+        assert_eq!(get("id=1", local).0, 400);
+        assert_eq!(get("project=p&id=bad", local).0, 400);
+        assert_eq!(get("project=p&id=2", local).0, 404);
+        assert_eq!(get(query, &[("host", "outside.example")]).0, 403);
+        assert_eq!(
+            get(query, &[local[0], ("origin", "http://outside.example")]).0,
+            403
+        );
+        assert_eq!(resp_parts(&route(&req("POST", url, query), &store)).0, 405);
+        for action in ["request", "answer", "withdraw"] {
+            let body = serde_json::json!({
+                "author":"alex", "role":"developer", "recipient":"den", "text":"hello",
+                "client_message_id":"id-1", "exchange":action
+            });
+            let request = post_json("/api/tasks/1/comments", "project=p", body);
+            let (status, _, error) = resp_parts(&route(&request, &store));
+            assert_eq!(status, 400);
+            assert!(
+                error["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("unknown field `exchange`")
+            );
+        }
+        assert_eq!(std::fs::read(path).unwrap(), before);
     }
 
     #[test]

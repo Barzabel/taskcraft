@@ -29,6 +29,8 @@ pub struct Attempt {
     pub report: Option<Report>,
     #[serde(default)]
     pub captured_by_cli: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) check_duration_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub from_team: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -206,6 +208,7 @@ impl Workflow {
             revision: self.candidate.as_ref().map(|c| c.revision.clone()),
             report: None,
             captured_by_cli: false,
+            check_duration_ms: None,
             from_team: false,
             evidence: None,
             usage: vec![],
@@ -231,9 +234,15 @@ fn queue(task: &mut Task, stage: WorkType) {
 #[derive(Debug)]
 pub struct LocalCheck {
     start: Option<(PathBuf, workspace::Snapshot)>,
+    duration_ms: Option<u64>,
 }
 
 impl LocalCheck {
+    pub fn timed(mut self, elapsed: std::time::Duration) -> Self {
+        self.duration_ms = elapsed.as_millis().try_into().ok();
+        self
+    }
+
     pub fn root(&self) -> Option<&Path> {
         self.start.as_ref().map(|(root, _)| root.as_path())
     }
@@ -330,7 +339,10 @@ impl Store {
             .as_ref()
             .expect("checked above")
             .check_checkout(start.as_ref().map(|(_, snapshot)| snapshot))?;
-        Ok(LocalCheck { start })
+        Ok(LocalCheck {
+            start,
+            duration_ms: None,
+        })
     }
 
     pub fn task_workflow(
@@ -460,9 +472,11 @@ impl Store {
                             .last()
                             .is_some_and(|p| p.trim() == note.trim())
                         {
-                            attempt
-                                .progress
-                                .checkpoint(attempt.checkpoints.len() + 1, attempt.usage.len());
+                            attempt.progress.checkpoint(
+                                attempt.checkpoints.len() + 1,
+                                attempt.usage.len(),
+                                &ts,
+                            );
                         }
                         if attempt.checkpoints.last() != Some(&note) {
                             attempt.checkpoints.push(note);
@@ -530,6 +544,7 @@ impl Store {
                         let passed =
                             report.exit_code == 0 && report.observed.trim() == flow.expected.trim();
                         attempt.captured_by_cli = local_check.is_some();
+                        attempt.check_duration_ms = local_check.and_then(|check| check.duration_ms);
                         attempt.evidence = snapshot;
                         attempt.report = Some(report);
                         flow.close(
@@ -597,11 +612,15 @@ mod tests {
         };
         let initial = (PathBuf::from("initial"), snapshot.clone());
         let other = (PathBuf::from("other"), snapshot);
-        let unbound = LocalCheck { start: None };
+        let unbound = LocalCheck {
+            start: None,
+            duration_ms: None,
+        };
         assert!(unbound.unchanged(None));
         assert!(!unbound.unchanged(Some(&initial)));
         let check = LocalCheck {
             start: Some(initial.clone()),
+            duration_ms: None,
         };
         assert!(check.unchanged(Some(&initial)));
         assert!(!check.unchanged(None));

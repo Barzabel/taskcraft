@@ -11,11 +11,25 @@ mod tests;
 pub(in crate::store) struct Boundary {
     notes: usize,
     calls: Option<usize>,
+    // Unlike the advisory counters these facts survive a wait/resume cycle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) last_checkpoint: Option<CheckpointMark>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) last_call_recorded_at: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(super) struct CheckpointMark {
+    note_number: usize,
+    at: String,
 }
 
 impl Boundary {
     pub(in crate::store) fn is_empty(&self) -> bool {
-        self.notes == 0 && self.calls.is_none()
+        self.notes == 0
+            && self.calls.is_none()
+            && self.last_checkpoint.is_none()
+            && self.last_call_recorded_at.is_none()
     }
 
     pub(in crate::store) fn reset(&mut self, notes: usize, calls: usize) {
@@ -23,12 +37,17 @@ impl Boundary {
         self.calls = Some(calls);
     }
 
-    pub(in crate::store) fn checkpoint(&mut self, notes: usize, calls: usize) {
+    pub(in crate::store) fn checkpoint(&mut self, notes: usize, calls: usize, ts: &str) {
+        self.last_checkpoint = Some(CheckpointMark {
+            note_number: notes,
+            at: ts.into(),
+        });
         // Include the first note of the new run, but none of the earlier calls.
         self.reset(notes.saturating_sub(1), calls);
     }
 
-    pub(super) fn before_call(&mut self, has_notes: bool, calls: usize) {
+    pub(super) fn before_call(&mut self, has_notes: bool, calls: usize, ts: &str) {
+        self.last_call_recorded_at = Some(ts.into());
         // Legacy notes and usage arrays have no relative order. Only count
         // calls seen after loading them, leaving replayed receipts untouched.
         if has_notes && self.calls.is_none() {

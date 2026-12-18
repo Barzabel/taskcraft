@@ -308,6 +308,7 @@ textarea.input { height: auto; min-height: 96px; padding: 8px 12px; line-height:
 .comment-quote { display: block; max-width: 100%; text-align: left; font-size: 13px; color: var(--text-2); overflow-wrap: anywhere; border-left: 2px solid var(--border-hover); padding: 4px 10px; margin: 4px 0; }
 button.comment-quote:hover { color: var(--accent); }
 .comment-meta { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px; margin-bottom: 4px; }
+.comment .request-open { color: var(--warn); }
 .comment-role { flex: none; padding: 2px 6px; border-radius: var(--radius-chip); background: var(--bg); font-family: var(--mono); font-size: 12px; font-weight: 400; color: var(--text-2); }
 .comment-author { font-family: var(--mono); font-size: 12px; color: var(--text-3); overflow-wrap: anywhere; }
 .comment-time { font-family: var(--mono); font-size: 12px; color: var(--text-3); font-variant-numeric: tabular-nums; }
@@ -562,8 +563,9 @@ textarea.input.comment-input { min-height: 72px; }
 .report-preview code span { white-space:nowrap; }
 .team-record:has(.team-history[open]) .team-latest { display:none; }
 .team-history { margin-top:8px; }
-.team-conflicts { font-size:13px; margin-bottom:16px; overflow-wrap:anywhere; }
-.team-history summary,.team-conflicts summary { cursor:pointer; color:var(--accent); width:fit-content; }
+.team-reports { display:flex; flex-wrap:wrap; gap:8px 16px; font-size:13px; margin-bottom:16px; overflow-wrap:anywhere; }
+.team-reports details[open] { width:100%; }
+.team-history summary,.team-reports summary { cursor:pointer; color:var(--accent); width:fit-content; }
 .team-attempt { border-left:2px solid var(--border); padding-left:12px; margin-top:14px; }
 .team-attempt:first-child { border-color:var(--accent); }
 .team-entry { white-space:pre-wrap; margin-top:8px; }
@@ -2160,7 +2162,7 @@ textarea.input.comment-input { min-height: 72px; }
       h('h3', { class: 'drawer-subject', text: t.subject }),
       knowledge.tools(t),
       team.history(t),
-      team.conflicts(t),
+      team.reports(t),
       team.publish(t),
       field('Исполнитель', t.owner ? h('span', { text: t.owner }) : h('span', { class: 'chip-none', text: 'не назначен' })),
       t.workflow ? null : statusField(t),
@@ -2294,6 +2296,9 @@ textarea.input.comment-input { min-height: 72px; }
       reply.replaceChildren();
       if (c) reply.append(h('div', { class: 'comment-quote', text: 'Ответ на ' + quote(c) }),
         action('Отменить ответ', () => choose(null)));
+      if (c?.exchange === 'request') {
+        reply.append(h('span', { class: 'hit-origin', text: 'Комментарий с доски не закрывает запрос.' }));
+      }
       input.focus();
     }
     function append(c) {
@@ -2310,7 +2315,18 @@ textarea.input.comment-input { min-height: 72px; }
         setTimeout(() => { link.textContent = '№' + c.id; }, 1800);
       }, 'Скопировать ссылку на комментарий №' + c.id);
       link.title = link.getAttribute('aria-label');
-      const original = entries.get(c.reply_to)?.comment;
+      const parentEntry = entries.get(c.reply_to);
+      const original = parentEntry?.comment;
+      const request = c.exchange === 'request'
+        ? h('span', { class: 'hit-origin request-open', text: 'Запрос ожидает ответа' }) : null;
+      if (parentEntry?.request?.classList.contains('request-open')) {
+        const answered = c.exchange === 'answer' && c.author === original.recipient && c.recipient === original.author;
+        const withdrawn = c.exchange === 'withdraw' && c.author === original.author && c.recipient === original.recipient;
+        if (answered || withdrawn) {
+          parentEntry.request.classList.remove('request-open');
+          parentEntry.request.textContent = (answered ? 'Получен ответ' : 'Запрос снят') + ' · №' + c.id;
+        }
+      }
       const citation = original ? action(quote(original), () => jump(original.id)) : null;
       if (citation) citation.className = 'comment-quote';
       const node = h('div', { class: 'comment', 'data-comment': c.id },
@@ -2326,9 +2342,10 @@ textarea.input.comment-input { min-height: 72px; }
               setTimeout(() => { button.textContent = 'Закрепить'; }, 3000);
             });
           }, 'Закрепить комментарий №' + c.id + ' в другой задаче')),
+        request,
         citation || (c.reply_to ? h('span', { class: 'comment-quote', text: 'Комментарий №' + c.reply_to + ' недоступен' }) : null),
         h('p', { class: 'comment-text', text: c.text }));
-      entries.set(c.id, { comment: c, node });
+      entries.set(c.id, { comment: c, node, request });
       list.append(node);
       if (!first) {
         node.classList.add('is-changed');
@@ -2683,7 +2700,7 @@ textarea.input.comment-input { min-height: 72px; }
       h('h3', { class: 'drawer-subject', text: t.subject }),
       knowledge.tools(t),
       team.history(t),
-      team.conflicts(t),
+      team.reports(t),
       team.publish(t),
       t.activity?.managed && !t.owner ? null : field(t.activity?.latest?.delegation || t.activity?.offer ? 'Владелец' : 'Исполнитель',
         t.owner ? h('span', { text: t.owner }) : h('span', { class: 'chip-none', text: 'не назначен' })),
@@ -2798,17 +2815,18 @@ textarea.input.comment-input { min-height: 72px; }
         pendingTransferForStatus = null;
       }
     }
-    const historyOpen = el.drawerBody.querySelector('.team-history[open]')?.dataset.task === String(id);
-    const conflictsOpen = el.drawerBody.querySelector('.team-conflicts[open]')?.dataset.task === String(id);
+    const sections = ['.team-history', '.team-conflicts', '.team-review-packet'];
+    const expanded = sections.filter(selector =>
+      el.drawerBody.querySelector(selector + '[open]')?.dataset.task === String(id));
     const draft = $('comment-input-' + id);
     const writing = draft && document.activeElement === draft;
-    const historyFocused = document.activeElement?.matches('.team-history summary');
-    const conflictsFocused = document.activeElement?.matches('.team-conflicts summary');
+    const focused = sections.find(selector => document.activeElement?.matches(selector + ' summary'));
     renderDrawer(state.byId.get(id));
-    const history = el.drawerBody.querySelector('.team-history');
-    if (history && historyOpen) history.open = true;
-    const conflicts = el.drawerBody.querySelector('.team-conflicts');
-    if (conflicts && conflictsOpen) conflicts.open = true;
+    for (const selector of expanded) {
+      const section = el.drawerBody.querySelector(selector);
+      if (section) section.open = true;
+    }
+    const summary = focused && el.drawerBody.querySelector(focused + ' summary');
     const currentInput = $('comment-input-' + id);
     if (draft && currentInput && draft.value) {
       currentInput.value = draft.value;
@@ -2817,8 +2835,7 @@ textarea.input.comment-input { min-height: 72px; }
     }
     markOpen(id);
     if (writing && currentInput) currentInput.focus({ preventScroll:true });
-    else if (historyFocused && history) history.querySelector('summary').focus({ preventScroll:true });
-    else if (conflictsFocused && conflicts) conflicts.querySelector('summary').focus({ preventScroll:true });
+    else if (summary) summary.focus({ preventScroll:true });
     else if (focusInBody) el.drawerClose.focus();
   }
 

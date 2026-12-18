@@ -35,9 +35,10 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+from probe_mcp import EXPECTED_TOOLS
+
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_EXE = str(ROOT / "target" / "release" / "taskcraft-cli.exe")
-EXPECTED_TOOLS = 32
 REVIEW_ERROR = "task #1 must be in review (current status: in_progress)"
 REQUEST_ERROR = "task #1 must be in progress (current status: pending)"
 
@@ -352,8 +353,8 @@ def main() -> int:
         tools = mcp.request("tools/list").get("tools", [])
         names = {t["name"] for t in tools}
         check(
-            f"tools/list: {EXPECTED_TOOLS} tools incl. task_review",
-            len(tools) == EXPECTED_TOOLS and "task_review" in names,
+            f"tools/list: {len(EXPECTED_TOOLS)} tools incl. task_review",
+            len(tools) == len(EXPECTED_TOOLS) and names == EXPECTED_TOOLS,
             str(sorted(names)),
         )
         mcp_task = create_task(args.exe, data_dir, "probe", "mcp review", "--status", "in_progress")

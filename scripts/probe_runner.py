@@ -42,8 +42,10 @@ def probe_scope(exe, data, admin):
         "project_get": P, "task_list": P, "task_get": dict(P, id=2),
         "task_search": dict(P, query="Implement"), "team_status": P, "journal_read": P,
         "task_context": card, "task_comments_read": card, "task_conflicts": card,
+        "task_review_packet": card,
     }
-    post = dict(card, author="dev", role="developer", recipient="qa", text="Ready", client_message_id="dev-1")
+    post = dict(card, author="dev", role="developer", recipient="qa", text="Ready",
+                client_message_id="dev-1", exchange="request")
     full = admin.request("tools/list", {})["tools"]
     assert {t["name"] for t in full} == EXPECTED_TOOLS
     with connected(exe, data, mcp_args=scope) as dev:
@@ -59,6 +61,7 @@ def probe_scope(exe, data, admin):
         denied(dev, "agent_work", work("dev", "finish", id=1, attempt=attempt, result="invalid"))
         for change in [dict(id=2), dict(author="qa"), dict(role="manager"), dict(project="other")]:
             denied(dev, "task_comment_add", dict(post, **change))
+        denied(dev, "task_comment_add", dict(post, session="s-dev"))
         first = dev.call_tool("task_comment_add", post)
         assert first["id"] == 1
 
@@ -72,7 +75,8 @@ def probe_scope(exe, data, admin):
         denied(restarted, "task_comment_add", post)
         denied(restarted, "task_comment_add", dict(post, client_message_id="dev-2"))
         with connected(exe, data, mcp_args=profile(1, "qa", "tester", review["attempt"])) as qa:
-            reply = dict(card, author="qa", role="tester", text="Checked", reply_to=1, recipient="dev")
+            reply = dict(card, author="qa", role="tester", text="Checked", reply_to=1, recipient="dev",
+                         exchange="answer", client_message_id="qa-1")
             qa.call_tool("task_comment_add", reply)
             admin.call_tool("agent_work", work("qa", "finish", id=1, attempt=review["attempt"], result="OK"))
             denied(qa, "task_comment_add", reply)
@@ -81,6 +85,7 @@ def probe_scope(exe, data, admin):
     assert not admin.call_tool("task_comments_read", dict(project="other", id=1))["comments"]
     inbox = admin.call_tool("agent_inbox", worker("dev"))
     assert inbox["unread"] == 1 and inbox["items"][0]["reply_to"] == first["id"]
+    assert inbox["items"][0]["exchange"] == "answer" and "requests" not in inbox
     def payload_size(tools):
         return len(json.dumps(tools, ensure_ascii=False, separators=(",", ":")).encode("utf8"))
 

@@ -428,6 +428,8 @@ mod tests {
                 id: 1,
                 attempt: 1,
                 note: "Проверили лимиты".into(),
+                client_checkpoint_id: None,
+                details: Default::default(),
             },
         )
         .unwrap();

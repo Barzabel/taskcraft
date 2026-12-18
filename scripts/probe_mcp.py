@@ -43,6 +43,7 @@ EXPECTED_TOOLS = {
     "team_status",
     "task_search",
     "task_context",
+    "task_review_packet",
     "task_conflicts",
     "task_sources",
     "task_workflow",

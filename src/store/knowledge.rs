@@ -472,7 +472,7 @@ impl Store {
             }
         }
         data.work.evidence(t.id, &mut add);
-        team::evidence(&data.work.assignments, t.id, &mut add);
+        team::evidence(&data.work.assignments, t.id, compact, &mut add);
         if let Some(flow) = &t.workflow {
             if compact && let Some(candidate) = &flow.candidate {
                 add(
@@ -1039,6 +1039,18 @@ fn brief_card(
     let mut clipped = false;
     let reviewing =
         task.work_type == WorkType::Testing && task.workflow.is_some() && focus.is_default();
+    // Keep one recovery step visible even after a handoff or a long history of notes.
+    // Searches and focused contexts use the complete progress history instead.
+    if focus.is_default()
+        && !reviewing
+        && let Some(body) = team::latest_checkpoint(&data.work.assignments, id)
+    {
+        fragments.push(Fragment {
+            order: 0,
+            title: "Контрольная точка · данные автора без проверки".into(),
+            body,
+        });
+    }
     let result_in_handoff = focus.is_default()
         && fields
             .iter()

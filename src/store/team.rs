@@ -7,18 +7,21 @@ use std::collections::{BTreeMap, HashSet};
 
 mod brief;
 pub(crate) mod budget;
+mod checkpoint;
 mod coordination;
 #[cfg(test)]
 mod fence_tests;
 mod inbox;
 pub(crate) mod journal;
 pub(in crate::store) mod offers;
+pub(crate) mod plan;
 mod presence;
 pub(in crate::store) mod progress;
 pub(crate) mod reports;
 mod resume;
 mod stats;
 mod sync;
+pub(super) use checkpoint::latest_checkpoint;
 pub use coordination::Intent;
 pub use inbox::{Ack, InboxRequest};
 pub use stats::Usage;
@@ -122,7 +125,7 @@ pub enum WorkAction {
         #[arg(long)]
         max_handoffs: Option<usize>,
     },
-    /// Save a durable progress note and renew the task lease.
+    /// Save a note, optionally with recovery details, and renew the task lease.
     Checkpoint {
         #[arg(long)]
         id: u64,
@@ -130,6 +133,12 @@ pub enum WorkAction {
         attempt: u64,
         #[arg(long)]
         note: String,
+        /// Unique within this attempt. Retry the same payload without writing twice.
+        #[arg(long)]
+        client_checkpoint_id: Option<String>,
+        #[command(flatten)]
+        #[serde(flatten)]
+        details: checkpoint::Details,
     },
     /// Renew the current attempt's task lease (registration heartbeat is separate).
     Renew {
@@ -191,6 +200,8 @@ pub(super) struct Assignment {
     started_at: String,
     ttl: u64,
     pub(super) notes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    checkpoints: Vec<checkpoint::Entry>,
     pub(super) outcome: Option<String>,
     ended_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -276,6 +287,9 @@ impl Assignment {
         }
         if with_notes {
             view["notes"] = json!(self.notes);
+            if !self.checkpoints.is_empty() {
+                view["checkpoints"] = json!(self.checkpoints);
+            }
             if let Some(plan) = &self.intent {
                 view["intent"] = json!(plan);
             }
@@ -488,6 +502,7 @@ pub(super) fn expire(history: &mut History, id: u64, ts: &str) -> Result<()> {
 pub(super) fn evidence(
     history: &History,
     id: u64,
+    compact: bool,
     mut add: impl FnMut(&'static str, String, String),
 ) {
     if let Some(items) = history.get(&id) {
@@ -505,6 +520,15 @@ pub(super) fn evidence(
                     format!("{name} · восстановленный черновик · {manager}"),
                     text,
                 );
+            }
+            if !compact {
+                for entry in a.checkpoints.iter().rev().filter(|e| e.structured()) {
+                    add(
+                        "progress",
+                        format!("{name} · контрольная точка"),
+                        entry.summary(a),
+                    );
+                }
             }
             for (i, note) in a.notes.iter().rev().enumerate() {
                 let (source, kind) = match (i, a.outcome.as_deref()) {
@@ -739,6 +763,25 @@ impl Store {
         skip: &HashSet<u64>,
         capture: Capture<'_>,
     ) -> Result<Option<Receipt>> {
+        self.work_filtered(
+            project,
+            agent,
+            session,
+            action,
+            &mut plan::PickupFilter::new(skip, None),
+            capture,
+        )
+    }
+
+    pub(crate) fn work_filtered(
+        &self,
+        project: &str,
+        agent: &str,
+        session: &str,
+        action: WorkAction,
+        filter: &mut plan::PickupFilter<'_>,
+        capture: Capture<'_>,
+    ) -> Result<Option<Receipt>> {
         validate_agent(agent)?;
         validate_session_id(session)?;
         if matches!(
@@ -916,12 +959,12 @@ impl Store {
                 if let Some(size) = context_chars {
                     knowledge::check_budget(*size)?;
                 }
+                if !filter.admit(&data, project)? {
+                    return Ok(None);
+                }
                 let allowed = |t: &Task| {
                     t.workflow.is_none()
-                        && !skip.contains(&t.id)
-                        && !t
-                            .recurring_from
-                            .is_some_and(|parent| skip.contains(&parent))
+                        && filter.allows(t)
                         && !limit_reached(&data, t.id, *max_handoffs)
                 };
                 let eligible = |t: &Task| {
@@ -949,6 +992,9 @@ impl Store {
                     delegation = Some(from);
                 }
                 let Some((idx, t)) = pick else {
+                    if filter.describe_idle(&data, &ts) {
+                        return Ok(None);
+                    }
                     if let Some(id) = id {
                         let t = data
                             .tasks
@@ -985,6 +1031,10 @@ impl Store {
                     }
                     return Ok(None);
                 };
+                // Check again after placement and before changing any assignment.
+                if !filter.allows(t) || filter.timed_out() {
+                    return Ok(None);
+                }
                 let id = t.id;
                 expire(
                     &mut data.work.assignments,
@@ -1001,6 +1051,7 @@ impl Store {
                     started_at: ts.clone(),
                     ttl,
                     notes: vec![],
+                    checkpoints: vec![],
                     outcome: None,
                     ended_at: None,
                     start: snapshot,
@@ -1086,20 +1137,16 @@ impl Store {
             | WorkAction::Reserve { .. } => {
                 unreachable!()
             }
-            WorkAction::Checkpoint { note, .. } => {
-                required(&note)?;
-                if snapshot.as_ref().is_some_and(|next| {
-                    a.evidence
-                        .as_ref()
-                        .is_none_or(|prev| !prev.same_content(next))
-                }) || !a
-                    .notes
-                    .last()
-                    .is_some_and(|prev| prev.trim() == note.trim())
-                {
-                    a.progress.checkpoint(a.notes.len() + 1, a.usage.len());
+            WorkAction::Checkpoint {
+                note,
+                client_checkpoint_id,
+                details,
+                ..
+            } => {
+                if !a.checkpoint(note, client_checkpoint_id, details, snapshot.as_ref(), &ts)? {
+                    let response = receipt(t, attempt);
+                    return Ok(Some(response.with_intent(&data, &data.tasks[idx], &ts)));
                 }
-                a.notes.push(note);
             }
             WorkAction::Renew { .. } => {}
             WorkAction::Submit {
@@ -1471,6 +1518,8 @@ pub struct QueueRequest {
 mod tests {
     use super::*;
     use WorkAction::*;
+    mod checkpoint;
+
     fn setup() -> (tempfile::TempDir, Store) {
         let root = tempfile::tempdir().unwrap();
         let store = Store::new(root.path());
@@ -1568,6 +1617,8 @@ mod tests {
                 id: 1,
                 attempt: 1,
                 note: "Сверены договоры".into(),
+                client_checkpoint_id: None,
+                details: Default::default(),
             },
         )
         .unwrap();
@@ -1643,6 +1694,8 @@ mod tests {
                 id: 1,
                 attempt: 2,
                 note: "Сверка продолжена".into(),
+                client_checkpoint_id: None,
+                details: Default::default(),
             },
         )
         .unwrap();
@@ -1727,6 +1780,8 @@ mod tests {
             id: 1,
             attempt: 1,
             note: "Согласован тариф".into(),
+            client_checkpoint_id: None,
+            details: Default::default(),
         });
         assert_eq!(activity()["managed"], true);
         assert_eq!(activity()["latest"]["note_count"], 1);
@@ -1799,6 +1854,8 @@ mod tests {
             id: 1,
             attempt: 1,
             note: "Сверен договор".into(),
+            client_checkpoint_id: None,
+            details: Default::default(),
         })
         .unwrap();
         let running = fs::read(&path).unwrap();
@@ -1829,6 +1886,8 @@ mod tests {
             id: 1,
             attempt: 1,
             note: "first step".into(),
+            client_checkpoint_id: None,
+            details: Default::default(),
         })
         .unwrap();
         let dir = root.path().join("p");

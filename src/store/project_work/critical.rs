@@ -493,6 +493,73 @@ impl Event {
     }
 }
 
+// Reuse the same stale-snapshot and clock checks as critical_path. Indexing
+// starts at the last event at/before the attempt, including same-second restarts.
+pub(in crate::store) struct AttemptClock<'a> {
+    events: &'a [Event],
+    now: i64,
+}
+
+impl<'a> AttemptClock<'a> {
+    pub(in crate::store) fn new(data: &'a TasksFile, task: &Task, now: i64) -> Self {
+        Self {
+            events: Track::new(data, task, now).events,
+            now,
+        }
+    }
+
+    pub(in crate::store) fn report(
+        &self,
+        attempt: (bool, u64),
+        agent: &str,
+        started: &str,
+        until: &str,
+    ) -> Option<Value> {
+        let from = timestamp(started)?;
+        let to = timestamp(until)?;
+        if from > to || to > self.now {
+            return None;
+        }
+        let mut held = 0;
+        let mut waits = Counts::new();
+        let mut current = None;
+        let first = self
+            .events
+            .partition_point(|e| e.at <= from)
+            .saturating_sub(1);
+        for (i, e) in self.events.iter().enumerate().skip(first) {
+            if e.at > to {
+                break;
+            }
+            let Some(claim) = &e.claim else { continue };
+            if claim.attempt != Some(attempt) || claim.by != agent || claim.start != Some(from) {
+                continue;
+            }
+            let Some(expiry) = claim.until else { continue };
+            let next = self.events.get(i + 1);
+            let stop = next.map_or(to, |n| n.at).min(to).min(expiry);
+            let seconds = (stop - from.max(e.at)).max(0);
+            held += seconds;
+            if let Some(wait) = e.wait {
+                if seconds > 0 {
+                    *waits.entry(wait.reason()).or_default() += seconds;
+                }
+                if next.is_none() && to == self.now && expiry > to {
+                    current = Some(wait.reason());
+                }
+            }
+        }
+        // A lease proves ownership only. Without start/end pairs a reported
+        // duration cannot be subtracted from wall time (calls may overlap).
+        let waited: i64 = waits.values().sum();
+        Some(json!({
+            "elapsed_seconds":to-from, "observed_lease_seconds":held,
+            "reported_wait_seconds":waited, "wait_by_reason":waits, "current_wait":current,
+            "unclassified_seconds":to-from-waited
+        }))
+    }
+}
+
 #[derive(Serialize)]
 struct Segment {
     from: i64,
@@ -771,6 +838,50 @@ mod tests {
             r["by_reason"],
             json!({"ready":2,"claimed":4,"wait_answer":7,"expired":3,"wait_resource":4})
         );
+    }
+
+    #[test]
+    fn observed_clock_clips_waits_to_lease_and_does_not_fill_missing_history() {
+        let mut d = graph(&[&[]]);
+        let t = &mut d.tasks[0];
+        t.status = Status::InProgress;
+        t.claimed_by = Some("dev".into());
+        t.claimed_at = Some(ts(0));
+        t.lease_until = Some(ts(12));
+        d.work.assignments.insert(
+            1,
+            vec![
+                serde_json::from_value(json!({
+                    "number":1, "agent":"dev", "session":"private", "work_type":"development",
+                    "started_at":ts(0), "ttl":12, "notes":[]
+                }))
+                .unwrap(),
+            ],
+        );
+        observe(&mut d, 2);
+        for (at, reason) in [(4, "review"), (5, "review"), (7, "resource")] {
+            set_wait(&mut d, 1, reason).unwrap();
+            observe(&mut d, at);
+        }
+        let clock = AttemptClock::new(&d, &d.tasks[0], 7);
+        let active = clock.report((false, 1), "dev", &ts(0), &ts(7)).unwrap();
+        assert_eq!(active["current_wait"], "wait_resource");
+        assert_eq!(active["reported_wait_seconds"], 3);
+        let clock = AttemptClock::new(&d, &d.tasks[0], 15);
+        let r = clock.report((false, 1), "dev", &ts(0), &ts(15)).unwrap();
+        assert_eq!(r["observed_lease_seconds"], 10);
+        assert_eq!(
+            r["wait_by_reason"],
+            json!({"wait_review":3,"wait_resource":5})
+        );
+        assert_eq!(r["unclassified_seconds"], 7);
+        assert!(r["current_wait"].is_null());
+        for attempt in [(true, 1), (false, 2)] {
+            let r = clock.report(attempt, "dev", &ts(0), &ts(15)).unwrap();
+            assert_eq!(r["reported_wait_seconds"], 0);
+            assert_eq!(r["unclassified_seconds"], 15);
+        }
+        assert!(clock.report((false, 1), "dev", &ts(1), &ts(0)).is_none());
     }
 
     #[test]

@@ -152,6 +152,11 @@ impl Store {
             item["can_resume"] =
                 json!(warning.is_none() && self.can_resume(project, &data, &agents, t, &old)?);
             item["saved"] = json!(old.saved);
+            if t.workflow.is_none()
+                && let Some(summary) = latest_checkpoint(&data.work.assignments, t.id)
+            {
+                item["latest_checkpoint"] = json!(summary);
+            }
             item["same_clean_checkout"] =
                 json!(old.saved.zip(current.as_ref()).map(|(a, b)| a.matches(b)));
             item["registration_expired"] = json!(
@@ -277,6 +282,7 @@ impl Store {
                 started_at: ts.clone(),
                 ttl,
                 notes: vec![],
+                checkpoints: vec![],
                 outcome: None,
                 ended_at: None,
                 start: snapshot,

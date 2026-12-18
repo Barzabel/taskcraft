@@ -271,7 +271,7 @@ impl Store {
         let prior = records.len();
         let changed = record(records, event)?;
         if changed {
-            progress.before_call(has_notes, prior);
+            progress.before_call(has_notes, prior, &ts);
         }
         if let Some(recovery) = recovery {
             if !changed {
@@ -400,7 +400,23 @@ impl Store {
             let omitted = entries.len().saturating_sub(MAX_ENTRIES);
             result["id"] = json!(id);
             result["omitted"] = json!(omitted);
-            result["entries"] = json!(&entries[omitted..]);
+            let as_of = chrono::DateTime::parse_from_rfc3339(&ts)
+                .expect("now() returns UTC")
+                .timestamp();
+            let mut clocks = BTreeMap::new();
+            result["entries"] = Value::Array(
+                entries[omitted..]
+                    .iter()
+                    .map(|span| {
+                        let clock = clocks.entry(span.id).or_insert_with(|| {
+                            project_work::critical::AttemptClock::new(&data, span.task, as_of)
+                        });
+                        let mut row = json!(span);
+                        row["observed"] = span.observed(clock);
+                        row
+                    })
+                    .collect(),
+            );
         } else {
             result["builds"] = json!(data.work.builds);
             result["budget"] = budget::summary(&data);
@@ -438,6 +454,40 @@ struct Span<'a> {
     events: &'a [Usage],
     #[serde(skip)]
     reviewed_developer: Option<&'a str>,
+    #[serde(skip)]
+    task: &'a Task,
+    #[serde(skip)]
+    progress: &'a progress::Boundary,
+    #[serde(skip)]
+    check: Option<&'a workflow::Attempt>,
+}
+
+impl Span<'_> {
+    fn observed(&self, clock: &project_work::critical::AttemptClock) -> Value {
+        let mut calls = CallTotals::default();
+        // A budget receipt without an agent event has no observed action.
+        for event in self.events.iter().filter(|e| !e.recovered_reservation()) {
+            calls.add(event);
+        }
+        let check = self.check.and_then(|a| {
+            let report = a.report.as_ref()?;
+            Some(json!({
+                "source":if a.captured_by_cli {"run_check"} else {"reported"},
+                "recorded_at":a.ended_at, "exit_code":report.exit_code,
+                "duration_ms":a.check_duration_ms.filter(|_| a.captured_by_cli)
+            }))
+        });
+        json!({
+            "clock":clock.report((self.verified,self.attempt), self.agent, self.started_at, self.until),
+            "last_checkpoint":self.progress.last_checkpoint,
+            "calls":{
+                "count":calls.calls, "failed":calls.failed_calls, "timed":calls.timed_calls,
+                "known_duration_ms":calls.duration_ms,
+                "last_recorded_at":self.progress.last_call_recorded_at
+            },
+            "check":check
+        })
+    }
 }
 
 // Failed fallbacks still have a cost, but never identify the model that produced a result.
@@ -471,6 +521,9 @@ fn attempts<'a>(data: &'a TasksFile, t: &'a Task, ts: &'a str) -> impl Iterator<
             };
             Span {
                 id: t.id,
+                task: t,
+                progress: &a.progress,
+                check: None,
                 agent: &a.agent,
                 work_type: a.work_type,
                 verified: false,
@@ -530,6 +583,9 @@ fn attempts<'a>(data: &'a TasksFile, t: &'a Task, ts: &'a str) -> impl Iterator<
             };
             Some(Span {
                 id: t.id,
+                task: t,
+                progress: &a.progress,
+                check: Some(a),
                 agent: &a.agent,
                 work_type: a.work_type,
                 verified: true,
@@ -580,6 +636,7 @@ struct CallTotals {
     failed_calls: u64,
     priced_calls: u64,
     token_calls: u64,
+    timed_calls: u64,
     cost_microusd: Option<u64>,
     input_tokens: Option<u64>,
     output_tokens: Option<u64>,
@@ -592,6 +649,7 @@ impl CallTotals {
         self.failed_calls += u64::from(e.failed);
         self.priced_calls += u64::from(e.cost_microusd.is_some());
         self.token_calls += u64::from(e.input_tokens.is_some() && e.output_tokens.is_some());
+        self.timed_calls += u64::from(e.duration_ms.is_some());
         accrue(&mut self.cost_microusd, e.cost_microusd);
         accrue(&mut self.input_tokens, e.input_tokens);
         accrue(&mut self.output_tokens, e.output_tokens);
@@ -605,6 +663,7 @@ impl CallTotals {
             "cost_microusd": self.cost_microusd.filter(|_| metered && self.priced_calls == self.calls),
             "input_tokens": self.input_tokens.filter(|_| tokens),
             "output_tokens": self.output_tokens.filter(|_| tokens),
+            "duration_ms": self.duration_ms.filter(|_| metered && self.calls == self.timed_calls),
         })
     }
 }
@@ -793,6 +852,69 @@ mod tests {
             &[],
         );
         assert!(bad.report()["gap_seconds"].is_null());
+    }
+
+    #[test]
+    fn observed_replays_keep_the_last_change_and_missing_durations_stay_unknown() {
+        let root = tempfile::tempdir().unwrap();
+        let s = Store::new(root.path());
+        s.project_create("p").unwrap();
+        s.task_create("p", "one", "", Some("pending"), None, None, None)
+            .unwrap();
+        s.agent_register(
+            "p",
+            "dev",
+            Some("hidden"),
+            vec!["developer".into()],
+            vec![],
+            None,
+        )
+        .unwrap();
+        let work = |action| {
+            s.agent_work(
+                "p",
+                "dev",
+                "hidden",
+                serde_json::from_value(action).unwrap(),
+            )
+            .unwrap();
+        };
+        work(json!({"operation":"take","id":1}));
+        let note = json!({"operation":"checkpoint","id":1,"attempt":1,"note":"private"});
+        let call =
+            json!({"operation":"usage","id":1,"attempt":1,"event_id":"secret","duration_ms":0});
+        work(note.clone());
+        work(call.clone());
+        let dir = root.path().join("p");
+        let mut data = s.load_tasks(&dir, "p").unwrap();
+        let a = &mut data.work.assignments.get_mut(&1).unwrap()[0];
+        // Force a different timestamp without sleeping for the next UTC second.
+        let old = "2026-01-01T10:00:00Z";
+        a.progress.checkpoint(1, 0, old);
+        a.progress.before_call(true, 0, old);
+        project_work::save(&dir, &mut data).unwrap();
+        work(note);
+        work(call);
+        let r = s.team_timeline("p", Some(1)).unwrap();
+        let observed = &r["entries"][0]["observed"];
+        assert_eq!(
+            observed["last_checkpoint"],
+            json!({"note_number":1,"at":old})
+        );
+        assert_eq!(observed["calls"]["last_recorded_at"], old);
+        assert_eq!(observed["calls"]["count"], 1);
+        assert_eq!(r["totals"]["fully_reported"]["duration_ms"], 0);
+        work(json!({"operation":"usage","id":1,"attempt":1,"event_id":"unknown","failed":true}));
+        let r = s.team_timeline("p", Some(1)).unwrap();
+        let calls = &r["entries"][0]["observed"]["calls"];
+        assert_eq!(calls["count"], 2);
+        assert_eq!(calls["failed"], 1);
+        assert_eq!(calls["timed"], 1);
+        assert_eq!(calls["known_duration_ms"], 0);
+        assert!(r["totals"]["fully_reported"]["duration_ms"].is_null());
+        for hidden in ["private", "secret", "hidden"] {
+            assert!(!r.to_string().contains(hidden));
+        }
     }
 
     #[test]

@@ -36,10 +36,11 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+from probe_mcp import EXPECTED_TOOLS
+
 DEFAULT_EXE = str(
     Path(__file__).resolve().parent.parent / "target" / "release" / "taskcraft-cli.exe"
 )
-EXPECTED_TOOLS = 32
 JPEG_BYTES = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01 menu photo payload \xff\xd9"
 OCR_TEXT = "\ufeffменю на неделю:\r\n- борщ 250\r\n- салат 180"
 OCR_NORMALIZED = "меню на неделю:\n- борщ 250\n- салат 180\n"
@@ -360,8 +361,8 @@ def main() -> int:
         store.notify("notifications/initialized")
         tools = store.request("tools/list").get("tools", [])
         check(
-            f"tools/list: {EXPECTED_TOOLS} tools (#79 adds none; #85 added task_review)",
-            len(tools) == EXPECTED_TOOLS,
+            f"tools/list: {len(EXPECTED_TOOLS)} tools",
+            len(tools) == len(EXPECTED_TOOLS) and {t["name"] for t in tools} == EXPECTED_TOOLS,
             str(sorted(t["name"] for t in tools)),
         )
         task = store.call_tool("task_get", {"project": "probe", "id": 1})

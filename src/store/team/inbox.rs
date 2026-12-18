@@ -11,10 +11,21 @@ pub struct InboxPage {
     pub(super) unread: usize,
     unread_tasks: usize,
     items: Vec<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) requests: Option<OpenRequests>,
     pub(super) unavailable: Vec<u64>,
 }
 
-#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[derive(Debug, Serialize)]
+pub(super) struct OpenRequests {
+    incoming: usize,
+    outgoing: usize,
+    items: Vec<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) next_after: Option<Ack>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Ack {
     pub task_id: u64,
@@ -44,6 +55,8 @@ pub struct InboxRequest {
     /// Acknowledge only processed items, starting with the first unread on each task.
     #[serde(default)]
     pub ack: Vec<Ack>,
+    /// Page only open requests after this (task_id, comment_id). Never marks read.
+    pub requests_after: Option<Ack>,
     /// Maximum number of previews (1..50, default 10).
     pub limit: Option<usize>,
     /// Wait up to 30000 ms for unread messages. Does not renew either lease.
@@ -159,12 +172,12 @@ impl Store {
         agent: &str,
         session: &str,
         files: &BTreeMap<u64, u64>,
-        limit: usize,
+        page: (usize, Option<&Ack>),
     ) -> Result<InboxPage> {
         let registry = self.inbox_registry(dir, project, agent, session)?;
         let data = self.load_tasks(dir, project)?;
         Ok(Self::project_inbox(
-            dir, &data, &registry, agent, files, limit,
+            dir, &data, &registry, agent, files, page,
         ))
     }
 
@@ -174,7 +187,7 @@ impl Store {
         registry: &AgentsFile,
         agent: &str,
         files: &BTreeMap<u64, u64>,
-        limit: usize,
+        (limit, requests_after): (usize, Option<&Ack>),
     ) -> InboxPage {
         let cursors = registry.inbox_cursors.get(agent);
         let mut unread = 0;
@@ -183,6 +196,8 @@ impl Store {
         // Bound retained previews even if thousands of tasks have unread mail.
         // First show one message per card, then second messages in the same order.
         let mut items = BTreeMap::new();
+        let mut pending = BTreeMap::new();
+        let (mut incoming, mut outgoing, mut more) = (0, 0, false);
         for t in data
             .tasks
             .iter()
@@ -193,6 +208,32 @@ impl Store {
                 unavailable.push(t.id);
                 continue;
             };
+            // Even a fully acknowledged task can have an outstanding request.
+            for (id, c) in exchange::open_requests(&file.comments, agent) {
+                if c.author == agent {
+                    outgoing += 1;
+                } else {
+                    incoming += 1;
+                }
+                let key = (t.id, id);
+                if requests_after.is_some_and(|at| key <= (at.task_id, at.comment_id)) {
+                    continue;
+                }
+                if pending.len() == limit && pending.last_key_value().is_some_and(|(k, _)| key > *k)
+                {
+                    more = true;
+                    continue;
+                }
+                let text = knowledge::shorten(&c.text, 240);
+                pending.insert(key, json!({
+                    "task_id":t.id,"comment_id":id,"author":c.author,"recipient":c.meta.recipient,
+                    "created_at":c.created_at,"text":text,"truncated":text != c.text
+                }));
+                if pending.len() > limit {
+                    pending.pop_last();
+                    more = true;
+                }
+            }
             let addressed =
                 |c: &&Comment| c.id > after && c.meta.recipient.as_deref() == Some(agent);
             let count = file.comments.iter().filter(addressed).count();
@@ -215,22 +256,43 @@ impl Store {
                     break;
                 }
                 let text = knowledge::shorten(&c.text, 512);
-                items.insert(key, json!({
+                let mut item = json!({
                     "task_id":t.id, "comment_id":c.id, "unread_on_task":count,
                     "author":knowledge::shorten(&c.author, 100), "role":c.role, "created_at":c.created_at,
                     "reply_to":c.meta.reply_to, "text":text, "truncated":text != c.text
-                }));
+                });
+                if let Some(action) = c.meta.exchange {
+                    item["exchange"] = json!(action);
+                }
+                items.insert(key, item);
                 if items.len() > limit {
                     items.pop_last();
                 }
             }
         }
+        let requests = (incoming + outgoing > 0).then(|| {
+            let next_after =
+                pending
+                    .last_key_value()
+                    .filter(|_| more)
+                    .map(|(&(task_id, comment_id), _)| Ack {
+                        task_id,
+                        comment_id,
+                    });
+            OpenRequests {
+                incoming,
+                outgoing,
+                items: pending.into_values().collect(),
+                next_after,
+            }
+        });
         InboxPage {
             project: data.project.clone(),
             agent: agent.into(),
             unread,
             unread_tasks,
             items: items.into_values().collect(),
+            requests,
             unavailable,
         }
     }
@@ -260,7 +322,7 @@ impl Store {
                 &request.agent,
                 &request.session,
                 &files,
-                limit,
+                (limit, request.requests_after.as_ref()),
             )?;
             if page.unread > 0 || !page.unavailable.is_empty() || Instant::now() >= deadline {
                 return Ok(page);
@@ -288,7 +350,14 @@ impl Store {
         let mut receipt = self.agent_work(project, agent, session, action)?;
         if inbox && let Some(value) = &mut receipt {
             let preview = self.project_dir(project).and_then(|dir| {
-                self.inbox_page(&dir, project, agent, session, &comment_files(&dir)?, 3)
+                self.inbox_page(
+                    &dir,
+                    project,
+                    agent,
+                    session,
+                    &comment_files(&dir)?,
+                    (3, None),
+                )
             });
             value.inbox = Some(match preview {
                 Ok(page) => json!(page),
@@ -324,6 +393,7 @@ mod tests {
             agent: "a".into(),
             session: "s".into(),
             ack: ids.iter().map(|id| id.parse().unwrap()).collect(),
+            requests_after: None,
             limit: Some(2),
             wait_ms: 0,
         }
@@ -390,6 +460,200 @@ mod tests {
         assert_eq!(restarted.agent_inbox(current).await.unwrap().unread, 1);
         assert_eq!(fs::read(dir.join("tasks.json")).unwrap(), tasks);
         assert_eq!(store.comments_read("p", 1, None).unwrap().comments.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn peer_requests_survive_ack_and_keep_a_separate_bounded_cursor() {
+        let (root, store) = setup();
+        store
+            .agent_register("p", "b", Some("other"), vec!["agent".into()], vec![], None)
+            .unwrap();
+        let tasks = root.path().join("p/tasks.json");
+        let before = fs::read(&tasks).unwrap();
+        for id in [3, 1, 2] {
+            let options = CommentOptions {
+                recipient: Some("a".into()),
+                exchange: Some(Exchange::Request),
+                client_message_id: Some("may-i".into()),
+                session: Some("other".into()),
+                ..Default::default()
+            };
+            let post = || {
+                store
+                    .comment_post("p", id, "b", "agent", &"я".repeat(550), options.clone())
+                    .unwrap()
+            };
+            assert_eq!(post(), post());
+        }
+        let page = store.agent_inbox(request(&[])).await.unwrap();
+        assert_eq!(page.unread, 3);
+        assert_eq!(page.items[0]["exchange"], "request");
+        let open = page.requests.unwrap();
+        assert_eq!((open.incoming, open.outgoing, open.items.len()), (3, 0, 2));
+        assert_eq!(open.items[0]["truncated"], true);
+        assert_eq!(open.items[0]["text"].as_str().unwrap().chars().count(), 240);
+        let ack = request(&["1:1", "2:1", "3:1"]);
+        let page = store
+            .agent_inbox(InboxRequest {
+                requests_after: open.next_after,
+                ..ack
+            })
+            .await
+            .unwrap();
+        assert_eq!(page.unread, 0);
+        let open = page.requests.unwrap();
+        assert_eq!(open.incoming, 3);
+        assert_eq!(open.items[0]["task_id"], 3);
+        assert!(open.next_after.is_none());
+        // A public reply from a self-reported author cannot act on a request.
+        store
+            .comment_post(
+                "p",
+                1,
+                "a",
+                "agent",
+                "looks fine",
+                CommentOptions {
+                    recipient: Some("b".into()),
+                    reply_to: Some(1),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let restarted = Store::new(root.path());
+        let page = restarted.agent_inbox(request(&[])).await.unwrap();
+        assert_eq!(page.requests.unwrap().incoming, 3);
+        assert_eq!(page.unread, 0);
+        assert_eq!(fs::read(tasks).unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn peer_exchange_has_one_resolution_and_fences_even_an_exact_replay() {
+        let (_root, store) = setup();
+        store
+            .agent_register("p", "b", Some("second"), vec!["agent".into()], vec![], None)
+            .unwrap();
+        let post = |who: &str, role: &str, opts: CommentOptions| {
+            store.comment_post("p", 1, who, role, "check", opts)
+        };
+        let ask = CommentOptions {
+            recipient: Some("a".into()),
+            session: Some("second".into()),
+            exchange: Some(Exchange::Request),
+            client_message_id: Some("ask".into()),
+            ..Default::default()
+        };
+        for invalid in [
+            CommentOptions {
+                recipient: Some("b".into()),
+                ..ask.clone()
+            },
+            CommentOptions {
+                recipient: None,
+                ..ask.clone()
+            },
+            CommentOptions {
+                client_message_id: None,
+                ..ask.clone()
+            },
+            CommentOptions {
+                session: None,
+                ..ask.clone()
+            },
+            CommentOptions {
+                reply_to: Some(1),
+                ..ask.clone()
+            },
+            CommentOptions {
+                exchange: None,
+                ..ask.clone()
+            },
+        ] {
+            assert!(post("b", "agent", invalid).is_err());
+        }
+        assert!(post("b", "manager", ask.clone()).is_err());
+        let original = post("b", "agent", ask.clone()).unwrap();
+        let answer = CommentOptions {
+            recipient: Some("b".into()),
+            session: Some("s".into()),
+            reply_to: Some(original.id),
+            exchange: Some(Exchange::Answer),
+            client_message_id: Some("answer".into()),
+            ..Default::default()
+        };
+        let withdraw = CommentOptions {
+            reply_to: Some(original.id),
+            exchange: Some(Exchange::Withdraw),
+            client_message_id: Some("withdraw".into()),
+            ..ask.clone()
+        };
+        assert!(
+            post(
+                "a",
+                "agent",
+                CommentOptions {
+                    exchange: Some(Exchange::Withdraw),
+                    ..answer.clone()
+                }
+            )
+            .is_err()
+        );
+        assert!(
+            post(
+                "b",
+                "agent",
+                CommentOptions {
+                    exchange: Some(Exchange::Answer),
+                    ..withdraw.clone()
+                }
+            )
+            .is_err()
+        );
+        let (one, two) = std::thread::scope(|scope| {
+            let a = scope.spawn(|| post("a", "agent", answer.clone()));
+            let b = scope.spawn(|| post("b", "agent", withdraw.clone()));
+            (a.join().unwrap(), b.join().unwrap())
+        });
+        assert_ne!(one.is_ok(), two.is_ok());
+        let winner = one.or(two).unwrap();
+        let resolved = if winner.author == "a" {
+            answer.clone()
+        } else {
+            withdraw
+        };
+        assert_eq!(post(&winner.author, "agent", resolved).unwrap(), winner);
+        assert!(
+            store
+                .agent_inbox(request(&[]))
+                .await
+                .unwrap()
+                .requests
+                .is_none()
+        );
+        assert_eq!(post("b", "agent", ask.clone()).unwrap(), original);
+        assert!(
+            post(
+                "a",
+                "agent",
+                CommentOptions {
+                    reply_to: Some(winner.id),
+                    client_message_id: Some("recursive".into()),
+                    ..answer
+                }
+            )
+            .is_err()
+        );
+        store.agent_deregister("p", "b", "second").unwrap();
+        store
+            .agent_register("p", "b", Some("new"), vec!["agent".into()], vec![], None)
+            .unwrap();
+        assert!(matches!(
+            post("b", "agent", ask),
+            Err(StoreError::AgentSessionMismatch(_))
+        ));
+        let all = store.comments_read("p", 1, None).unwrap().comments;
+        assert_eq!(all.len(), 2);
+        assert!(!serde_json::to_string(&all).unwrap().contains("second"));
     }
 
     #[tokio::test]

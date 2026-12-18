@@ -736,12 +736,30 @@ window.TaskCraftTeam = function ({
     return details;
   }
 
-  function conflicts(t) {
-    if (t.status === 'deleted') return null;
+  function taskReport(t, name, label, loading, render) {
     const project = state.project;
     const content = h('div', { 'aria-live': 'polite' });
-    const panel = h('details', { class: 'team-conflicts', 'data-task': t.id },
-      h('summary', { text: 'Проверить расхождения' }), content);
+    const panel = h('details', { class: 'team-' + name, 'data-task': t.id },
+      h('summary', { text: label }), content);
+    let seq = 0;
+    panel.ontoggle = async () => {
+      const current = ++seq;
+      if (!panel.open) return;
+      const active = () => seq === current && panel.isConnected && project === state.project;
+      content.replaceChildren(hint(loading));
+      try {
+        const report = await getJson('/api/' + name + '?project=' + encodeURIComponent(project) + '&id=' + t.id);
+        if (active()) content.replaceChildren(...render(report));
+      } catch (e) {
+        if (active()) content.replaceChildren(hint('Не удалось загрузить данные. Откройте раздел ещё раз.'));
+      }
+    };
+    return panel;
+  }
+
+  function reports(t) {
+    if (t.status === 'deleted') return null;
+    const project = state.project;
     function citation(source) {
       const section = { expected: 'ожидание', observed: 'наблюдение', submission: 'решение',
         workflow: 'проверка', handoff: 'передача', progress: 'заметка', result: 'результат',
@@ -760,28 +778,27 @@ window.TaskCraftTeam = function ({
       return h('div', { class: 'team-entry' }, link,
         h('div', { class: 'hit-quote', text: source.quote || 'Пустой вывод' }));
     }
-    let seq = 0;
-    panel.ontoggle = async () => {
-      const current = ++seq;
-      if (!panel.open) return;
-      const active = () => seq === current && panel.isConnected && project === state.project;
-      content.replaceChildren(hint('Сверяем цитаты…'));
-      try {
-        const report = await getJson('/api/conflicts?project=' + encodeURIComponent(project) + '&id=' + t.id);
-        if (!active()) return;
-        content.replaceChildren(
+    return h('div', { class: 'team-reports' },
+      taskReport(t, 'conflicts', 'Проверить расхождения', 'Сверяем цитаты…', report => [
           hint('Карточек ' + report.ids.length + ' · утверждений ' + report.claims +
             ' · возможных расхождений ' + report.items.length + '. Сверьте первоисточники.'),
           ...report.items.map((pair) => h('article', { class: 'team-attempt' },
             h('strong', { text: pair.subject }), hint(pair.reason),
             citation(pair.left), citation(pair.right))),
           ...report.warnings.map(hint), hint(report.limitations[0]),
-        );
-      } catch (e) {
-        if (active()) content.replaceChildren(hint('Не удалось прочитать источники. ' + e.message));
-      }
-    };
-    return panel;
+      ]),
+      taskReport(t, 'review-packet', 'Пакет ревью', 'Собираем материалы…', packet => {
+        const rows = packet.text.trimEnd().split('\n');
+        const nodes = rows.map(row => h('div', { class: 'team-entry', text: row }));
+        if (packet.truncated) {
+          nodes.unshift(hint('Часть данных сокращена. Сверьте исходные записи.'));
+          for (const warning of packet.warnings) {
+            if (!packet.text.includes(warning)) nodes.push(hint(warning));
+          }
+        }
+        return nodes;
+      }),
+    );
   }
   function reportLabel(item) {
     return ({
@@ -884,7 +901,14 @@ window.TaskCraftTeam = function ({
         if (!box.isConnected || project !== state.project) return;
         content.replaceChildren(
           ...data.attempts.map((item) => {
+            const checkpoints = new Map((item.checkpoints || []).map(point => [point.note_number, point]));
             const notes = item.notes.map((text, index) => {
+              const point = checkpoints.get(index + 1);
+              const fields = point ? [
+                ['Следующий шаг', point.next], ['Сделано', point.done], ['Проверки', point.checks],
+                ['Осталось', point.remaining], ['Риски', point.risks], ['Цель', point.goal],
+                ['Источники', point.evidence?.join('\n')],
+              ].filter(([, value]) => value) : [];
               const last = index === item.notes.length - 1;
               const prefix =
                 last && item.state === 'handoff'
@@ -895,8 +919,10 @@ window.TaskCraftTeam = function ({
               return h(
                 'div',
                 { class: 'team-entry' },
-                h('span', { class: 'hit-origin', text: prefix }),
+                h('span', { class: 'hit-origin', text: fields.length ? 'Контрольная точка · ' + fmtDateTime(point.at) : prefix }),
                 text,
+                fields.map(([label, value]) => h('div', { class: 'team-entry' },
+                  h('span', { class: 'hit-origin', text: label }), value)),
               );
             });
             return h(
@@ -930,5 +956,5 @@ window.TaskCraftTeam = function ({
     openTeam();
     refresh();
   };
-  return { refresh, reset, publish, history, conflicts, evidence, progressLabel };
+  return { refresh, reset, publish, history, reports, evidence, progressLabel };
 };

@@ -207,7 +207,7 @@ def run_agent(
             "agent_inbox",
             "agent_sync",
             "task_conflicts",
-            "task_search", "task_context", "task_sources", "task_review", "agent_work", "team_status",
+            "task_search", "task_context", "task_review_packet", "task_sources", "task_review", "agent_work", "team_status",
             "task_workflow", "project_list", "project_create", "project_get", "project_update",
             "task_create", "task_update", "task_list", "task_get",
             "journal_append", "journal_read", "task_claim", "task_release", "task_next",

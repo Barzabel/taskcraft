@@ -187,6 +187,9 @@ enum AgentCmd {
         /// Acknowledge a processed TASK_ID:COMMENT_ID in order. Repeat for a batch.
         #[arg(long)]
         ack: Vec<store::team::Ack>,
+        /// Page open requests after TASK_ID:COMMENT_ID. Does not acknowledge anything.
+        #[arg(long)]
+        requests_after: Option<store::team::Ack>,
         /// Maximum previews (1..50, default 10).
         #[arg(long)]
         limit: Option<usize>,
@@ -333,6 +336,15 @@ enum AgentCmd {
         /// Specific task id; default = wait for the next eligible task
         #[arg(long)]
         task: Option<u64>,
+        /// Only pick these comma-separated task IDs, waiting for dependencies until the deadline.
+        #[arg(long, value_delimiter = ',', requires = "deadline_secs", conflicts_with_all = ["task", "once", "resume_attempt", "any_owner"])]
+        plan: Vec<u64>,
+        /// Seconds to admit new plan tasks. An active attempt keeps its existing model timeout.
+        #[arg(long, requires = "plan")]
+        deadline_secs: Option<u64>,
+        /// Maximum distinct pickups this run (default: size of the plan).
+        #[arg(long, requires = "plan")]
+        max_tasks: Option<usize>,
         /// Qwen Code executable (default: qwen from PATH)
         #[arg(long)]
         qwen_bin: Option<PathBuf>,
@@ -423,6 +435,17 @@ enum TaskCmd {
         query: Option<String>,
         #[command(flatten)]
         filters: store::knowledge::SearchOptions,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Prepare a brief for independent verification without modifying the task.
+    ReviewPacket {
+        project: Option<String>,
+        #[arg(required_unless_present = "project")]
+        id: Option<u64>,
+        /// Maximum characters in the brief (500..24000, default 6000).
+        #[arg(long)]
+        max_chars: Option<usize>,
         #[arg(long)]
         json: bool,
     },
@@ -790,6 +813,9 @@ enum CommentCmd {
         /// Comment text (non-empty)
         #[arg(long)]
         text: String,
+        /// Use this author's local registration for a peer exchange.
+        #[arg(long, requires = "exchange", conflicts_with = "session")]
+        local: bool,
         #[command(flatten)]
         options: store::CommentOptions,
     },
@@ -1221,6 +1247,7 @@ fn normalize_omitted_project_args(command: &mut Command) -> anyhow::Result<()> {
                 project, subject, ..
             } => shift_project_value(project, subject, "SUBJECT", Ok),
             TaskCmd::Context { project, id, .. }
+            | TaskCmd::ReviewPacket { project, id, .. }
             | TaskCmd::Conflicts { project, id, .. }
             | TaskCmd::Sources { project, id, .. }
             | TaskCmd::Update { project, id, .. }
@@ -1280,6 +1307,7 @@ fn resolve_command_project(
         Command::Task { cmd } => match cmd {
             TaskCmd::Search { project, .. }
             | TaskCmd::Context { project, .. }
+            | TaskCmd::ReviewPacket { project, .. }
             | TaskCmd::Conflicts { project, .. }
             | TaskCmd::Sources { project, .. }
             | TaskCmd::RunCheck { project, .. }
@@ -1773,6 +1801,25 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
                 let view = store.task_conflicts(&project.unwrap(), id.unwrap(), &include, limit)?;
                 println!("{}", serde_json::to_string_pretty(&view)?);
             }
+            TaskCmd::ReviewPacket {
+                project,
+                id,
+                max_chars,
+                json,
+            } => {
+                let packet = store.review_packet(&project.unwrap(), id.unwrap(), max_chars)?;
+                if json {
+                    println!("{}", serde_json::to_string(&packet)?);
+                } else {
+                    println!("{}", packet.text);
+                    if packet.truncated {
+                        eprintln!("Пакет сокращён. Проверьте первичные источники.");
+                    }
+                    for warning in packet.warnings {
+                        eprintln!("! {warning}");
+                    }
+                }
+            }
             TaskCmd::Context {
                 project,
                 id,
@@ -1969,10 +2016,12 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
                 if let Some(root) = candidate.root() {
                     check.current_dir(root);
                 }
-                let output = check
+                check
                     .args(&command[1..])
-                    .stderr(std::process::Stdio::inherit())
-                    .output()?;
+                    .stderr(std::process::Stdio::inherit());
+                let started = std::time::Instant::now();
+                let output = check.output()?;
+                let candidate = candidate.timed(started.elapsed());
                 let report = store::Report {
                     revision,
                     check: serde_json::to_string(&command)?,
@@ -2124,12 +2173,18 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
                     author,
                     role,
                     text,
-                    options,
+                    local,
+                    mut options,
                 } => {
+                    let project = project
+                        .as_deref()
+                        .expect("project resolved before dispatch");
+                    if local {
+                        options.session =
+                            Some(store.local_registration(project, &author)?.session_id);
+                    }
                     let c = store.comment_post(
-                        project
-                            .as_deref()
-                            .expect("project resolved before dispatch"),
+                        project,
                         id.expect("id normalized before dispatch"),
                         &author,
                         &role,
@@ -2322,6 +2377,7 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
                 session,
                 local,
                 ack,
+                requests_after,
                 limit,
                 wait_ms,
             } => {
@@ -2337,6 +2393,7 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
                         agent,
                         session,
                         ack,
+                        requests_after,
                         limit,
                         wait_ms,
                     })
@@ -2444,6 +2501,9 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
                 role,
                 agent_id,
                 task,
+                plan,
+                deadline_secs,
+                max_tasks,
                 qwen_bin,
                 approval_mode,
                 strict_report,
@@ -2475,6 +2535,9 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
                     role,
                     agent_id,
                     task_id: task,
+                    task_plan: deadline_secs
+                        .map(|secs| runner::TaskPlan::new(plan, secs, max_tasks))
+                        .transpose()?,
                     model_config: model_config.clone(),
                     qwen_bin: qwen_bin.unwrap_or_else(|| PathBuf::from("qwen")),
                     approval_mode,
@@ -2752,6 +2815,7 @@ mod tests {
                 } => (project.clone(), subject.clone()),
                 TaskCmd::Search { project, query, .. } => (project.clone(), query.clone()),
                 TaskCmd::Context { project, id, .. }
+                | TaskCmd::ReviewPacket { project, id, .. }
                 | TaskCmd::Conflicts { project, id, .. }
                 | TaskCmd::Sources { project, id, .. }
                 | TaskCmd::Update { project, id, .. }

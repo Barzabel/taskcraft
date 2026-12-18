@@ -23,7 +23,7 @@ fn failures_need_known_order_and_a_consecutive_tail() {
         );
         assert_eq!(b.active(2, &note, &calls, verified), None);
     }
-    b.checkpoint(1, 3);
+    b.checkpoint(1, 3, &now());
     assert_eq!(b.active(2, &note, &calls[..5], false), None);
     assert_eq!(
         b.active(2, &note, &calls, true),
@@ -40,7 +40,7 @@ fn failures_need_known_order_and_a_consecutive_tail() {
 fn a_known_zero_is_not_a_legacy_record() {
     let mut b = Boundary::default();
     assert!(b.is_empty());
-    b.checkpoint(1, 0);
+    b.checkpoint(1, 0, &now());
     assert!(!b.is_empty());
     let saved: Boundary = serde_json::from_value(serde_json::to_value(b).unwrap()).unwrap();
     let notes = vec!["first".into()];
@@ -54,7 +54,7 @@ fn a_known_zero_is_not_a_legacy_record() {
 fn only_ordinary_attempts_count_identical_notes_after_the_boundary() {
     let mut b = Boundary::default();
     let notes = ["changed", "draft", " draft ", "draft", "draft", "draft"].map(String::from);
-    b.checkpoint(2, 0);
+    b.checkpoint(2, 0, &now());
     assert_eq!(b.active(4, &notes[..3], &[], false), None);
     assert_eq!(
         b.active(4, &notes[..4], &[], false),
@@ -135,6 +135,8 @@ fn wait_renew_resume_and_registration_do_not_create_progress_signals() {
                 id: 1,
                 attempt: 1,
                 note: "private note".into(),
+                client_checkpoint_id: None,
+                details: Default::default(),
             },
         )
     };
@@ -243,6 +245,8 @@ fn answering_a_question_clears_waiting_activity_and_never_breaks_board_access() 
                 id: 1,
                 attempt: 1,
                 note: "waiting".into(),
+                client_checkpoint_id: None,
+                details: Default::default(),
             },
         )
     };
@@ -315,6 +319,8 @@ fn provider_replay_and_unresolved_delivery_do_not_inflate_alerts() {
             id: 1,
             attempt: 1,
             note: "new work".into(),
+            client_checkpoint_id: None,
+            details: Default::default(),
         },
     );
     assert_eq!(

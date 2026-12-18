@@ -16,11 +16,15 @@ use serde::{Deserialize, Serialize};
 
 use crate::import::ImportItem;
 
+mod exchange;
+pub use exchange::Exchange;
 pub mod knowledge;
 mod lock;
 use lock::acquire_lock;
 pub mod pr_watch;
 pub mod project_work;
+mod review_packet;
+pub use review_packet::ReviewPacket;
 pub mod team;
 mod workflow;
 pub mod workspace;
@@ -606,6 +610,8 @@ pub struct CommentMeta {
     pub recipient: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_message_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exchange: Option<Exchange>,
 }
 
 /// Public identifiers passed to the runner's child MCP process. The session
@@ -659,6 +665,12 @@ pub struct CommentOptions {
     /// Optional reply chain limit (1..64). The first message has depth 0.
     #[arg(long)]
     pub max_reply_depth: Option<u8>,
+    /// Request a peer's help, answer a request or withdraw your own.
+    #[arg(long, value_enum, requires_all = ["recipient", "client_message_id"])]
+    pub exchange: Option<Exchange>,
+    /// Live author registration for a peer exchange. Never included in the comment.
+    #[arg(long, requires = "exchange")]
+    pub session: Option<String>,
 }
 
 /// `data/<project>/comments/<task_id>.json` (§12.5). Absent file = empty list.
@@ -3496,6 +3508,14 @@ impl Store {
             .iter()
             .find(|t| t.id == task_id)
             .ok_or_else(|| StoreError::TaskNotFound(task_id, project.to_string()))?;
+        if options.exchange.is_some() && task.status == Status::Deleted {
+            return Err(StoreError::TaskNotFound(task_id, project.into()));
+        }
+        if options.session.is_some() && (runner_attempt.is_some() || options.exchange.is_none()) {
+            return Err(StoreError::InvalidQuery(
+                "unexpected comment session".into(),
+            ));
+        }
         if let Some(attempt) = runner_attempt {
             // Check before even an idempotent retry, under the same lock as the append.
             let agents = self.load_agents(&dir, project)?;
@@ -3522,6 +3542,19 @@ impl Store {
                     "stale or expired runner attempt".into(),
                 ));
             }
+        } else if options.exchange.is_some() {
+            let session = options.session.as_deref().ok_or_else(|| {
+                StoreError::InvalidQuery("peer exchange requires an author session".into())
+            })?;
+            validate_agent(author)?;
+            let agents = self.load_agents(&dir, project)?;
+            let registration = &agents.agents[Self::agent_session_index(&agents, author, session)?];
+            if registration_expired(registration, &now()) {
+                return Err(StoreError::AgentSessionExpired(author.into()));
+            }
+            if !registration.roles.iter().any(|r| r == role) {
+                return Err(StoreError::InvalidAgentRole(role.into()));
+            }
         }
         self.comment_add_locked(&dir, task_id, author, role, text, options)
     }
@@ -3542,6 +3575,7 @@ impl Store {
             reply_to: options.reply_to,
             recipient: options.recipient,
             client_message_id: options.client_message_id,
+            exchange: options.exchange,
         };
         // Validate and deduplicate inside the same critical section as the append.
         if let Some(key) = &meta.client_message_id
@@ -3556,6 +3590,9 @@ impl Store {
             return Err(StoreError::Workflow(
                 "client_message_id already used for a different comment".into(),
             ));
+        }
+        if let Some(action) = meta.exchange {
+            action.validate(&file.comments, author, &meta)?;
         }
         // Parents precede their children in append order. A single backwards
         // traversal also terminates on an invalid cyclic history.
@@ -6432,6 +6469,7 @@ mod tests {
             recipient: Some("a".into()),
             client_message_id: Some("attempt-1".into()),
             max_reply_depth: Some(1),
+            ..Default::default()
         };
         let post = |task, text| s.comment_post("p", task, "b", "agent", text, meta.clone());
         assert!(post(2, "reply").is_err());
@@ -6470,6 +6508,7 @@ mod tests {
                     max_reply_depth,
                     client_message_id: Some(key.into()),
                     recipient: Some("peer".into()),
+                    ..Default::default()
                 },
             )
         };
