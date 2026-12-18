@@ -495,6 +495,11 @@ fn command_for_binary(name: &Path) -> Command {
     Command::new(resolved)
 }
 
+fn qwen_timeout_ms(seconds: u64) -> u64 {
+    // Node treats delays above the signed 32-bit timer limit as 1 ms.
+    seconds.saturating_mul(1000).min(i32::MAX as u64)
+}
+
 fn build_qwen_command(
     opts: &RunOptions,
     model: &ResolvedModel,
@@ -559,6 +564,12 @@ fn build_qwen_command(
         command.env("TASKCRAFT_LOCAL_API_KEY", "local");
         command.env("OPENAI_API_KEY", "local");
     }
+    // In --bare mode the provider settings file is ignored. Qwen has separate
+    // guards for the API request and silence between decoded stream chunks.
+    let timeout = qwen_timeout_ms(model.timeout_s).to_string();
+    command
+        .env("QWEN_CODE_API_TIMEOUT_MS", &timeout)
+        .env("QWEN_STREAM_IDLE_TIMEOUT_MS", timeout);
     #[cfg(test)]
     for (key, value) in std::env::vars() {
         if key.starts_with("FAKE_QWEN_") {
@@ -1948,7 +1959,8 @@ if "--mcp-config" in sys.argv:
         copy.write(cfg.read())
 with open(os.path.join(cap, "brief-%s.txt" % attempt), "wb") as f:
     f.write(sys.stdin.buffer.read())
-keys = ["QWEN_HOME", "PAID_API_KEY", "TASKCRAFT_TEST_SECRET", "TASKCRAFT_LOCAL_API_KEY"]
+keys = ["QWEN_HOME", "PAID_API_KEY", "TASKCRAFT_TEST_SECRET", "TASKCRAFT_LOCAL_API_KEY",
+        "QWEN_CODE_API_TIMEOUT_MS", "QWEN_STREAM_IDLE_TIMEOUT_MS"]
 with open(os.path.join(cap, "env-%s.json" % attempt), "w", encoding="utf-8") as f:
     json.dump({k: os.environ.get(k) for k in keys}, f)
 home = os.environ.get("QWEN_HOME")
@@ -2908,14 +2920,28 @@ print(json.dumps([{"type": "result", "subtype": "success", "is_error": False,
     }
 
     #[test]
+    fn qwen_timers_do_not_wrap_or_turn_into_an_immediate_timeout() {
+        assert_eq!(qwen_timeout_ms(1), 1000);
+        assert_eq!(qwen_timeout_ms(2_147_483), 2_147_483_000);
+        assert_eq!(qwen_timeout_ms(2_147_484), 2_147_483_647);
+        assert_eq!(qwen_timeout_ms(u64::MAX), 2_147_483_647);
+    }
+
+    #[test]
     fn fallback_uses_next_model_on_capacity() {
         let (dir, store) = test_store();
         let task = create_task(&store, None);
-        make_config(
+        let path = make_config(
             dir.path(),
             &["m1", "m2"],
             vec![ErrorClass::Capacity, ErrorClass::Timeout],
         );
+        let mut config = ModelConfig::load(&path).unwrap();
+        let mut slow = config.providers["local"].clone();
+        slow.timeout_s = 740;
+        config.providers.insert("slow".into(), slow);
+        config.models.get_mut("m2").unwrap().provider = "slow".into();
+        std::fs::write(path, serde_json::to_vec(&config).unwrap()).unwrap();
         let qwen = write_fake_qwen(dir.path());
         write_mode(dir.path(), "fail-first-capacity");
         run(
@@ -2925,6 +2951,13 @@ print(json.dumps([{"type": "result", "subtype": "success", "is_error": False,
         )
         .unwrap();
 
+        for (attempt, expected) in [(1, "5000"), (2, "740000")] {
+            let env = dir.path().join(format!("capture/env-{attempt}.json"));
+            let values: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(env).unwrap()).unwrap();
+            assert_eq!(values["QWEN_CODE_API_TIMEOUT_MS"], expected);
+            assert_eq!(values["QWEN_STREAM_IDLE_TIMEOUT_MS"], expected);
+        }
         let done = store.task_get("p", task.task.id).unwrap();
         assert_eq!(done.task.status, Status::Completed);
         assert!(

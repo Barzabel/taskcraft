@@ -549,6 +549,7 @@ Config path: `--model-config <path>` (global flag), then env `TASKCRAFT_MODELS`,
 
 - `model list [--json]` prints providers, models, tiers and role chains. `api_key_env` is an env **name**; the value is never stored or printed, only `set`/`missing`.
 - `model resolve <role> [--json]` prints the ordered chain; an unknown role uses `defaults`.
+- `agent run` applies each provider's `timeout_s` (default 300 seconds) to both the API request and gaps between stream chunks in [Qwen Code](https://qwenlm.github.io/qwen-code-docs/en/users/configuration/settings/). A fallback uses its own provider's timeout. Use `max_wall_time` to limit the entire client run.
 - `model check` validates the file and fails if a referenced env var is unset. `model check --probe` additionally checks each provider's `/models` endpoint through the system `curl` (any HTTP status means reachable).
 - `tier: local` is accepted only with a loopback `base_url`; `free`/`cheap`/`strong` describe policy/reporting, not quality.
 
