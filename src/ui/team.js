@@ -82,17 +82,31 @@ window.TaskCraftTeam = function ({
   const amount = (row) => row.cost_microusd == null ? 'Нет данных' :
     (row.cost_microusd / 1e6).toLocaleString('ru', { maximumFractionDigits: 6 }) + ' $';
   const hint = (text) => h('p', { class: 'metric-hint', text });
-  const tokens = (n) => n == null ? '—' : n.toLocaleString('ru');
+  const count = (n) => n == null ? '—' : n.toLocaleString('ru');
+  function requests(row, observed = false) {
+    function value(key) {
+      // The timeline only supplies a count when every observed launch reported it.
+      if (observed || row[key] == null || row.fully_reported?.[key] != null) return count(row[key]);
+      const known = row['calls_with_' + key];
+      const scope = known < row.calls ? ', учтено запусков ' + count(known) + ' из ' + count(row.calls) : '';
+      return count(row[key]) + ' (частично' + scope + ')';
+    }
+    const parts = row.provider_requests == null ? ['Запросы к провайдеру — нет данных'] :
+      ['Запросы к провайдеру ' + value('provider_requests'), 'из них у классификатора ' + value('classifier_requests')];
+    if (row.unmetered_attempts) parts.push('попыток без учёта ' + count(row.unmetered_attempts));
+    if (row.pending_calls) parts.push('ожидают результата ' + count(row.pending_calls));
+    return parts.join(' · ');
+  }
   function coverage(row) {
-    return 'Вызовы с ценой ' + row.priced_calls + ' из ' + row.calls + ' · с токенами ' + row.token_calls +
-      ' из ' + row.calls + ' · попытки без учёта вызовов ' + row.unmetered_attempts;
+    return 'Запуски с ценой ' + row.priced_calls + ' из ' + row.calls + ' · с токенами ' + row.token_calls +
+      ' из ' + row.calls;
   }
   function statsRow(row) {
     const value = (name, value) => h('span', {}, h('small', { text: name }), value);
     return h(
       'details', { class: 'metric-row' },
       h('summary', {}, h('b', { text: row.agent }),
-        value('Занятость', time(row.busy_seconds)),
+        value('Время попыток', time(row.busy_seconds)),
         value('Завершено', row.completed + ' из ' + row.attempts),
         value('Успех этапов', percent(row.success_percent)),
         value('Учтено', amount(row))),
@@ -101,8 +115,9 @@ window.TaskCraftTeam = function ({
       hint('Проверено своих версий ' + row.reviewed + ' · прошли ' + row.accepted +
         ' (' + percent(row.acceptance_percent) + ') · чужих проверено ' + (row.passed + row.failed) +
         ' · отправлено на доработку ' + row.failed),
-      hint('Входные токены ' + tokens(row.input_tokens) + ' · выходные ' + tokens(row.output_tokens) +
-        ' · неуспешные вызовы ' + row.failed_calls),
+      hint('Входные токены ' + count(row.input_tokens) + ' · выходные ' + count(row.output_tokens) +
+        ' · неуспешные запуски ' + row.failed_calls),
+      hint(requests(row)),
       hint(coverage(row)),
     );
   }
@@ -133,6 +148,7 @@ window.TaskCraftTeam = function ({
       ? 'неизвестна' : amount(totals.fully_reported)));
     return [
       hint(summary.join(' · ')),
+      totals.provider_requests == null ? null : hint(requests(totals)),
       rows.length < totals.attempts ? hint(
         (rows.length ? 'На шкале ' + (report.omitted + 1) + '–' + (report.omitted + rows.length) + ' из ' +
           totals.attempts + '.' : 'Более ранних попыток нет.') +
@@ -142,6 +158,7 @@ window.TaskCraftTeam = function ({
       valid.length ? hint((sameDay ? fmtDateTime(first).slice(0, 10) + ' · ' : '') +
         'Местное время. Общий масштаб для показанных интервалов. Ожидание внутри попытки включено.') : null,
       h('ol', { class: 'timeline-list' }, rows.map(({ entry, start, end, known }) => {
+        const calls = entry.observed?.calls;
         const track = h('div', { class: 'timeline-track', 'aria-hidden': 'true' });
         if (known) {
           const bar = h('span');
@@ -153,8 +170,9 @@ window.TaskCraftTeam = function ({
         return h('li', { 'data-outcome': entry.state },
           h('div', {}, h('b', { text: '#' + entry.id + ' · ' + entry.agent }),
             h('small', { text: (types[entry.work_type] || entry.work_type) + ' · попытка ' + entry.attempt })),
-          known ? h('div', { class: 'timeline-range' }, stamp(start) + ' – ' + stamp(end), track) :
-            h('div', { class: 'timeline-range', text: 'Нет точного времени' }),
+          h('div', { class: 'timeline-range' }, known ? stamp(start) + ' – ' + stamp(end) : 'Нет точного времени',
+            known ? track : null,
+            calls?.provider_requests == null ? null : h('small', { text: requests(calls, true) })),
           h('div', { class: 'timeline-end' }, labels[entry.state] || entry.state,
             h('small', { text: known ? time(Math.round((end - start) / 1000)) : '—' })));
       })),
@@ -271,8 +289,9 @@ window.TaskCraftTeam = function ({
       h('h3', { text: 'Модели по этапам' }),
       ...data.models.map((m) => h('div', { class: 'model-usage' },
         h('b', { text: name(m.model) + ' · ' + types[m.work_type] }),
-        hint('Вызовов ' + m.calls + ' · с ошибкой ' + m.failed_calls + ' · с ценой ' + m.priced_calls +
-          ' · полная стоимость ' + amount(m.fully_reported)))),
+        hint('Запусков ' + m.calls + ' · с ошибкой ' + m.failed_calls + ' · с ценой ' + m.priced_calls +
+          ' · полная стоимость ' + amount(m.fully_reported)),
+        hint(requests(m)))),
       ...data.review_pairs.map((pair) => hint(name(pair.developer_model) + ' → ' + name(pair.tester_model) +
         ' · прошли проверку ' + pair.passed + ' · на доработку ' + pair.failed)),
       ...(data.review_pairs.length ? [hint('Пары отражают решения независимого тестировщика по конкретным версиям. Точность его решений требует отдельной проверки.')] : []),
@@ -294,25 +313,26 @@ window.TaskCraftTeam = function ({
       const target = body.querySelector('.metric-critical[open] select')?.value;
       body.replaceChildren(
         h('div', { class: 'metric-strip' },
-          metric('Занятость', time(row.busy_seconds), time(row.effort_seconds) + ' в сумме'),
+          metric('Время попыток', time(row.busy_seconds), time(row.effort_seconds) + ' в сумме'),
           metric('Завершено', row.completed, 'Попыток ' + row.attempts + ' · передач ' + row.handoffs),
           metric('Прошли проверку', percent(row.acceptance_percent), row.accepted + ' из ' + row.reviewed + ' версий'),
-          metric('Учтено расходов', amount(row), 'С ценой ' + row.priced_calls + ' из ' + row.calls + ' вызовов')),
+          metric('Учтено расходов', amount(row), 'Запусков с ценой ' + row.priced_calls + ' из ' + row.calls)),
+        hint(requests(row)),
         timeline(selected),
         timeline(target, true),
         ...budgetSummary(data.budget),
         h('h3', { text: 'Исполнители' }),
         ...(data.agents.length ? data.agents.map(statsRow) : [empty('Ещё нет попыток. Здесь появятся и отключившиеся исполнители.')]),
         hint('Успех этапов учитывает завершения и передачи. Возвраты, истёкшие сроки и проваленные проверки снижают долю. Активные и продолженные попытки исключены.'),
-        hint('Занятость исключает пересечения по времени. Сумма включает параллельную работу.' +
+        hint('Время попыток включает ожидание. Одновременные интервалы учтены один раз, в сумме — по каждому исполнителю.' +
           (row.missing_time ? ' Без точного времени ' + row.missing_time + '.' : '')),
         ...(row.span_seconds == null ? [] : [
           hint('От начала первой попытки до конца последней или текущего момента прошло ' +
             time(row.span_seconds) + '. Между попытками без активного захвата — ' + time(row.gap_seconds) + '.'),
         ]),
         h('h3', { text: 'Расходы и токены' }),
-        hint('Входные токены ' + tokens(row.input_tokens) + ' · выходные ' + tokens(row.output_tokens) +
-          ' · неуспешные вызовы ' + row.failed_calls),
+        hint('Входные токены ' + count(row.input_tokens) + ' · выходные ' + count(row.output_tokens) +
+          ' · неуспешные запуски ' + row.failed_calls),
         hint(coverage(row) + '. В сумме только известные цены.'),
         ...modelSummary(data),
         h('h3', { text: 'Последние сборки' }),

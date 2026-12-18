@@ -50,6 +50,8 @@ fn event() -> Usage {
         duration_ms: Some(55),
         cost_microusd: None,
         failed: true,
+        provider_requests: None,
+        classifier_requests: None,
         usage_before_reconcile: None,
     }
 }
@@ -163,6 +165,7 @@ fn failed_writes_preserve_the_hold_and_budget_reconciliation_invalidates_the_pre
         false,
         "runner-1",
         Some(budget::ProviderReceipt {
+            requests: None,
             cost_microusd: 7,
             tokens: Some((12, 6)),
         }),

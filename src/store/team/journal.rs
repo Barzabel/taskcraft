@@ -200,6 +200,8 @@ impl Store {
                     cost_microusd: None,
                     input_tokens: None,
                     output_tokens: None,
+                    provider_requests: None,
+                    classifier_requests: None,
                     usage_before_reconcile: None,
                 };
                 budget::settle(&mut data.work.budget, id, false, &worker, &a.usage, &event)?;

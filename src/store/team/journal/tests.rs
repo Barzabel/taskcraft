@@ -80,6 +80,8 @@ fn event() -> Usage {
         duration_ms: Some(20),
         cost_microusd: Some(7),
         failed: false,
+        provider_requests: None,
+        classifier_requests: None,
         usage_before_reconcile: None,
     }
 }
@@ -167,6 +169,7 @@ fn missing_local_files_do_not_erase_an_unbounded_call_or_fake_a_charge() {
     assert!(b["unresolved"][0]["max_microusd"].is_null());
     assert!(s.set_team_budget("p", Some(100)).is_err());
     let receipt = budget::ProviderReceipt {
+        requests: None,
         cost_microusd: 7,
         tokens: Some((13, 5)),
     };

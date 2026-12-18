@@ -116,7 +116,7 @@ def probe(exe, root, port=None, real_expiry=False):
         action(winner, "usage", **dict(event, cost_microusd=0), deny=True)
         action(other, "reserve", event_id="race", max_microusd=6000)
         partial = dict(event_id="race", model="lab/reader", failed=True, input_tokens=8, output_tokens=1)
-        original = dict(input_tokens=8, output_tokens=1, pending=False, cost_microusd=1000)
+        original = dict(input_tokens=8, output_tokens=1, pending=False, cost_microusd=None)
         schema = qa.request("tools/list", {})["tools"]
         assert "usage_before_reconcile" not in json.dumps(schema)
         action(other, "usage", **partial, usage_before_reconcile=original, deny=True)
@@ -141,13 +141,16 @@ def probe(exe, root, port=None, real_expiry=False):
         snapshot = root / PROJECT / "tasks.json"
         settled = snapshot.read_bytes()
         recorded, = json.loads(settled)["work"]["assignments"][str(ids[other])][0]["usage"]
-        assert recorded["usage_before_reconcile"] == original and recorded["failed"]
+        assert recorded["usage_before_reconcile"] == dict(original, price_only=True) and recorded["failed"]
         assert budget(*priced, *counts)["remaining_microusd"] == 5000
         assert budget(*priced)["known_microusd"] == 5000
         budget(*receipt, "--cost-microusd", "1001", *counts, fail=True)
         budget(*priced, "--input-tokens", "31", "--output-tokens", "22", fail=True)
         budget(*priced, "--verified", *counts, fail=True)
+        # Exact retry after lost delivery, plus the price-bearing retry supported by older clients.
+        action(other, "usage", **partial)
         action(other, "usage", **dict(partial, cost_microusd=1000))
+        action(other, "usage", **dict(partial, cost_microusd=999), deny=True)
         action(other, "usage", **dict(partial, input_tokens=31, cost_microusd=1000), deny=True)
         assert snapshot.read_bytes() == settled
         totals = status(stats=True)["totals"]

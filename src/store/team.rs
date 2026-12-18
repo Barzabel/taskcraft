@@ -25,7 +25,7 @@ pub(super) use checkpoint::latest_checkpoint;
 pub use coordination::Intent;
 pub use inbox::{Ack, InboxRequest};
 pub use stats::Usage;
-pub(crate) use stats::valid_model;
+pub(crate) use stats::{MAX_USAGE, valid_model};
 pub use sync::SyncRequest;
 
 // Process-local evidence policy. It is never part of a client request.
@@ -90,7 +90,7 @@ pub enum WorkAction {
         #[serde(default)]
         withdraw: bool,
     },
-    /// Record one provider call. The event id is unique within this attempt.
+    /// Record one usage event. A client invocation may include several provider requests.
     Usage {
         #[arg(long)]
         id: u64,

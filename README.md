@@ -249,7 +249,7 @@ taskcraft-cli agent budget lab --limit-microusd 100000
 # After dev has taken task 1, attempt 1
 taskcraft-cli agent work lab --agent dev --local reserve --id 1 --attempt 1 --event-id call-1 --max-microusd 5000
 # Only launch on a successful reservation. The figures below illustrate a provider receipt.
-taskcraft-cli agent work lab --agent dev --local usage --id 1 --attempt 1 --event-id call-1 --model lab/coder --input-tokens 120 --output-tokens 32 --cost-microusd 2100
+taskcraft-cli agent work lab --agent dev --local usage --id 1 --attempt 1 --event-id call-1 --model lab/coder --input-tokens 120 --output-tokens 32 --provider-requests 6 --classifier-requests 3 --cost-microusd 2100
 taskcraft-cli agent budget lab
 taskcraft-cli agent work lab --agent dev --local wait --id 1 --attempt 1 --reason external
 taskcraft-cli agent work lab --agent dev --local wait --id 1 --attempt 1 --reason resume
@@ -258,6 +258,7 @@ taskcraft-cli task conflicts lab 1 --include 2
 taskcraft-cli agent stats lab
 ```
 
+- One launch can send several model requests. `agent stats` and MCP `team_status` with `stats:true` show [request counts and coverage](docs/observed-progress.md). In the example, three of six requests are permission checks. Record the combined cost once. Omit unknown counts. To fill missing counts later, use the same flags and confirmed price with `agent budget lab reconcile`.
 - [Shared budget](docs/team-budget.md) applies across independent processes. Duplicate reservations fail. An interruption keeps the reservation. Omit unknown prices and use CLI reconciliation after checking the provider. The limit controls admission using declared bounds. A provider can still charge more.
 - If a provider receipt covers usage lost by an interrupted client, an operator can supply `--input-tokens I --output-tokens O` together with `--cost-microusd C` to `agent budget lab reconcile`. Use the totals for the original event. Replaying the receipt leaves both the bill and call count unchanged. The [Ergo experiment](docs/ergo-research.md) shows why the counts can differ.
 - [Critical path](docs/critical-path.md) follows the observed dependencies over time. `agent_work` with `operation:"wait"` records an explicit pause without renewing either lease. `team_status` accepts `critical_path:true` with optional `id`, or `budget:true` for read-only totals and unresolved calls.
@@ -640,6 +641,7 @@ python scripts/probe_observed.py  # activity, unknown time and explicit waits
 python scripts/probe_chain.py --real-expiry # two bounded workers over a dependency graph
 python scripts/probe_shift.py    # offline crash, transfer, changed requirement and independent check
 python scripts/probe_coordination.py # three MCP processes, inbox, overlap, help, retry and read comparison
+python scripts/probe_request_counts.py # CLI, MCP, Qwen results, late receipts and replays, offline
 python scripts/probe_continuity.py   # restart, verification of a Git revision and usage coverage
 python scripts/probe_mcp.py      # MCP stdio end-to-end probe → PROBE OK
 python scripts/probe_runner.py   # scoped MCP, stale writes, report handling and CLI exits, offline

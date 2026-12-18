@@ -133,7 +133,7 @@ enum ProjectCmd {
 
 #[derive(Subcommand)]
 enum BudgetCmd {
-    /// Confirm a call's price and optionally both token totals using the provider's receipt.
+    /// Confirm a call's price and optional token and request totals from a receipt.
     Reconcile {
         #[arg(long)]
         id: u64,
@@ -152,8 +152,14 @@ enum BudgetCmd {
         /// Absolute output count for this call, paired with --input-tokens.
         #[arg(long, requires_all = ["cost_microusd", "input_tokens"])]
         output_tokens: Option<u64>,
+        /// Total provider requests in this event, including permission checks.
+        #[arg(long, requires = "cost_microusd")]
+        provider_requests: Option<u64>,
+        /// Permission classifier requests included in --provider-requests.
+        #[arg(long, requires = "provider_requests")]
+        classifier_requests: Option<u64>,
         /// Confirm that this pending call was never sent.
-        #[arg(long, conflicts_with_all = ["cost_microusd", "input_tokens", "output_tokens"])]
+        #[arg(long, conflicts_with_all = ["cost_microusd", "input_tokens", "output_tokens", "provider_requests", "classifier_requests"])]
         not_started: bool,
     },
 }
@@ -2277,6 +2283,8 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
                         cost_microusd,
                         input_tokens,
                         output_tokens,
+                        provider_requests,
+                        classifier_requests,
                         ..
                     }) => {
                         if limit_microusd.is_some() || disable {
@@ -2292,6 +2300,8 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
                                 store::team::budget::ProviderReceipt {
                                     cost_microusd,
                                     tokens: input_tokens.zip(output_tokens),
+                                    requests: provider_requests
+                                        .map(|total| (total, classifier_requests)),
                                 }
                             }),
                         )?

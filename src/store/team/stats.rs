@@ -1,5 +1,6 @@
 //! Metrics are derived from attempt history, not from task update dates or traces.
-//! Each provider call is counted once. Missing price/usage is not a zero bill.
+//! Each usage event is counted once. A client may report multiple provider
+//! requests per event. Missing price, tokens or request counts stay unknown.
 use super::*;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -7,7 +8,19 @@ pub(crate) struct OriginalUsage {
     input_tokens: Option<u64>,
     output_tokens: Option<u64>,
     cost_microusd: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    provider_requests: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    classifier_requests: Option<u64>,
     pending: bool,
+    // Legacy snapshots with a complete pair always confirmed it, even when
+    // the receipt matched the event exactly. A receipt can now omit tokens.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    tokens_unconfirmed: bool,
+    // A price-only reconciliation used to leave the original meter in
+    // place with a price attached. Clients may replay that exact form.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    price_only: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, clap::Args, PartialEq, Eq)]
@@ -24,6 +37,14 @@ pub struct Usage {
     pub input_tokens: Option<u64>,
     #[arg(long)]
     pub output_tokens: Option<u64>,
+    /// Requests to model providers in this event, including permission checks.
+    #[arg(long)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_requests: Option<u64>,
+    /// Of provider_requests, how many came from the permission classifier.
+    #[arg(long)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub classifier_requests: Option<u64>,
     /// Actual cost in millionths of a US dollar, when known.
     #[arg(long)]
     pub cost_microusd: Option<u64>,
@@ -40,7 +61,7 @@ pub struct Usage {
 }
 
 pub(super) const MAX_EVENTS: usize = 1024;
-pub(super) const MAX_USAGE: u64 = 1_000_000_000_000;
+pub(crate) const MAX_USAGE: u64 = 1_000_000_000_000;
 
 impl Usage {
     pub(super) fn recovered_reservation(&self) -> bool {
@@ -58,36 +79,63 @@ impl Usage {
         if self.cost_microusd.is_some_and(|n| n != cost) {
             return Err(conflict("cannot change a confirmed cost"));
         }
-        // A price-only receipt can close a hold with no agent event. Keep that
-        // boundary across reloads and a later receipt supplying both counters.
-        let original = OriginalUsage {
-            input_tokens: self.input_tokens,
-            output_tokens: self.output_tokens,
-            cost_microusd: self.cost_microusd,
-            pending,
-        };
+        // Validate all fields before changing the event. Confirmed request
+        // counts describe a complete invocation, including on failed calls.
+        let mut new_counts = false;
+        if let Some((total, checks)) = receipt.requests {
+            validate_requests(Some(total), checks)?;
+            if self.provider_requests.is_some_and(|n| n != total)
+                || self
+                    .classifier_requests
+                    .zip(checks)
+                    .is_some_and(|(a, b)| a != b)
+            {
+                return Err(conflict("cannot change recorded request counts"));
+            }
+            new_counts = self.provider_requests.is_none()
+                || (checks.is_some() && self.classifier_requests.is_none());
+        }
+        let has_pair = self.input_tokens.is_some() && self.output_tokens.is_some();
+        let confirmed = has_pair
+            && self
+                .usage_before_reconcile
+                .as_ref()
+                .is_some_and(|prior| !prior.tokens_unconfirmed);
         if let Some((input, output)) = receipt.tokens {
-            let price_only = self.recovered_reservation()
-                && self.input_tokens.is_none()
-                && self.output_tokens.is_none();
-            if self.usage_before_reconcile.is_some() && !price_only {
-                if self.input_tokens != Some(input) || self.output_tokens != Some(output) {
-                    return Err(conflict("cannot change confirmed token counts"));
-                }
-                return Ok(false);
+            if confirmed && (self.input_tokens != Some(input) || self.output_tokens != Some(output))
+            {
+                return Err(conflict("cannot change confirmed token counts"));
             }
             for (previous, actual) in [(self.input_tokens, input), (self.output_tokens, output)] {
                 if previous.is_some_and(|n| n > actual || (!self.failed && n != actual)) {
                     return Err(conflict("receipt conflicts with recorded token counts"));
                 }
             }
-            self.usage_before_reconcile.get_or_insert(original);
+        }
+        if self.cost_microusd.is_some() && !new_counts && (receipt.tokens.is_none() || confirmed) {
+            return Ok(false);
+        }
+        let original = self.usage_before_reconcile.get_or_insert(OriginalUsage {
+            input_tokens: self.input_tokens,
+            output_tokens: self.output_tokens,
+            cost_microusd: self.cost_microusd,
+            provider_requests: self.provider_requests,
+            classifier_requests: self.classifier_requests,
+            pending,
+            tokens_unconfirmed: has_pair && receipt.tokens.is_none(),
+            price_only: !pending
+                && self.cost_microusd.is_none()
+                && receipt.tokens.is_none()
+                && receipt.requests.is_none(),
+        });
+        if let Some((input, output)) = receipt.tokens {
+            original.tokens_unconfirmed = false;
             self.input_tokens = Some(input);
             self.output_tokens = Some(output);
-        } else if self.cost_microusd.is_some() {
-            return Ok(false);
-        } else if pending {
-            self.usage_before_reconcile = Some(original);
+        }
+        if let Some((total, checks)) = receipt.requests {
+            self.provider_requests = Some(total);
+            self.classifier_requests = checks.or(self.classifier_requests);
         }
         self.cost_microusd = Some(cost);
         Ok(true)
@@ -103,9 +151,15 @@ impl Usage {
         // A delayed retry of the original agent event cannot undo a receipt.
         let mut before = self.clone();
         before.usage_before_reconcile = None;
-        before.cost_microusd = original.cost_microusd;
+        // Older clients also replay the original meter with the price
+        // already confirmed by an operator. Both forms are read-only.
+        if !original.price_only || event.cost_microusd.is_none() {
+            before.cost_microusd = original.cost_microusd;
+        }
         before.input_tokens = original.input_tokens;
         before.output_tokens = original.output_tokens;
+        before.provider_requests = original.provider_requests;
+        before.classifier_requests = original.classifier_requests;
         &before == event
     }
 }
@@ -135,6 +189,18 @@ pub(crate) fn valid_model(name: &str) -> bool {
         && !name.contains(":/")
 }
 
+fn validate_requests(total: Option<u64>, checks: Option<u64>) -> Result<()> {
+    if checks.is_some_and(|n| total.is_none_or(|t| n > t)) {
+        return Err(conflict(
+            "classifier_requests requires provider_requests and cannot exceed it",
+        ));
+    }
+    if total.is_some_and(|n| n > MAX_USAGE) {
+        return Err(conflict("usage exceeds per-attempt limits"));
+    }
+    Ok(())
+}
+
 pub(super) fn record(records: &mut Vec<Usage>, entry: Usage) -> Result<bool> {
     validate_event_id(&entry.event_id)?;
     if entry
@@ -151,6 +217,7 @@ pub(super) fn record(records: &mut Vec<Usage>, entry: Usage) -> Result<bool> {
             Err(conflict("conflicting usage for this event id"))
         };
     }
+    validate_requests(entry.provider_requests, entry.classifier_requests)?;
     if records.len() >= MAX_EVENTS
         || [
             entry.input_tokens,
@@ -518,6 +585,8 @@ impl Span<'_> {
             "calls":{
                 "count":calls.calls, "failed":calls.failed_calls, "timed":calls.timed_calls,
                 "recovered_reservations": self.events.len() as u64 - calls.calls,
+                "provider_requests": calls.all_provider_requests(),
+                "classifier_requests": calls.all_classifier_requests(),
                 "known_duration_ms":calls.duration_ms,
                 "last_recorded_at":self.progress.last_call_recorded_at
             },
@@ -673,6 +742,10 @@ struct CallTotals {
     priced_calls: u64,
     token_calls: u64,
     timed_calls: u64,
+    calls_with_provider_requests: u64,
+    calls_with_classifier_requests: u64,
+    provider_requests: Option<u64>,
+    classifier_requests: Option<u64>,
     cost_microusd: Option<u64>,
     input_tokens: Option<u64>,
     output_tokens: Option<u64>,
@@ -686,10 +759,24 @@ impl CallTotals {
         self.priced_calls += u64::from(e.cost_microusd.is_some());
         self.token_calls += u64::from(e.input_tokens.is_some() && e.output_tokens.is_some());
         self.timed_calls += u64::from(e.duration_ms.is_some());
+        self.calls_with_provider_requests += u64::from(e.provider_requests.is_some());
+        self.calls_with_classifier_requests += u64::from(e.classifier_requests.is_some());
+        accrue(&mut self.provider_requests, e.provider_requests);
+        accrue(&mut self.classifier_requests, e.classifier_requests);
         accrue(&mut self.cost_microusd, e.cost_microusd);
         accrue(&mut self.input_tokens, e.input_tokens);
         accrue(&mut self.output_tokens, e.output_tokens);
         accrue(&mut self.duration_ms, e.duration_ms);
+    }
+
+    fn all_provider_requests(&self) -> Option<u64> {
+        self.provider_requests
+            .filter(|_| self.calls_with_provider_requests == self.calls)
+    }
+
+    fn all_classifier_requests(&self) -> Option<u64> {
+        self.classifier_requests
+            .filter(|_| self.calls_with_classifier_requests == self.calls)
     }
 
     fn coverage(&self, all_attempts: bool) -> Value {
@@ -700,6 +787,8 @@ impl CallTotals {
             "input_tokens": self.input_tokens.filter(|_| tokens),
             "output_tokens": self.output_tokens.filter(|_| tokens),
             "duration_ms": self.duration_ms.filter(|_| metered && self.calls == self.timed_calls),
+            "provider_requests": self.all_provider_requests().filter(|_| metered),
+            "classifier_requests": self.all_classifier_requests().filter(|_| metered),
         })
     }
 }
@@ -829,6 +918,8 @@ mod tests {
                 cost_microusd: Some(0),
                 duration_ms: None,
                 failed: true,
+                provider_requests: None,
+                classifier_requests: None,
                 usage_before_reconcile: None,
             }],
         );
@@ -860,6 +951,8 @@ mod tests {
             cost_microusd: Some(0),
             duration_ms: None,
             failed: false,
+            provider_requests: None,
+            classifier_requests: None,
             usage_before_reconcile: None,
         };
         metrics.add(
@@ -945,6 +1038,7 @@ mod tests {
         work(json!({"operation":"reserve","id":1,"attempt":1,"event_id":"lost","max_microusd":30}));
         for tokens in [None, Some((4, 3))] {
             let receipt = budget::ProviderReceipt {
+                requests: None,
                 cost_microusd: 17,
                 tokens,
             };
@@ -1027,5 +1121,103 @@ mod tests {
         assert!(s.team_timeline("p", Some(1)).is_err());
         assert!(s.team_timeline_page("p", None, cursor).is_err());
         assert_eq!(s.team_timeline("p", None).unwrap()["entries"], json!([]));
+    }
+
+    #[test]
+    fn price_receipt_preserves_the_original_replay_through_token_confirmation() {
+        let receipt = |tokens| budget::ProviderReceipt {
+            requests: None,
+            cost_microusd: 0,
+            tokens,
+        };
+        for event in [
+            json!({"event_id":"empty"}),
+            json!({"event_id":"partial","input_tokens":0}),
+            json!({"event_id":"failed","failed":true,"input_tokens":0,"output_tokens":1,
+                "provider_requests":6,"classifier_requests":3}),
+        ] {
+            let original: Usage = serde_json::from_value(event).unwrap();
+            let mut calls = vec![original.clone()];
+            assert!(calls[0].reconcile(receipt(None), false).unwrap());
+            for tokens in [None, Some((0, 3))] {
+                if tokens.is_some() {
+                    assert!(calls[0].reconcile(receipt(tokens), false).unwrap());
+                }
+                let saved = serde_json::to_vec(&calls).unwrap();
+                calls = serde_json::from_slice(&saved).unwrap();
+                assert!(!record(&mut calls, original.clone()).unwrap());
+                let mut changed = original.clone();
+                changed.cost_microusd = Some(0);
+                assert!(!record(&mut calls, changed.clone()).unwrap());
+                changed.cost_microusd = Some(1);
+                assert!(record(&mut calls, changed).is_err());
+                if original.provider_requests.is_some() {
+                    let mut changed = original.clone();
+                    changed.classifier_requests = Some(0);
+                    assert!(record(&mut calls, changed).is_err());
+                }
+                assert!(!calls[0].reconcile(receipt(tokens), false).unwrap());
+                assert!(!calls[0].reconcile(receipt(None), false).unwrap());
+                assert_eq!(serde_json::to_vec(&calls).unwrap(), saved);
+            }
+            assert_eq!(calls[0].cost_microusd, Some(0));
+            assert_eq!(calls[0].output_tokens, Some(3));
+            assert!(calls[0].reconcile(receipt(Some((0, 4))), false).is_err());
+        }
+    }
+
+    #[test]
+    fn price_receipt_cannot_reopen_unchanged_or_legacy_confirmed_tokens() {
+        let receipt = |input: Option<u64>| budget::ProviderReceipt {
+            requests: None,
+            cost_microusd: 7,
+            tokens: input.map(|n| (n, 0)),
+        };
+        let mut call: Usage = serde_json::from_value(json!({
+            "event_id":"failed","failed":true,"input_tokens":1,"output_tokens":0
+        }))
+        .unwrap();
+        assert!(call.reconcile(receipt(None), false).unwrap());
+        assert!(call.reconcile(receipt(Some(1)), false).unwrap());
+        let legacy = json!({
+            "input_tokens":1,"output_tokens":0,"cost_microusd":null,"pending":false
+        });
+        let mut stored = json!(call);
+        assert_eq!(stored["usage_before_reconcile"]["price_only"], true);
+        stored["usage_before_reconcile"] = legacy.clone();
+        let mut loaded: Usage = serde_json::from_value(stored).unwrap();
+        assert!(!loaded.reconcile(receipt(None), false).unwrap());
+        assert!(!loaded.reconcile(receipt(Some(1)), false).unwrap());
+        assert!(loaded.reconcile(receipt(Some(2)), false).is_err());
+        assert_eq!(json!(loaded)["usage_before_reconcile"], legacy);
+    }
+
+    #[test]
+    fn price_receipt_keeps_successful_counts_and_pending_origin_protected() {
+        let receipt = |cost_microusd, tokens| budget::ProviderReceipt {
+            requests: None,
+            cost_microusd,
+            tokens,
+        };
+        let mut call: Usage =
+            serde_json::from_value(json!({"event_id":"ok","input_tokens":0})).unwrap();
+        assert!(call.reconcile(receipt(5, None), false).unwrap());
+        let priced = call.clone();
+        assert!(call.reconcile(receipt(5, Some((1, 0))), false).is_err());
+        assert!(call.reconcile(receipt(6, Some((0, 0))), false).is_err());
+        assert_eq!(call, priced);
+
+        let missing: Usage =
+            serde_json::from_value(json!({"event_id":"lost","failed":true})).unwrap();
+        let mut recovered = missing.clone();
+        assert!(recovered.reconcile(receipt(5, None), true).unwrap());
+        assert!(!recovered.matches_replay(&missing));
+        assert!(
+            recovered
+                .reconcile(receipt(5, Some((0, 0))), false)
+                .unwrap()
+        );
+        assert!(recovered.recovered_reservation());
+        assert!(!recovered.matches_replay(&missing));
     }
 }

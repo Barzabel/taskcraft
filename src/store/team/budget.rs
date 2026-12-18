@@ -5,6 +5,8 @@ use super::*;
 pub(crate) struct ProviderReceipt {
     pub cost_microusd: u64,
     pub tokens: Option<(u64, u64)>,
+    /// Total requests and the optional subset used for permission checks.
+    pub requests: Option<(u64, Option<u64>)>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -346,6 +348,8 @@ impl Store {
                     input_tokens: None,
                     output_tokens: None,
                     duration_ms: None,
+                    provider_requests: None,
+                    classifier_requests: None,
                     usage_before_reconcile: None,
                 };
                 usage.reconcile(receipt, true)?;
@@ -556,12 +560,15 @@ mod tests {
             failed: false,
             input_tokens: Some(32),
             output_tokens: None,
+            provider_requests: None,
+            classifier_requests: None,
             usage_before_reconcile: None,
         }
     }
 
     fn priced(cost_microusd: u64) -> Option<ProviderReceipt> {
         Some(ProviderReceipt {
+            requests: None,
             cost_microusd,
             tokens: None,
         })
@@ -569,6 +576,7 @@ mod tests {
 
     fn pair(cost_microusd: u64, input: u64, output: u64) -> Option<ProviderReceipt> {
         Some(ProviderReceipt {
+            requests: None,
             cost_microusd,
             tokens: Some((input, output)),
         })

@@ -726,6 +726,46 @@ fn provider_usage(result: &serde_json::Value) -> Option<serde_json::Value> {
     (!usage.is_empty()).then_some(serde_json::Value::Object(usage))
 }
 
+// Counters describe the complete client invocation. A draft, a nonterminal
+// result or one of several conflicting roots cannot attest to its total.
+fn terminal_usage(result: &serde_json::Value) -> Option<serde_json::Value> {
+    use crate::store::team::MAX_USAGE;
+    let mut usage = provider_usage(result);
+    let count = |v: &serde_json::Value| v.as_u64().filter(|&n| n <= MAX_USAGE);
+    let models = &result["stats"]["models"];
+    let native = models
+        .as_object()
+        .filter(|models| !models.is_empty())
+        .and_then(|models| {
+            models.values().try_fold(0u64, |total, model| {
+                total
+                    .checked_add(count(&model["api"]["totalRequests"])?)
+                    .filter(|&n| n <= MAX_USAGE)
+            })
+        });
+    // Some wrappers can supply a measured total even in stream mode.
+    // The native map and explicit total describe the same requests.
+    let direct = &result["usage"]["provider_requests"];
+    let requests = if direct.is_null() {
+        native
+    } else {
+        // A missing map is normal for stream-json. An incomplete or
+        // overflowing map cannot corroborate an explicit total.
+        let absent = models.is_null() || models.as_object().is_some_and(|map| map.is_empty());
+        count(direct).filter(|&n| absent || native == Some(n))
+    };
+    if let Some(requests) = requests {
+        let counters = usage.get_or_insert_with(|| serde_json::json!({}));
+        counters["provider_requests"] = requests.into();
+        if let Some(checks) = count(&result["usage"]["classifier_requests"])
+            && checks <= requests
+        {
+            counters["classifier_requests"] = checks.into();
+        }
+    }
+    usage
+}
+
 fn runner_event_id(index: usize) -> String {
     format!("runner-{}", index + 1)
 }
@@ -741,7 +781,7 @@ fn usage_event(
         usage?
             .get(key)?
             .as_u64()
-            .filter(|n| *n <= 1_000_000_000_000)
+            .filter(|n| *n <= crate::store::team::MAX_USAGE)
     };
     let amount = |key: &str| {
         usage?
@@ -758,6 +798,8 @@ fn usage_event(
             .or_else(|| amount("cost_usd"))
             .map(|usd| (usd * 1_000_000.0).round() as u64),
         duration_ms: Some(duration_ms),
+        provider_requests: tokens("provider_requests"),
+        classifier_requests: tokens("classifier_requests"),
         failed,
         usage_before_reconcile: None,
     }
@@ -804,7 +846,7 @@ fn parse_decoded(
             });
         }
     };
-    let usage = provider_usage(&result);
+    let usage = terminal_usage(&result);
     let is_error = result
         .get("is_error")
         .and_then(|v| v.as_bool())
@@ -3384,6 +3426,116 @@ print(json.dumps([{"type": "result", "subtype": "success", "is_error": False,
             store.task_get("p", task.task.id).unwrap().task.status,
             Status::Completed
         );
+    }
+
+    #[test]
+    fn terminal_request_counts_are_measured_totals_not_turns_or_nested_stats() {
+        use serde_json::json;
+        let complete = json!({
+            "type": "result",
+            "stats": {"models": {
+                "private key in stats": {
+                    "api":{"totalRequests":4},
+                    "bySource":{"main":{"api":{"totalRequests":4}}}
+                },
+                "second":{"api":{"totalRequests":2}}
+            }, "tools":{"totalCalls":13}},
+            "num_turns":3, "permission_denials":[],
+            "usage":{"input_tokens":10, "classifier_requests":3, "provider_requests":6},
+            "total_cost_usd":0.000997164
+        });
+        let reported = terminal_usage(&complete).unwrap();
+        assert_eq!(
+            reported,
+            json!({
+                "input_tokens":10, "total_cost_usd":0.000997164,
+                "provider_requests":6, "classifier_requests":3
+            })
+        );
+        let e = usage_event(0, "worker", Some(&reported), 120, false);
+        assert_eq!(e.provider_requests, Some(6));
+        assert_eq!(e.classifier_requests, Some(3));
+        assert_eq!(e.cost_microusd, Some(997));
+        let mut native = complete.clone();
+        native["usage"] = json!({});
+        let u = terminal_usage(&native).unwrap();
+        assert_eq!(
+            u,
+            json!({"provider_requests":6, "total_cost_usd":0.000997164})
+        );
+        let mut mismatch = complete;
+        mismatch["usage"]["provider_requests"] = json!(5);
+        assert_eq!(
+            terminal_usage(&mismatch),
+            Some(json!({"input_tokens":10,"total_cost_usd":0.000997164}))
+        );
+        for bad in [
+            json!(-1),
+            json!(1.5),
+            json!(null),
+            json!("1"),
+            json!(1_000_000_000_001u64),
+            json!(1_000_000_000_000u64),
+        ] {
+            native["stats"]["models"]["second"]["api"]["totalRequests"] = bad;
+            assert_eq!(
+                terminal_usage(&native),
+                Some(json!({"total_cost_usd":0.000997164}))
+            );
+            let mut partial = native.clone();
+            partial["usage"] = json!({"provider_requests":2,"classifier_requests":1});
+            assert_eq!(
+                terminal_usage(&partial),
+                Some(json!({"total_cost_usd":0.000997164}))
+            );
+        }
+        assert!(terminal_usage(&json!({"stats":{"models":{}},"num_turns":9})).is_none());
+        assert!(terminal_usage(&json!({"usage":{"classifier_requests":2}})).is_none());
+        assert_eq!(
+            terminal_usage(&json!({"usage":{"provider_requests":0,"classifier_requests":1}})),
+            Some(json!({"provider_requests":0}))
+        );
+    }
+
+    #[test]
+    fn request_counts_require_a_single_closed_root_result() {
+        use serde_json::json;
+        let answer = json!({
+            "type":"result","structured_result":{"outcome":"done","summary":"answer","checks":[],"risks":[]},
+            "usage":{"provider_requests":5,"classifier_requests":2,"input_tokens":15}
+        });
+        let child =
+            json!({"type":"result","parent_tool_use_id":"one","usage":{"provider_requests":10}});
+        let array = json!([child, answer]).to_string();
+        for (raw, stream) in [
+            (array.clone(), false),
+            (format!("{child}\n{answer}\n"), true),
+        ] {
+            let ParsedOutput::Success {
+                usage: Some(counts),
+                ..
+            } = parse_qwen_output(&raw, ReportMode::Strict, stream).unwrap()
+            else {
+                panic!("expected report")
+            };
+            assert_eq!(counts, answer["usage"]);
+        }
+        for raw in [
+            array.trim_end_matches(']').to_owned(),
+            json!([answer, {"type":"assistant","text":"still running"}]).to_string(),
+        ] {
+            let counts = match parse_qwen_output(&raw, ReportMode::Strict, false).unwrap() {
+                ParsedOutput::Interrupted { usage, .. }
+                | ParsedOutput::ProtocolError { usage, .. } => usage,
+                _ => panic!("not a complete report"),
+            };
+            assert_eq!(counts, Some(json!({"input_tokens":15})));
+        }
+        let duplicate = json!([answer, answer]).to_string();
+        assert!(matches!(
+            parse_qwen_output(&duplicate, ReportMode::Strict, false).unwrap(),
+            ParsedOutput::ProtocolError { usage: None, .. }
+        ));
     }
 
     #[test]
