@@ -1,14 +1,15 @@
 """Offline Telegram delivery and confirmation tests, no bot credentials."""
 
 from contextlib import closing
+from io import BytesIO
 import json
 from pathlib import Path
 import sqlite3
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-from telegram_decisions import Bridge, TTL, users_from
+from telegram_decisions import Board, Bridge, TTL, Unavailable, main, users_from
 
 
 USER, BOT = 1001, 3001
@@ -242,6 +243,63 @@ class Delivery(unittest.TestCase):
         users.write_text(json.dumps({"Other": USER}), encoding="utf-8")
         self.assertRaises(ValueError, self.bridge.poll, users)
         self.assertFalse(self.board.writes)
+
+    def test_run_from_get_me_to_recording_over_mock_http(self):
+        # Exercise the production JSON encoder, endpoint selection and polling loop.
+        steps = iter([self.chat.say, self.chat.click, self.chat.click, self.chat.click])
+        seen = []
+
+        def connection(host, timeout):
+            self.assertEqual(host, "api.telegram.org")
+            conn = Mock()
+
+            def send(method, path, data, headers):
+                self.assertEqual(method, "POST")
+                self.assertEqual(headers["Content-Type"], "application/json")
+                self.assertTrue(path.startswith(f"/bot{BOT}:test/"))
+                name = path.split("/")[-1]
+                seen.append(name)
+                payload = json.loads(data)
+                if name == "getMe":
+                    result = {"id": BOT, "is_bot": True}
+                else:
+                    if name == "getUpdates":
+                        step = next(steps, None)
+                        if step is None:
+                            raise KeyboardInterrupt
+                        self.chat.inbox.append(step())
+                    result = self.chat(name, **payload)
+                response = BytesIO(json.dumps({"ok": True, "result": result}).encode())
+                response.status = 200
+                conn.getresponse.return_value = response
+
+            conn.request.side_effect = send
+            return conn
+
+        mapping = self.path.with_suffix(".json")
+        mapping.write_text(json.dumps({ACTOR: USER}), encoding="utf-8")
+        args = ["--project", "demo", "--users", str(mapping), "--state", str(self.path), "--run"]
+        with (
+            patch("telegram_decisions.Board", return_value=self.board),
+            patch("telegram_decisions.os.umask"),
+            patch.dict("os.environ", TELEGRAM_BOT_TOKEN=f"{BOT}:test"),
+            patch("http.client.HTTPSConnection", side_effect=connection),
+        ):
+            self.assertRaises(KeyboardInterrupt, main, args)
+        self.assertEqual(seen.count("answerCallbackQuery"), 3)
+        self.assertEqual(seen.count("sendMessage"), 4)
+        self.assertEqual(len(self.board.writes), 1)
+        self.assertEqual(self.board.writes[0]["text"], "Yes")
+        self.assertNotIn(f"{BOT}:test".encode(), self.path.read_bytes())
+
+    def test_board_is_loopback_only_and_rejects_redirects_and_wrong_projects(self):
+        for status in (302, 200):
+            response = BytesIO(b'{"project":"other"}')
+            response.status = status
+            with patch("http.client.HTTPConnection") as connect:
+                connect.return_value.getresponse.return_value = response
+                self.assertRaises(Unavailable, Board("demo", 9123))
+                connect.assert_called_once_with("127.0.0.1", 9123, timeout=8)
 
     def test_malformed_or_ambiguous_mapping(self):
         users = self.path.with_suffix(".json")

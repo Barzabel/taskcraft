@@ -22,6 +22,7 @@ class PublicAudit(unittest.TestCase):
             (b"test" + b"@example.org", "email"),
             (b"sk-" + b"0" * 25, "possible credential"),
             (b"123456789:" + b"x" * 35, "possible credential"),
+            (b"SQLite format 3\0" + bytes(8), "local data"),
         ]:
             self.assertIn(reason, checks(value))
 

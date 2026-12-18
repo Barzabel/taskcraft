@@ -35,6 +35,8 @@ def checks(line):
         yield "email"
     if LOCAL.search(line) and LOCAL.search(EXAMPLE.sub(b"", line)):
         yield "local path"
+    if line.startswith(b"SQLite format 3\0"):
+        yield "local data"
     if SENSITIVE.search(line):
         yield "possible credential"
 
