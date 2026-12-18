@@ -6,7 +6,7 @@ Local-first task tracker for AI agent teams and humans. One Rust binary, three f
 - **MCP stdio server** for agents — 33 tools over JSON-RPC, works with any MCP client (Qwen Code, Claude, etc.).
 - **Kanban board** (`ui`) — local web board on `127.0.0.1`, embedded in the binary, zero external requests. The human side of the tracker: create a backlog task, transfer it to development, confirm acceptance.
 
-The tracker and search run locally on plain files. Optional PR checks and model providers use their configured services.
+The tracker and search run locally on plain files. Optional PR checks, chat adapters and model providers use their configured services.
 
 **[Как найти аналитику, собрать контекст и передать задачу агенту](docs/agent-context.md)** · CLI, доска и MCP с примерами на русском языке.
 
@@ -408,8 +408,12 @@ of the task shape; MCP `task_get` is the read path an agent uses to see that a t
 Open an active task on the board, expand **Проверять GitHub PR**, enter a GitHub pull
 request URL and an interval in minutes (default 2), then start watching. The board
 process uses the locally authenticated GitHub CLI (`gh pr view`) to read the PR.
+Use **Добавить ещё PR** for another repository or change. Mark each link **Обязательный**
+(required for the merge count) or **Связанный** (reference only). The count describes
+observed merges. It never approves a review, changes the workflow or accepts delivery.
+
 The first successful read establishes a baseline. Later changes to the open/closed/merged
-state, draft flag, review decision or overall CI result appear above the project's
+state, [head revision](https://cli.github.com/manual/gh_pr_view), draft flag, review decision or overall CI result appear above the project's
 board and in the card's history. Opening the notification marks it read in that browser.
 Identical reads stay silent. A read error is visible on the card and the worker retries
 after the configured interval.
@@ -419,17 +423,20 @@ closed. Overdue checks resume after a server restart. Stopping observation, clos
 the task, or observing a closed or merged PR ends polling. The task keeps its ID and
 workflow stage when the PR changes. New recurring instances start without a PR watch.
 
-Each task watches one PR at a time. Changing the URL starts a new baseline and
-keeps the previous PR's history. A banner describes only the selected PR and
-must match the latest saved state. A failed read hides the banner and labels
-the saved state as previous, even after changing the polling interval.
+Each link has its own interval, status, history and unread notification. A closed
+or merged PR stops only its own checks. Changing a URL starts a new baseline
+and keeps earlier events. **Остановить** preserves history and **Отвязать**
+removes that link and its history after confirmation. A failed read hides the
+notification and labels the saved state as previous, even after an interval change.
 
 For a batch of issues, run `taskcraft-cli task context lab 2 --include 8,15`
 or pass `{"project":"lab","id":2,"include":[8,15]}` to MCP `task_context`.
 Unfocused briefs, `task_review_packet` and the project summary from
 `team_status` with `brief_chars` show a compact PR observation when space
-allows. These reads use local data. Check `task_get.pr_watch` for the URL and
-history, then verify the exact submitted revision separately.
+allows. These reads use local data. Check `task_get.pr_watch` and its optional
+`additional` list for URLs, history and full `status.head` values. Check the exact
+submitted revision independently. Upgrade all writers sharing a data directory
+before adding more links. Older binaries can drop fields they do not recognize.
 
 ### Review stage: `review` and the reviewer (#85)
 
@@ -665,6 +672,7 @@ python scripts/probe_decisions.py  # cross-project inbox on eight temporary proj
 python scripts/probe_shift.py    # offline crash, transfer, changed requirement and independent check
 python scripts/probe_coordination.py # three MCP processes, inbox, overlap, help, retry and read comparison
 python scripts/probe_request_counts.py # CLI, MCP, Qwen results, late receipts and replays, offline
+python scripts/probe_pr_links.py     # local gh fixture built with rustc, add --real-interval for a minute-long poll
 python scripts/probe_continuity.py   # restart, verification of a Git revision and usage coverage
 python scripts/probe_mcp.py      # MCP stdio end-to-end probe → PROBE OK
 python scripts/probe_runner.py   # scoped MCP, stale writes, report handling and CLI exits, offline

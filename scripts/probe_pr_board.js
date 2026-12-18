@@ -22,6 +22,7 @@ async (page) => {
   const task = { id: 1, project, subject, description: '', status: 'pending', priority: 'normal',
     work_type: 'development', created_at, updated_at: created_at, blocked_by: [], blocks: [],
     owner: 'initial', pr_watch: original };
+  let posted;
   const unexpected = [];
   const handler = route => {
     const request = route.request(), url = new URL(request.url());
@@ -34,6 +35,12 @@ async (page) => {
         if (url.pathname === '/api/tasks/1/comments')
           return route.fulfill({ json: { comments: [], after_id: 0 } });
       }
+    }
+    if (request.method() === 'POST' && url.origin === start.origin &&
+        url.pathname === '/api/tasks/1/pr-watch' && url.searchParams.get('project') === project) {
+      posted = request.postDataJSON();
+      task.pr_watch.additional.push({ version: 'e', ...posted, changes: [] });
+      return route.fulfill({ json: task });
     }
     unexpected.push(request.method() + ' ' + url.pathname);
     return route.abort();
@@ -90,8 +97,47 @@ async (page) => {
     const saved = await watch.innerText();
     check(saved.includes('Предыдущий статус') && saved.includes('Одобрен'), 'Missing saved status warning');
     await history();
+    await page.locator('#drawer-close').click();
+    await refresh('new-baseline', { ...current, baseline: current.changes.length });
+    await refresh('stale-head', { ...current, status: { ...passed, head: 'c'.repeat(40) } });
+
+    const other = 'https://github.com/example/tools/pull/42';
+    const info = 'https://github.com/example/docs/pull/42';
+    const head = { ...failed, head: 'b'.repeat(40) };
+    const updated = { ...recent, id: 'updated-' + Date.now(), url: other, before: failed, after: head };
+    const critical = { ...current, version: 'c', url: other, status: head, changes: [updated] };
+    const related = { ...original, version: 'd', url: info, relation: 'related', changes: [] };
+    task.pr_watch = { ...current, status: merged,
+      changes: [{ ...recent, id: 'new-merge-' + Date.now(), after: merged }], additional: [critical, related] };
+    await page.locator('#sync').click();
+    const specific = banner.filter({ hasText: 'example/tools#42' });
+    await specific.waitFor({ timeout: 7000 });
+    check(await banner.count() === 2 && (await specific.innerText()).includes('bbbbbbbbbb'), 'PRs with same number');
+    await specific.click();
+    await watch.locator('.pr-entry').nth(2).waitFor({ timeout: 5000 });
+    check((await watch.innerText()).includes('Слито обязательных PR 1 из 2 · связанных 1'), 'Incorrect progress');
+    const add = watch.locator(':scope > .pr-config');
+    await add.locator('summary').click();
+    await add.locator('select').selectOption('related');
+    await add.locator('[type=url]').fill('https://github.com/example/extra/pull/42');
+    await add.locator('[type=number]').fill('7');
+    for (const width of [320, 375, 1366]) {
+      await page.setViewportSize({ width, height: 780 });
+      for (const el of [watch, add, watch.locator('.pr-entry').nth(1)]) {
+        check(await el.evaluate(e => e.clientWidth > 0 && e.scrollWidth <= e.clientWidth + 1), 'Links overflow ' + width);
+      }
+    }
+    await add.getByRole('button', { name: 'Добавить PR' }).click();
+    await watch.locator('.pr-entry').nth(3).waitFor({ timeout: 5000 });
+    check(posted?.action === 'add' && posted.relation === 'related' && posted.minutes === 7 &&
+      posted.url.endsWith('/extra/pull/42') && !('version' in posted), 'Wrong append command');
+    await page.locator('#drawer-close').click();
+    check(await banner.count() === 1 && (await banner.innerText()).includes('example/project#42'), 'Wrong read cursor');
+    await page.reload();
+    await banner.first().waitFor({ timeout: 5000 });
+    check(await banner.count() === 1 && await specific.count() === 0, 'Unread after reload');
     check(!unexpected.length, 'Unexpected requests: ' + unexpected.join(', '));
-    return 'PR notifications OK: 320/375/1366, URL, status, history, error';
+    return 'PR notifications OK: 320/375/1366, URL, status, history, error, links, head, cursor';
   } finally {
     await page.unroute('**/*', handler);
     if (viewport) await page.setViewportSize(viewport);

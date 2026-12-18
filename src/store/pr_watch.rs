@@ -11,6 +11,23 @@ pub struct PrStatus {
     draft: bool,
     review: String,
     ci: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    head: Option<String>,
+}
+
+impl PrStatus {
+    fn changed_from(&self, previous: &Self) -> bool {
+        // Old snapshots did not include a head. Learning it is not a push.
+        self.state != previous.state
+            || self.draft != previous.draft
+            || self.review != previous.review
+            || self.ci != previous.ci
+            || self
+                .head
+                .as_ref()
+                .zip(previous.head.as_ref())
+                .is_some_and(|(a, b)| a != b)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -22,8 +39,85 @@ struct Change {
     after: PrStatus,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Relation {
+    #[default]
+    Required,
+    Related,
+}
+
+/// The first link retains the original on-disk and task_get shape.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PrWatch {
+    #[serde(flatten)]
+    primary: PrLink,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    additional: Vec<PrLink>,
+}
+
+impl PrWatch {
+    fn links(&self) -> impl Iterator<Item = &PrLink> + Clone {
+        std::iter::once(&self.primary).chain(&self.additional)
+    }
+
+    fn links_mut(&mut self) -> impl Iterator<Item = &mut PrLink> {
+        std::iter::once(&mut self.primary).chain(&mut self.additional)
+    }
+
+    pub(super) fn stop(&mut self) {
+        for link in self.links_mut() {
+            link.stop();
+        }
+    }
+
+    pub(super) fn observation(&self) -> String {
+        if self.additional.is_empty() {
+            return self.primary.observation("task_get.pr_watch");
+        }
+        let required = self.links().filter(|w| w.relation == Relation::Required);
+        let count = required.clone().count();
+        let merged = required.filter(|w| w.merged()).count();
+        let total = self.additional.len() + 1;
+        let mut summary = if count == 0 {
+            "Нет обязательных PR".to_string()
+        } else {
+            format!("Слито обязательных PR {merged} из {count}")
+        };
+        if count != total {
+            summary.push_str(&format!(" · связанных {}", total - count));
+        }
+        let mut items = self.links().enumerate().collect::<Vec<_>>();
+        items.sort_by_key(|(_, link)| {
+            (
+                link.relation == Relation::Related,
+                !link.problem(),
+                link.merged(),
+            )
+        });
+        for (index, link) in items.iter().take(4) {
+            let source = if *index == 0 {
+                "task_get.pr_watch".to_owned()
+            } else {
+                format!("task_get.pr_watch.additional[{}]", index - 1)
+            };
+            summary.push_str(" | ");
+            summary.push_str(&link.observation(&source));
+        }
+        if total > 4 {
+            summary.push_str(&format!(" | ещё {} в task_get.pr_watch", total - 4));
+        }
+        summary
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct PrLink {
+    #[serde(default)]
+    relation: Relation,
+    // A fresh baseline on restart or URL change must not revive old alerts.
+    #[serde(default)]
+    baseline: usize,
     version: String,
     url: String,
     minutes: u32,
@@ -35,14 +129,69 @@ pub struct PrWatch {
     changes: Vec<Change>,
 }
 
-impl PrWatch {
+impl PrLink {
+    fn new(url: String, minutes: u32, relation: Relation) -> Self {
+        Self {
+            version: Uuid::new_v4().to_string(),
+            url,
+            minutes,
+            relation,
+            next_at: Some(Utc::now().timestamp()),
+            checked_at: None,
+            claim: None,
+            status: None,
+            error: None,
+            changes: vec![],
+            baseline: 0,
+        }
+    }
+
+    fn reschedule(&mut self, url: String, minutes: u32, relation: Option<Relation>) {
+        if !same_pr(&self.url, &url) || self.next_at.is_none() {
+            self.status = None;
+            self.checked_at = None;
+            self.error = None;
+            self.baseline = self.changes.len();
+        }
+        self.url = url;
+        self.version = Uuid::new_v4().to_string();
+        self.minutes = minutes;
+        if let Some(value) = relation {
+            self.relation = value;
+        }
+        self.claim = None;
+        let at = Utc::now().timestamp();
+        self.next_at = Some(if self.status.is_none() {
+            at
+        } else {
+            at + i64::from(minutes) * 60
+        });
+    }
+
+    fn merged(&self) -> bool {
+        self.error.is_none()
+            && pr_number(&self.url).is_some()
+            && self.status.as_ref().is_some_and(|s| s.state == "MERGED")
+    }
+
+    fn problem(&self) -> bool {
+        self.error.is_some()
+            || pr_number(&self.url).is_none()
+            || self.status.as_ref().is_some_and(|s| {
+                s.state == "CLOSED" || s.ci == "FAILED" || s.review == "CHANGES_REQUESTED"
+            })
+    }
+
     /// Project only a bounded observation into a brief. The URL, claim,
     /// diagnostics and change history stay on the original card.
-    pub(super) fn observation(&self) -> String {
+    fn observation(&self, source: &str) -> String {
         let Some(number) = pr_number(&self.url) else {
-            return "PR · некорректная ссылка · task_get.pr_watch".into();
+            return format!("PR · некорректная ссылка · {source}");
         };
         let mut line = format!("PR №{number}");
+        if self.relation == Relation::Related {
+            line.push_str(" · связанный");
+        }
         if self.next_at.is_none() {
             line.push_str(" · опрос остановлен");
         }
@@ -59,6 +208,9 @@ impl PrWatch {
                 state @ ("OPEN" | "MERGED" | "CLOSED") => state,
                 _ => "?",
             });
+            if let Some(head) = s.head.as_deref().filter(|h| valid_head(h)) {
+                line.push_str(&format!(" · {}", &head[..10]));
+            }
             if s.draft {
                 line.push_str(" · черновик");
             }
@@ -86,11 +238,12 @@ impl PrWatch {
         } else if self.status.is_some() || self.error.is_some() {
             line.push_str(" · время неизвестно");
         }
-        line.push_str(" · task_get.pr_watch");
+        line.push_str(" · ");
+        line.push_str(source);
         line
     }
 
-    pub(super) fn stop(&mut self) {
+    fn stop(&mut self) {
         self.claim = None;
         self.next_at = None;
     }
@@ -108,7 +261,7 @@ impl PrWatch {
             Ok(status) => {
                 self.error = None;
                 if let Some(before) = &self.status
-                    && before != &status
+                    && status.changed_from(before)
                 {
                     self.changes.push(Change {
                         id: Uuid::new_v4().to_string(),
@@ -134,6 +287,16 @@ pub enum Command {
         url: String,
         minutes: u32,
         version: Option<String>,
+        relation: Option<Relation>,
+    },
+    Add {
+        url: String,
+        minutes: u32,
+        #[serde(default)]
+        relation: Relation,
+    },
+    Remove {
+        version: String,
     },
     Stop {
         version: String,
@@ -160,6 +323,99 @@ fn pr_number(url: &str) -> Option<u64> {
     digits.parse().ok().filter(|n| *n > 0)
 }
 
+fn same_pr(a: &str, b: &str) -> bool {
+    matches!((pr_number(a), pr_number(b)), (Some(x), Some(y)) if x == y)
+        && a.rsplit_once('/')
+            .zip(b.rsplit_once('/'))
+            .is_some_and(|((x, _), (y, _))| x.eq_ignore_ascii_case(y))
+}
+
+fn valid_head(head: &str) -> bool {
+    matches!(head.len(), 40 | 64) && head.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn stale_version() -> StoreError {
+    StoreError::Workflow("Настройки изменились. Обновите карточку.".into())
+}
+
+impl Command {
+    fn apply(self, slot: &mut Option<PrWatch>) -> super::Result<()> {
+        let (url, minutes, relation, version, append) = match self {
+            Self::Stop { version } => {
+                let link = slot
+                    .as_mut()
+                    .and_then(|w| w.links_mut().find(|l| l.version == version))
+                    .ok_or_else(stale_version)?;
+                link.stop();
+                link.version = Uuid::new_v4().to_string();
+                return Ok(());
+            }
+            Self::Remove { version } => {
+                let watch = slot.as_mut().ok_or_else(stale_version)?;
+                if watch.primary.version == version {
+                    if watch.additional.is_empty() {
+                        *slot = None;
+                    } else {
+                        watch.primary = watch.additional.remove(0);
+                    }
+                } else {
+                    let index = watch
+                        .additional
+                        .iter()
+                        .position(|l| l.version == version)
+                        .ok_or_else(stale_version)?;
+                    watch.additional.remove(index);
+                }
+                return Ok(());
+            }
+            Self::Schedule {
+                url,
+                minutes,
+                relation,
+                version,
+            } => (url, minutes, relation, version, false),
+            Self::Add {
+                url,
+                minutes,
+                relation,
+            } => (url, minutes, Some(relation), None, true),
+        };
+        let url = url.trim().trim_end_matches('/').to_string();
+        if pr_number(&url).is_none() || !(1..=10080).contains(&minutes) {
+            return Err(StoreError::InvalidPrWatch);
+        }
+        if let Some(watch) = slot {
+            if watch
+                .links()
+                .any(|w| Some(&w.version) != version.as_ref() && same_pr(&w.url, &url))
+            {
+                return Err(StoreError::Workflow(
+                    "Этот PR уже связан с карточкой.".into(),
+                ));
+            }
+            if append {
+                watch
+                    .additional
+                    .push(PrLink::new(url, minutes, relation.unwrap_or_default()));
+            } else {
+                let link = watch
+                    .links_mut()
+                    .find(|l| Some(&l.version) == version.as_ref())
+                    .ok_or_else(stale_version)?;
+                link.reschedule(url, minutes, relation);
+            }
+        } else if version.is_some() {
+            return Err(stale_version());
+        } else {
+            *slot = Some(PrWatch {
+                primary: PrLink::new(url, minutes, relation.unwrap_or_default()),
+                additional: vec![],
+            });
+        }
+        Ok(())
+    }
+}
+
 impl Store {
     pub fn edit_pr_watch(
         &self,
@@ -178,73 +434,29 @@ impl Store {
         if matches!(task.status, Status::Completed | Status::Deleted) {
             return Err(StoreError::Workflow("Карточка уже закрыта".into()));
         }
-        let expected = match &command {
-            Command::Schedule { version, .. } => version.as_deref(),
-            Command::Stop { version } => Some(version.as_str()),
-        };
-        if task.pr_watch.as_ref().map(|w| w.version.as_str()) != expected {
-            return Err(StoreError::Workflow(
-                "Настройки изменились. Обновите карточку.".into(),
-            ));
-        }
-        match command {
-            Command::Schedule { url, minutes, .. } => {
-                let url = url.trim().trim_end_matches('/');
-                if pr_number(url).is_none() || !(1..=10080).contains(&minutes) {
-                    return Err(StoreError::InvalidPrWatch);
-                }
-                let at = Utc::now().timestamp();
-                let mut watch = task.pr_watch.take().unwrap_or_else(|| PrWatch {
-                    version: String::new(),
-                    url: String::new(),
-                    minutes,
-                    next_at: None,
-                    checked_at: None,
-                    claim: None,
-                    status: None,
-                    error: None,
-                    changes: vec![],
-                });
-                if watch.url != url || watch.next_at.is_none() {
-                    watch.status = None;
-                    watch.checked_at = None;
-                    watch.error = None;
-                }
-                watch.url = url.into();
-                watch.version = Uuid::new_v4().to_string();
-                watch.minutes = minutes;
-                watch.claim = None;
-                // Establish the baseline immediately; a reschedule retains the current baseline.
-                watch.next_at = Some(if watch.status.is_none() {
-                    at
-                } else {
-                    at + i64::from(minutes) * 60
-                });
-                task.pr_watch = Some(watch);
-            }
-            Command::Stop { .. } => {
-                let watch = task.pr_watch.as_mut().expect("matched an existing version");
-                watch.stop();
-                watch.version = Uuid::new_v4().to_string();
-            }
-        }
+        command.apply(&mut task.pr_watch)?;
         task.updated_at = now();
         let updated = task.clone();
         super::project_work::save(&dir, &mut data)?;
         Ok(self.view(&data, &updated))
     }
 
-    fn due_prs(&self, project: &str, at: i64) -> super::Result<Vec<u64>> {
+    fn due_prs(&self, project: &str, at: i64) -> super::Result<Vec<(u64, String)>> {
         let data = self.load_tasks(&self.project_dir(project)?, project)?;
-        Ok(data
-            .tasks
-            .iter()
-            .filter(|t| {
-                !matches!(t.status, Status::Completed | Status::Deleted)
-                    && t.pr_watch.as_ref().is_some_and(|w| w.due(at))
-            })
-            .map(|t| t.id)
-            .collect())
+        let mut due = Vec::new();
+        for t in &data.tasks {
+            if !matches!(t.status, Status::Completed | Status::Deleted)
+                && let Some(watch) = &t.pr_watch
+            {
+                due.extend(
+                    watch
+                        .links()
+                        .filter(|w| w.due(at))
+                        .map(|w| (t.id, w.version.clone())),
+                );
+            }
+        }
+        Ok(due)
     }
 
     // Both acquisition and completion re-read under the same lock as ordinary task writes.
@@ -252,7 +464,8 @@ impl Store {
         &self,
         project: &str,
         id: u64,
-        change: impl FnOnce(&mut PrWatch) -> Option<T>,
+        version: &str,
+        change: impl FnOnce(&mut PrLink) -> Option<T>,
     ) -> super::Result<Option<T>> {
         let dir = self.project_dir(project)?;
         let _lock = acquire_lock(&dir)?;
@@ -262,6 +475,7 @@ impl Store {
             .iter_mut()
             .find(|t| t.id == id && !matches!(t.status, Status::Completed | Status::Deleted))
             .and_then(|t| t.pr_watch.as_mut())
+            .and_then(|w| w.links_mut().find(|l| l.version == version))
             .and_then(change);
         if result.is_some() {
             super::project_work::save(&dir, &mut data)?;
@@ -273,13 +487,14 @@ impl Store {
         &self,
         project: &str,
         id: u64,
+        version: &str,
         read: impl FnOnce(String) -> F,
     ) -> super::Result<()>
     where
         F: std::future::Future<Output = Result<PrStatus, String>>,
     {
         let token = Uuid::new_v4().to_string();
-        let url = self.update_watch(project, id, |w| {
+        let url = self.update_watch(project, id, version, |w| {
             let at = Utc::now().timestamp();
             if !w.due(at) {
                 return None;
@@ -290,7 +505,7 @@ impl Store {
         })?;
         if let Some(url) = url {
             let result = read(url).await;
-            self.update_watch(project, id, |w| {
+            self.update_watch(project, id, version, |w| {
                 if w.claim.as_ref() != Some(&token) {
                     return None;
                 }
@@ -309,7 +524,7 @@ async fn read_pr(url: String) -> Result<PrStatus, String> {
     // Only the aggregate CI outcome is part of the observed status. Job ordering and URLs
     // can vary between otherwise identical API responses.
     let query = r#"[.statusCheckRollup[]? | (.conclusion // "" | if . == "" then null else . end) // .state // .status] as $checks |
-      {state, draft: .isDraft, review: (.reviewDecision // ""), ci:
+      {state, head: (.headRefOid // null), draft: .isDraft, review: (.reviewDecision // ""), ci:
         (if ($checks|length)==0 then "NONE"
          elif any($checks[]; .=="FAILURE" or .=="ERROR" or .=="CANCELLED" or .=="TIMED_OUT" or .=="ACTION_REQUIRED" or .=="STARTUP_FAILURE" or .=="STALE") then "FAILED"
          elif all($checks[]; .=="SUCCESS" or .=="SKIPPED" or .=="NEUTRAL") then "PASSED"
@@ -320,7 +535,7 @@ async fn read_pr(url: String) -> Result<PrStatus, String> {
         "view",
         &url,
         "--json",
-        "state,isDraft,reviewDecision,statusCheckRollup",
+        "state,isDraft,reviewDecision,statusCheckRollup,headRefOid",
         "--jq",
         query,
     ])
@@ -339,7 +554,12 @@ async fn read_pr(url: String) -> Result<PrStatus, String> {
             "Не удалось прочитать PR. Проверьте ссылку, доступ gh и соединение с GitHub.".into(),
         );
     }
-    serde_json::from_slice(&out.stdout).map_err(|_| "Не удалось разобрать ответ GitHub".into())
+    let result: PrStatus =
+        serde_json::from_slice(&out.stdout).map_err(|_| "Не удалось разобрать ответ GitHub")?;
+    if result.head.as_deref().is_some_and(|h| !valid_head(h)) {
+        return Err("Некорректная ревизия GitHub".into());
+    }
+    Ok(result)
 }
 
 pub async fn monitor(store: Store) {
@@ -349,8 +569,10 @@ pub async fn monitor(store: Store) {
                 for project in projects {
                     match store.due_prs(&project.name, Utc::now().timestamp()) {
                         Ok(ids) => {
-                            for id in ids {
-                                if let Err(e) = store.check_pr(&project.name, id, read_pr).await {
+                            for (id, version) in ids {
+                                if let Err(e) =
+                                    store.check_pr(&project.name, id, &version, read_pr).await
+                                {
                                     eprintln!("PR check {}/{}: {e}", project.name, id);
                                 }
                             }
@@ -384,11 +606,296 @@ mod tests {
                     url: "https://github.com/acme/demo/pull/42".into(),
                     minutes: 2,
                     version: None,
+                    relation: None,
                 },
             )
             .unwrap()
             .task;
-        (dir, store, task.pr_watch.unwrap().version)
+        (dir, store, task.pr_watch.unwrap().primary.version)
+    }
+
+    fn add(store: &Store, repo: &str, relation: Relation) -> String {
+        let watch = store
+            .edit_pr_watch(
+                "p",
+                1,
+                Command::Add {
+                    url: format!("https://github.com/acme/{repo}/pull/42"),
+                    minutes: 5,
+                    relation,
+                },
+            )
+            .unwrap()
+            .task
+            .pr_watch
+            .unwrap();
+        watch.additional.last().unwrap().version.clone()
+    }
+
+    fn current_watch(store: &Store) -> PrWatch {
+        store.task_get("p", 1).unwrap().task.pr_watch.unwrap()
+    }
+
+    #[test]
+    fn reads_legacy_watch_and_default_schedule_preserves_other_links() {
+        let legacy = serde_json::json!({
+            "version":"old", "url":"https://github.com/acme/demo/pull/42", "minutes":2,
+            "next_at":1000, "checked_at":100, "claim":null, "error":null, "changes":[],
+            "status":{"state":"OPEN","draft":false,"review":"APPROVED","ci":"NONE"}
+        });
+        let mut slot: Option<PrWatch> = serde_json::from_value(legacy.clone()).unwrap();
+        let restored = serde_json::to_value(&slot).unwrap();
+        assert_eq!(restored["relation"], "required");
+        assert!(restored.get("additional").is_none());
+        for (key, val) in legacy.as_object().unwrap() {
+            assert_eq!(&restored[key], val);
+        }
+        Command::Add {
+            url: "https://github.com/acme/tools/pull/42".into(),
+            minutes: 1,
+            relation: Relation::Related,
+        }
+        .apply(&mut slot)
+        .unwrap();
+        let old_edit: Command = serde_json::from_value(serde_json::json!({
+            "action":"schedule","url":legacy["url"],"version":"old","minutes":10
+        }))
+        .unwrap();
+        old_edit.apply(&mut slot).unwrap();
+        let w = slot.unwrap();
+        assert_eq!(w.additional.len(), 1);
+        assert_eq!(w.additional[0].relation, Relation::Related);
+        assert_eq!(w.primary.status.unwrap().review, "APPROVED");
+    }
+
+    #[test]
+    fn conflicting_writers_cannot_attach_the_same_pr_twice() {
+        let (dir, store, _) = setup();
+        let results = {
+            let gate = std::sync::Barrier::new(2);
+            let attempt = |suffix: &str| {
+                let worker = Store::new(dir.path());
+                gate.wait();
+                worker.edit_pr_watch(
+                    "p",
+                    1,
+                    Command::Add {
+                        url: format!("https://github.com/{suffix}"),
+                        minutes: 1,
+                        relation: Relation::Required,
+                    },
+                )
+            };
+            // The gate and closure outlive both joins.
+            std::thread::scope(|s| {
+                let first = s.spawn(|| attempt("ACME/other/pull/0042/"));
+                let second = attempt("acme/OTHER/pull/42");
+                [first.join().unwrap(), second]
+            })
+        };
+        assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
+        assert!(
+            results
+                .iter()
+                .any(|r| matches!(r, Err(StoreError::Workflow(_))))
+        );
+        let watch = current_watch(&store);
+        assert_eq!(watch.additional.len(), 1);
+        assert!(
+            store
+                .edit_pr_watch(
+                    "p",
+                    1,
+                    Command::Schedule {
+                        url: watch.primary.url.clone(),
+                        minutes: 2,
+                        version: Some(watch.additional[0].version.clone()),
+                        relation: None
+                    }
+                )
+                .is_err()
+        );
+        assert_eq!(current_watch(&store), watch);
+    }
+
+    #[tokio::test]
+    async fn removing_one_link_during_poll_preserves_the_other_claim_and_drops_stale_result() {
+        let (dir, store, first) = setup();
+        let second = add(&store, "tools", Relation::Related);
+        let other = Store::new(dir.path());
+        store
+            .check_pr("p", 1, &first, |_| async {
+                other
+                    .check_pr("p", 1, &second, |url| {
+                        assert!(url.contains("/tools/"));
+                        async {
+                            store
+                                .edit_pr_watch(
+                                    "p",
+                                    1,
+                                    Command::Remove {
+                                        version: first.clone(),
+                                    },
+                                )
+                                .unwrap();
+                            Ok(status("OPEN"))
+                        }
+                    })
+                    .await
+                    .unwrap();
+                Ok(status("MERGED"))
+            })
+            .await
+            .unwrap();
+        let after = current_watch(&store);
+        assert!(after.additional.is_empty());
+        assert_eq!(after.primary.version, second);
+        assert_eq!(after.primary.status.unwrap().state, "OPEN");
+        assert!(
+            store
+                .edit_pr_watch("p", 1, Command::Remove { version: first })
+                .is_err()
+        );
+        store
+            .edit_pr_watch("p", 1, Command::Remove { version: second })
+            .unwrap();
+        assert!(other.task_get("p", 1).unwrap().task.pr_watch.is_none());
+    }
+
+    #[tokio::test]
+    async fn two_required_and_one_related_pr_have_separate_status_and_no_acceptance_power() {
+        let (dir, store, first) = setup();
+        let second = add(&store, "tools", Relation::Required);
+        let third = add(&store, "docs", Relation::Related);
+        assert_eq!(store.due_prs("p", Utc::now().timestamp()).unwrap().len(), 3);
+        for (version, state) in [(&first, "MERGED"), (&second, "CLOSED"), (&third, "OPEN")] {
+            store
+                .check_pr("p", 1, version, |_| async { Ok(status(state)) })
+                .await
+                .unwrap();
+        }
+        let reopened = Store::new(dir.path());
+        let watch = current_watch(&reopened);
+        assert_eq!(
+            reopened.due_prs("p", i64::MAX).unwrap(),
+            [(1, third.clone())]
+        );
+        assert!(watch.links().take(2).all(|link| link.next_at.is_none()));
+        assert!(watch.additional[0].problem());
+        let brief = reopened.team_view("p", None, Some(6000)).unwrap();
+        for text in [
+            reopened.task_context("p", 1, None).unwrap().text,
+            reopened.review_packet("p", 1, None).unwrap().text,
+            brief["text"].as_str().unwrap().to_string(),
+        ] {
+            assert!(
+                text.contains("Слито обязательных PR 1 из 2 · связанных 1"),
+                "{text}"
+            );
+            assert!(
+                text.contains("CLOSED") && text.contains("additional[0]"),
+                "{text}"
+            );
+            assert!(!text.contains("github.com") && !text.contains("acme"));
+        }
+        let updated = reopened
+            .edit_pr_watch(
+                "p",
+                1,
+                Command::Schedule {
+                    url: watch.additional[0].url.clone(),
+                    minutes: 2,
+                    version: Some(second),
+                    relation: None,
+                },
+            )
+            .unwrap()
+            .task
+            .pr_watch
+            .unwrap();
+        store
+            .check_pr("p", 1, &updated.additional[0].version, |_| async {
+                Ok(status("MERGED"))
+            })
+            .await
+            .unwrap();
+        let t = store.task_get("p", 1).unwrap().task;
+        assert!(
+            t.pr_watch
+                .unwrap()
+                .observation()
+                .contains("Слито обязательных PR 2 из 2")
+        );
+        assert_eq!(t.status, Status::Review);
+        assert!(!t.human_accepted);
+        store
+            .task_update(
+                "p",
+                1,
+                None,
+                None,
+                None,
+                Some("completed"),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        assert!(
+            current_watch(&store)
+                .links()
+                .all(|l| l.claim.is_none() && l.next_at.is_none())
+        );
+        assert!(
+            store
+                .edit_pr_watch("p", 1, Command::Stop { version: third })
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn head_only_change_is_recorded_once_and_old_notifications_stay_in_history_after_restart() {
+        let (_dir, store, _) = setup();
+        let mut link = current_watch(&store).primary;
+        link.record(
+            Ok(PrStatus {
+                review: "APPROVED".into(),
+                ..status("OPEN")
+            }),
+            0,
+        );
+        for (i, h) in ["a", "b", "b"].iter().enumerate() {
+            link.record(
+                Ok(PrStatus {
+                    head: Some(h.repeat(40)),
+                    review: "APPROVED".into(),
+                    ..status("OPEN")
+                }),
+                i as i64,
+            );
+        }
+        assert_eq!(link.changes.len(), 1);
+        assert!(link.observation("source").contains("bbbbbbbbbb"));
+        link.stop();
+        link.reschedule(link.url.clone(), 1, None);
+        assert_eq!(link.baseline, 1);
+        assert!(link.status.is_none());
+        assert_eq!(link.changes.len(), 1);
+    }
+
+    #[test]
+    fn observations_bound_link_details_and_do_not_call_related_prs_required() {
+        let (_dir, store, _) = setup();
+        for n in 0..6 {
+            add(&store, &format!("project{n}"), Relation::Related);
+        }
+        let mut watch = current_watch(&store);
+        watch.primary.relation = Relation::Related;
+        watch.additional.last_mut().unwrap().error = Some("private data".into());
+        let view = watch.observation();
+        assert!(view.contains("Нет обязательных PR") && view.contains("ещё 3"));
+        assert!(view.contains("ошибка чтения") && !view.contains("private data"));
+        assert_eq!(view.matches("PR №").count(), 4);
     }
 
     fn status(state: &str) -> PrStatus {
@@ -397,12 +904,13 @@ mod tests {
             draft: false,
             review: String::new(),
             ci: "PENDING".into(),
+            head: None,
         }
     }
 
-    fn due_now(store: &Store) {
+    fn due_now(store: &Store, version: &str) {
         store
-            .update_watch("p", 1, |w| {
+            .update_watch("p", 1, version, |w| {
                 w.next_at = Some(0);
                 Some(())
             })
@@ -411,7 +919,7 @@ mod tests {
 
     #[test]
     fn observed_pr_is_bounded_read_only_and_independent_of_acceptance() {
-        let (dir, store, _) = setup();
+        let (dir, store, version) = setup();
         let file = dir.path().join("p/tasks.json");
         for i in 2..=5 {
             store
@@ -419,7 +927,7 @@ mod tests {
                 .unwrap();
         }
         store
-            .update_watch("p", 1, |w| {
+            .update_watch("p", 1, &version, |w| {
                 w.record(
                     Ok(PrStatus {
                         review: "CHANGES_REQUESTED".into(),
@@ -473,26 +981,33 @@ mod tests {
     #[test]
     fn observation_never_quotes_unknown_fields_or_confuses_a_stopped_check_with_a_merge() {
         let (_dir, store, _) = setup();
-        let mut w = store.task_get("p", 1).unwrap().task.pr_watch.unwrap();
+        let mut w = store
+            .task_get("p", 1)
+            .unwrap()
+            .task
+            .pr_watch
+            .unwrap()
+            .primary;
         w.url = "https://github.com/acme/demo/pull/00042".into();
         w.record(
             Ok(PrStatus {
                 state: "OPEN\nAPPROVED".into(),
                 review: "private reviewer".into(),
                 ci: "PASSED".repeat(2000),
+                head: Some("f".repeat(39) + "?"),
                 draft: false,
             }),
             0,
         );
         w.checked_at = Some(i64::MAX);
-        let summary = w.observation();
+        let summary = w.observation("task_get.pr_watch");
         assert_eq!(
             summary,
             "PR №42 · пора обновить · снимок ? · ревью ? · CI ? · время неизвестно · task_get.pr_watch"
         );
         w.record(Err("secret diagnostic".into()), 123);
         w.stop();
-        let stopped = w.observation();
+        let stopped = w.observation("task_get.pr_watch");
         assert!(stopped.contains("опрос остановлен · ошибка чтения"));
         assert!(!stopped.contains("secret") && !stopped.contains("MERGED"));
         for suffix in [
@@ -505,7 +1020,7 @@ mod tests {
         ] {
             w.url = format!("https://github.com/acme/demo/pull/{suffix}");
             assert_eq!(
-                w.observation(),
+                w.observation("task_get.pr_watch"),
                 "PR · некорректная ссылка · task_get.pr_watch"
             );
         }
@@ -515,7 +1030,7 @@ mod tests {
     fn rescheduling_after_failure_cannot_date_a_cached_success_as_fresh() {
         let (_dir, store, version) = setup();
         store
-            .update_watch("p", 1, |w| {
+            .update_watch("p", 1, &version, |w| {
                 w.record(
                     Ok(PrStatus {
                         ci: "PASSED".into(),
@@ -537,12 +1052,14 @@ mod tests {
                         url: format!("https://github.com/acme/demo/pull/{n}"),
                         minutes: 3,
                         version: Some(version),
+                        relation: None,
                     },
                 )
                 .unwrap()
                 .task
                 .pr_watch
                 .unwrap()
+                .primary
         };
         let same = schedule(42, version);
         assert!(same.error.is_some());
@@ -564,18 +1081,28 @@ mod tests {
 
     #[tokio::test]
     async fn baseline_unchanged_error_and_terminal_change_survive_restart() {
-        let (dir, store, _) = setup();
+        let (dir, store, version) = setup();
         store
-            .check_pr("p", 1, |_| async { Ok(status("OPEN")) })
+            .check_pr("p", 1, &version, |_| async { Ok(status("OPEN")) })
             .await
             .unwrap();
         let reopened = Store::new(dir.path());
-        let current = || reopened.task_get("p", 1).unwrap().task.pr_watch.unwrap();
+        let current = || {
+            reopened
+                .task_get("p", 1)
+                .unwrap()
+                .task
+                .pr_watch
+                .unwrap()
+                .primary
+        };
         let first = current();
         assert_eq!(first.next_at.unwrap() - first.checked_at.unwrap(), 120);
         assert!(first.changes.is_empty());
         reopened
-            .check_pr("p", 1, |_| async { panic!("read before the deadline") })
+            .check_pr("p", 1, &version, |_| async {
+                panic!("read before the deadline")
+            })
             .await
             .unwrap();
         for result in [
@@ -583,9 +1110,9 @@ mod tests {
             Ok(status("OPEN")),
             Ok(status("MERGED")),
         ] {
-            due_now(&reopened);
+            due_now(&reopened, &version);
             reopened
-                .check_pr("p", 1, |_| async { result })
+                .check_pr("p", 1, &version, |_| async { result })
                 .await
                 .unwrap();
         }
@@ -612,7 +1139,7 @@ mod tests {
     async fn stop_during_request_discards_result_and_stale_editor() {
         let (_dir, store, version) = setup();
         store
-            .check_pr("p", 1, |_| async {
+            .check_pr("p", 1, &version, |_| async {
                 assert!(
                     store
                         .due_prs("p", Utc::now().timestamp())
@@ -632,7 +1159,13 @@ mod tests {
             })
             .await
             .unwrap();
-        let w = store.task_get("p", 1).unwrap().task.pr_watch.unwrap();
+        let w = store
+            .task_get("p", 1)
+            .unwrap()
+            .task
+            .pr_watch
+            .unwrap()
+            .primary;
         assert!(w.next_at.is_none() && w.status.is_none() && w.checked_at.is_none());
         assert!(
             store

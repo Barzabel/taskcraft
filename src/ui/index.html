@@ -268,11 +268,26 @@ code { font-size: 12px; color: var(--text); }
 .process-pair { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(240px,100%),1fr)); gap:14px; }
 .process-item img { max-width:100%; max-height:230px; object-fit:contain; }
 #process-error { margin:0 20px; }
-.pr-watch > summary, .pr-watch details > summary { cursor: pointer; }
-.pr-watch form { display: grid; gap: 8px; padding-top: 8px; }
-.pr-watch label { display: grid; gap: 4px; }
-.pr-watch { overflow-wrap: anywhere; }
-.pr-watch .form-footer { flex-wrap: wrap; }
+.pr-watch { margin: 16px 0 20px; overflow-wrap: anywhere; }
+.pr-watch summary { cursor: pointer; padding-block: 4px; }
+.pr-watch > summary { font-weight: 600; }
+.pr-watch details > summary { color: var(--accent); font-size: 13px; }
+.pr-entry { border-top: 1px solid var(--border); padding-block: 10px; }
+.pr-entry p { margin: 3px 0; }
+.pr-entry-head { display: flex; flex-wrap: wrap; gap: 4px 12px; justify-content: space-between; align-items: baseline; }
+.pr-entry-head a { color: var(--accent); font: 600 13px/1.5 var(--mono); }
+.pr-entry-head span { font-size: 12px; color: var(--text-2); }
+.pr-entry-head .form-error, .pr-watch .pr-remove { color: var(--err); }
+.pr-entry .pr-failed { color: var(--err); }
+.pr-entry .pr-merged { color: var(--ok); }
+.pr-entry .pr-history p { margin-block: 6px; font-size: 13px; }
+.pr-watch form, .pr-watch label { display: grid; min-width: 0; gap: 6px; }
+.pr-watch form { padding-block: 8px; gap: 10px; }
+.pr-watch .input { min-width: 0; }
+.pr-watch .form-footer { flex-wrap: wrap; border: none; padding: 0; margin: 2px 0 0; }
+.pr-options { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(158px, 100%), 1fr)); gap: 10px; }
+.card-pr-watch { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+.card-pr-watch.is-warning { color: var(--warn); background: var(--warn-bg); }
 /* ---------- attachments (#79) ---------- */
 .attachments { display: flex; flex-direction: column; gap: 16px; }
 .attachment { display: flex; flex-direction: column; gap: 6px; }
@@ -1364,9 +1379,7 @@ textarea.input.comment-input { min-height: 72px; }
     card.querySelector('.card-accepted').hidden = t.human_accepted !== true;
     const block = card.querySelector('.card-block');
     const waiting = waitingFor(t);
-    const pr = card.querySelector('.card-pr-watch');
-    pr.hidden = !t.pr_watch?.next_at;
-    if (!pr.hidden) pr.textContent = t.pr_watch.error ? 'PR · ошибка проверки' : 'PR · проверка ' + fmtDateTime(t.pr_watch.next_at * 1000);
+    prCard(card.querySelector('.card-pr-watch'), t.pr_watch);
     block.replaceChildren();
     block.hidden = waiting.length === 0;
     if (waiting.length) {
@@ -2561,6 +2574,38 @@ textarea.input.comment-input { min-height: 72px; }
     return name ? h('a', {href: url, target: '_blank', rel: 'noopener noreferrer', text: compact ? name : url}) :
       h('span', {class: 'form-error', text: 'Некорректная ссылка на GitHub PR'});
   }
+  function prLinks(w) {
+    return w ? [w, ...(Array.isArray(w.additional) ? w.additional.filter(Boolean) : [])] : [];
+  }
+  function prProblem(w) {
+    return !prName(w.url) || w.error != null || w.status?.state === 'CLOSED' ||
+      w.status?.ci === 'FAILED' || w.status?.review === 'CHANGES_REQUESTED';
+  }
+  function prSummary(links, compact) {
+    const required = links.filter(w => w.relation !== 'related');
+    const merged = required.filter(w => w.error == null && prName(w.url) && w.status?.state === 'MERGED').length;
+    const related = links.length - required.length;
+    if (!required.length) return compact ? 'Связанных PR ' + related : 'Нет обязательных PR · связанных ' + related;
+    if (compact) return 'Слито PR ' + merged + ' из ' + required.length;
+    return 'Слито обязательных PR ' + merged + ' из ' + required.length + (related ? ' · связанных ' + related : '');
+  }
+  function prCard(chip, watch) {
+    const links = prLinks(watch);
+    chip.hidden = !links.length;
+    if (chip.hidden) return;
+    const issue = links.some(prProblem);
+    chip.classList.toggle('is-warning', issue);
+    chip.title = prSummary(links, false);
+    if (links.length === 1 && watch.relation !== 'related' && watch.next_at && !issue) {
+      chip.textContent = 'PR · проверка ' + fmtDateTime(watch.next_at * 1000);
+    } else {
+      chip.textContent = prSummary(links, true) + (issue ? ' · есть замечания' : '');
+    }
+  }
+  function prHead(status) {
+    return typeof status?.head === 'string' && /^(?:[\da-f]{40}|[\da-f]{64})$/i.test(status.head)
+      ? status.head.slice(0, 10) : '';
+  }
   function prStatusText(status) {
     if (!status || typeof status.draft !== 'boolean' ||
         !['OPEN', 'CLOSED', 'MERGED'].includes(status.state) ||
@@ -2571,23 +2616,23 @@ textarea.input.comment-input { min-height: 72px; }
       CHANGES_REQUESTED: 'Запрошены изменения', REVIEW_REQUIRED: 'Ждёт ревью',
       PASSED: 'CI прошёл', FAILED: 'CI не прошёл', PENDING: 'CI выполняется', NONE: 'Без проверок CI',
     };
-    return [labels[status.state], status.draft && 'Черновик', labels[status.review], labels[status.ci]].filter(Boolean).join(' · ');
+    return [labels[status.state], status.draft && 'Черновик', labels[status.review], labels[status.ci], prHead(status)].filter(Boolean).join(' · ');
   }
   const readPrUpdates = new Map();
   function showPrUpdates(tasks) {
     const panel = document.getElementById('pr-updates');
     const entries = [];
-    for (const t of tasks) {
-      const w = t.pr_watch;
-      if (!w || w.error != null || !Array.isArray(w.changes)) continue;
+    for (const t of tasks) for (const w of prLinks(t.pr_watch)) {
+      if (w.error != null || !Array.isArray(w.changes) || w.changes.length <= (w.baseline || 0)) continue;
       // History survives switching PRs and restarting a stopped watch on the same URL.
       const last = w.changes.at(-1);
       const name = prName(w.url), status = prStatusText(w.status);
-      if (!name || !status || typeof last?.id !== 'string' || !last.id || last.url !== w.url ||
-          !['state', 'draft', 'review', 'ci'].every(field => last.after?.[field] === w.status[field])) continue;
-      const key = 'taskcraft:pr-read:' + state.project + ':' + t.id;
+      if (!name || !status || typeof last?.id !== 'string' || !last.id || prName(last.url)?.toLowerCase() !== name.toLowerCase() ||
+          !['state', 'draft', 'review', 'ci', 'head'].every(field => last.after?.[field] === w.status[field])) continue;
+      const legacy = 'taskcraft:pr-read:' + state.project + ':' + t.id;
+      const key = legacy + ':' + name.toLowerCase();
       let seen = readPrUpdates.get(key);
-      try { seen = localStorage.getItem(key) || seen; } catch { /* use in-memory state */ }
+      try { seen = seen || localStorage.getItem(key) || localStorage.getItem(legacy); } catch { /* use in-memory state */ }
       if (seen !== last.id) entries.push({t, last, key,
         text: 'Изменение PR · ' + name + ' · ' + status + ' · Задача #' + t.id + ' ' + t.subject});
     }
@@ -2606,61 +2651,106 @@ textarea.input.comment-input { min-height: 72px; }
       return button;
     }));
   }
-  function prWatchField(t) {
-    const w = t.pr_watch;
-    const closed = t.status === 'completed' || t.status === 'deleted';
-    if (closed && !w) return null;
-    const details = h('details', {class: 'pr-watch'}, h('summary', {
-      text: w ? 'Наблюдение за PR' : 'Проверять GitHub PR',
+  function prConfig(t, w) {
+    const adding = !w && !!t.pr_watch;
+    const config = h('details', {class: 'pr-config'}, h('summary', {
+      text: w ? 'Настроить проверку' : adding ? 'Добавить ещё PR' : 'Задать ссылку и интервал',
     }));
-    if (w) {
-      details.open = true;
+    if (!t.pr_watch) config.open = true;
+    const url = h('input', {type: 'url', class: 'input', required: true,
+      placeholder: 'Вставьте полный адрес PR', value: w?.url || ''});
+    const minutes = h('input', {type: 'number', class: 'input', min: 1, max: 10080, required: true, value: w?.minutes || 2});
+    const relation = h('select', {class: 'input'},
+      h('option', {value: 'required', text: 'Обязательный'}),
+      h('option', {value: 'related', text: 'Связанный'}));
+    relation.value = w?.relation || 'required';
+    const save = h('button', {class: 'btn btn-primary', type: 'submit',
+      text: w?.next_at ? 'Сохранить' : adding ? 'Добавить PR' : 'Начать наблюдение'});
+    const stop = h('button', {class: 'btn btn-quiet', type: 'button', text: 'Остановить'});
+    const remove = h('button', {class: 'btn btn-quiet pr-remove', type: 'button', text: 'Отвязать'});
+    const cancel = h('button', {class: 'btn btn-quiet', type: 'button', text: 'Отмена'});
+    const error = h('p', {class: 'form-error', role: 'alert', hidden: true});
+    const form = h('form', {}, h('label', {}, 'Ссылка на PR', url),
+      h('div', {class: 'pr-options'}, h('label', {}, 'Связь с задачей', relation),
+        h('label', {}, 'Интервал, минуты', minutes)),
+      h('div', {class: 'form-footer'}, save, w?.next_at ? stop : null, w ? remove : null, cancel), error);
+    const submit = async payload => {
+      form.setAttribute('aria-busy', 'true');
+      error.hidden = true;
+      for (const control of form.elements) control.disabled = true;
+      try {
+        const project = state.project;
+        await postJson('/api/tasks/' + t.id + '/pr-watch?project=' + encodeURIComponent(project), payload);
+        if (state.project === project) {
+          delete form.dataset.dirty;
+          config.open = false;
+          schedule(0);
+        }
+      } catch (e) { error.textContent = e.message; error.hidden = false; }
+      finally {
+        form.removeAttribute('aria-busy');
+        for (const control of form.elements) control.disabled = false;
+      }
+    };
+    form.oninput = () => { form.dataset.dirty = 'true'; };
+    form.onsubmit = event => {
+      event.preventDefault();
+      submit({action: adding ? 'add' : 'schedule', url: url.value, minutes: minutes.valueAsNumber,
+        relation: relation.value, ...(w ? {version: w.version} : {})});
+    };
+    stop.onclick = () => submit({action: 'stop', version: w.version});
+    remove.onclick = () => {
+      if (window.confirm('Отвязать ' + (prName(w.url) || 'PR') + ' и удалить историю этой связи из карточки?')) {
+        submit({action: 'remove', version: w.version});
+      }
+    };
+    cancel.onclick = () => {
+      form.reset();
+      relation.value = w?.relation || 'required';
+      error.hidden = true;
+      delete form.dataset.dirty;
+      config.open = false;
+      config.querySelector('summary').focus();
+      refreshDrawer();
+    };
+    config.append(form);
+    return config;
+  }
+  function prWatchField(t) {
+    const links = prLinks(t.pr_watch);
+    const closed = t.status === 'completed' || t.status === 'deleted';
+    if (closed && !links.length) return null;
+    const details = h('details', {class: 'pr-watch', open: links.length > 0}, h('summary', {
+      text: links.length ? prSummary(links, false) : 'Проверять GitHub PR',
+    }));
+    for (const w of links) {
       const status = prStatusText(w.status);
-      details.append(prLink(w.url),
-        h('p', {text: !w.status ? 'Ожидает первого результата' :
-          !status || !prName(w.url) ? 'Статус недоступен' :
-          w.error != null ? 'Предыдущий статус · ' + status : status}));
-      if (w.checked_at) details.append(h('p', {text: 'Последняя попытка: ' + fmtDateTime(w.checked_at * 1000)}));
-      details.append(h('p', {text: w.claim ? 'Проверка выполняется' :
-        w.next_at ? 'Следующая проверка: ' + fmtDateTime(w.next_at * 1000) : 'Наблюдение завершено'}));
-      if (w.error) details.append(h('p', {class: 'form-error', text: w.error}));
+      const section = h('div', {class: 'pr-entry'},
+        h('div', {class: 'pr-entry-head'}, prLink(w.url, true),
+          h('span', {text: w.relation === 'related' ? 'Связанный' : 'Обязательный'})),
+        h('p', {class: prProblem(w) ? 'pr-failed' : w.status?.state === 'MERGED' ? 'pr-merged' : '',
+          text: !w.status ? w.next_at && !w.error ? 'Ожидает первого результата' : 'Нет снимка' :
+            !status || !prName(w.url) ? 'Статус недоступен' :
+            w.error != null ? 'Предыдущий статус · ' + status : status}),
+        h('p', {class: 'field-hint', text: [
+          w.checked_at && 'Последняя попытка ' + fmtDateTime(w.checked_at * 1000),
+          w.claim ? 'Проверка выполняется' :
+            w.next_at ? 'Следующая проверка ' + fmtDateTime(w.next_at * 1000) : 'Наблюдение завершено',
+        ].filter(Boolean).join(' · ')}));
+      if (w.error) section.append(h('p', {class: 'form-error', text: w.error}));
       if (Array.isArray(w.changes) && w.changes.length) {
-        const history = h('details', {}, h('summary', {text: 'История изменений (' + w.changes.length + ')'}));
+        const history = h('details', {class: 'pr-history'}, h('summary', {text: 'История изменений (' + w.changes.length + ')'}));
         for (const change of [...w.changes].reverse()) {
           if (!change) continue;
           history.append(h('p', {}, prLink(change.url, true), ' · ' + fmtDateTime(change.at * 1000) + ' · ' +
             (prStatusText(change.before) || 'Нет данных') + ' → ' + (prStatusText(change.after) || 'Нет данных')));
         }
-        details.append(history);
+        section.append(history);
       }
+      if (!closed) section.append(prConfig(t, w));
+      details.append(section);
     }
-    if (!closed) {
-      const config = h('details', {}, h('summary', {text: w ? 'Настроить проверку' : 'Задать ссылку и интервал'}));
-      if (!w) config.open = true;
-      const url = h('input', {type: 'url', class: 'input', required: true,
-        placeholder: 'Вставьте полный адрес PR', value: w?.url || ''});
-      const minutes = h('input', {type: 'number', class: 'input', min: 1, max: 10080, required: true, value: w?.minutes || 2});
-      const save = h('button', {class: 'btn', type: 'submit', text: w?.next_at ? 'Сохранить' : 'Начать наблюдение'});
-      const stop = h('button', {class: 'btn btn-quiet', type: 'button', text: 'Остановить'});
-      const error = h('p', {class: 'form-error', role: 'alert', hidden: true});
-      const form = h('form', {}, h('label', {}, 'Ссылка на PR', url),
-        h('label', {}, 'Интервал, минуты', minutes),
-        h('div', {class: 'form-footer'}, save, w?.next_at ? stop : null), error);
-      const submit = async payload => {
-        save.disabled = stop.disabled = true;
-        try {
-          const project = state.project;
-          await postJson('/api/tasks/' + t.id + '/pr-watch?project=' + encodeURIComponent(project),
-            {...payload, version: w?.version || null});
-          if (state.project === project) { config.open = false; schedule(0); }
-        } catch (e) { error.textContent = e.message; error.hidden = false; }
-        finally { save.disabled = stop.disabled = false; }
-      };
-      form.onsubmit = e => { e.preventDefault(); submit({action: 'schedule', url: url.value, minutes: minutes.valueAsNumber}); };
-      stop.onclick = () => submit({action: 'stop'});
-      config.append(form);
-      details.append(config);
-    }
+    if (!closed) details.append(prConfig(t, null));
     return details;
   }
   function reviewField(t) {
@@ -2842,8 +2932,8 @@ textarea.input.comment-input { min-height: 72px; }
     // ввод в блоке передачи (§8.3) и уводить фокус из drawerBody.
     const snap = drawerSnapshot(id);
     if (snap !== null && snap === drawerSnap) { markOpen(id); return; }
-    if (el.drawerBody.querySelector('.comment-form [aria-busy="true"]') ||
-        el.drawerBody.contains(document.activeElement) && document.activeElement.matches('.pr-watch input')) {
+    if (el.drawerBody.querySelector('.comment-form [aria-busy="true"], .pr-watch form[aria-busy="true"], .pr-watch form[data-dirty]') ||
+        el.drawerBody.contains(document.activeElement) && document.activeElement.matches('.pr-watch input, .pr-watch select')) {
       invalidatePacket();
       markOpen(id);
       return;
