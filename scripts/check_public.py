@@ -16,10 +16,12 @@ EXAMPLE = re.compile(
     rb"""(?:file:[/]{3}etc/passwd|[C]:\\\\(?:cwd\\\\data|path\\\\taskcraft-cli\.exe))(?=$|['"\x60])""")
 SENSITIVE = re.compile(
     rb"(?<!\w)(?:sk-|gh[pousr]_|github_pat_)[a-zA-Z0-9._-]{22,}"
+    rb"|(?<![0-9])[0-9]{5,16}:[A-Za-z0-9_-]{30,}"
     rb"|-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----"
     rb"|https?://[^\s/:@]+:[^\s/@]+@")
 PRIVATE = re.compile(
     rb"^(?:data/|target/)|(?:^|/)(?:\.(?:codex|qwen|taskcraft|serena|playwright-mcp)/"
+    rb"|(?:telegram|slack)-users\.json$|.*\.sqlite(?:-.*)?$"
     rb"|\.env(?:\..*)?$|(?:agents|tasks)\.json$|.*\.jsonl$)", re.I)
 
 

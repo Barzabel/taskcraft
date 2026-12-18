@@ -175,6 +175,7 @@ pub enum AnswerChannel {
     #[default]
     Board,
     Slack,
+    Telegram,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -842,7 +843,8 @@ fn weekly_report(data: &TasksFile, end: i64) -> Value {
     let usage = json!({
         "asked": work.decisions.iter().filter(|d| within(d.asked_at)).count(),
         "answered": answers.clone().count(),
-        "slack_answers": answers.filter(|a| a.channel == AnswerChannel::Slack).count(),
+        "slack_answers": answers.clone().filter(|a| a.channel == AnswerChannel::Slack).count(),
+        "telegram_answers": answers.filter(|a| a.channel == AnswerChannel::Telegram).count(),
         "manual_runs": runs.clone().filter(|r| r.rule.is_none()).count(),
         "calendar_runs": runs.clone().filter(|r| r.key.starts_with("calendar:")).count(),
         "approval_runs": runs.filter(|r| r.key.starts_with("approval:")).count(),
@@ -1129,6 +1131,34 @@ mod tests {
         assert_eq!(summary["ids"], json!([]));
         assert_eq!(summary["counts"]["attention"], 0);
         assert!(!summary["text"].as_str().unwrap().contains("Again?"));
+    }
+
+    #[test]
+    fn telegram_answers_close_exactly_one_question_and_retain_the_original_channel() {
+        let (_root, store) = setup();
+        let question=action(&store,json!({"action":"ask","task":1,"assignee":"Ed","question":"Proceed?","choices":["Yes","No"]})).unwrap();
+        let answer = |channel: &str, text: &str| {
+            action(
+                &store,
+                json!({
+                    "action":"answer","decision":question["id"],"actor":"Ed","text":text,"channel":channel
+                }),
+            )
+        };
+        assert!(answer("telegram", "Maybe").is_err());
+        answer("telegram", "Yes").unwrap();
+        answer("telegram", "Yes").unwrap();
+        answer("board", "Yes").unwrap();
+        assert!(answer("slack", "No").is_err());
+        let snapshot = store.process_overview("p").unwrap();
+        assert_eq!(snapshot["decisions"][0]["answer"]["channel"], "telegram");
+        let usage = &snapshot["report"]["usage"];
+        assert_eq!(usage["telegram_answers"], 1);
+        assert_eq!(usage["slack_answers"], 0);
+        assert_eq!(usage["answered"], 1);
+        assert!(!store.task_get("p", 1).unwrap().task.human_accepted);
+        let old: Answer = serde_json::from_value(json!({"actor":"Ed","text":"OK","at":1})).unwrap();
+        assert_eq!(old.channel, AnswerChannel::Board);
     }
 
     #[test]

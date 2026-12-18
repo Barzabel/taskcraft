@@ -21,6 +21,7 @@ class PublicAudit(unittest.TestCase):
             (b"z" + b"--users-test", "local path"),
             (b"test" + b"@example.org", "email"),
             (b"sk-" + b"0" * 25, "possible credential"),
+            (b"123456789:" + b"x" * 35, "possible credential"),
         ]:
             self.assertIn(reason, checks(value))
 
@@ -60,9 +61,11 @@ class PublicAudit(unittest.TestCase):
             report = audit("--history", expected=1)
             self.assertIn("email", report)
             self.assertIn("local path", report)
-            Path(tmp, ".env").write_text("empty")
-            git("add", "-f", ".env")
-            self.assertIn("local data", audit(expected=1))
+            for name in ("telegram-users.json", "delivery.sqlite", "delivery.sqlite-wal", ".env"):
+                Path(tmp, name).write_text("empty")
+                git("add", "-f", name)
+                self.assertIn("local data", audit(expected=1))
+                git("reset", "-q", "--", name)
 
 
 if __name__ == "__main__":

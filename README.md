@@ -403,6 +403,15 @@ of the task shape; MCP `task_get` is the read path an agent uses to see that a t
 
 
 
+### Personal decision inbox
+
+Start `taskcraft-cli ui` and use **Процессы** to ask a named person a question.
+The optional [Telegram adapter](docs/project-workflows.md#ответ-в-личном-чате-telegram)
+supports `/questions`, selection or free text, preview, confirmation and cancellation
+in a mapped private chat. It runs locally with Python's standard library. By default
+it only counts pending questions locally. `--run` enables external Telegram delivery.
+Use one bot per project. Protect the token, user mapping and SQLite delivery file.
+
 ### Automatic GitHub PR checks
 
 Open an active task on the board, expand **Проверять GitHub PR**, enter a GitHub pull
@@ -672,6 +681,7 @@ python scripts/probe_decisions.py  # cross-project inbox on eight temporary proj
 python scripts/probe_shift.py    # offline crash, transfer, changed requirement and independent check
 python scripts/probe_coordination.py # three MCP processes, inbox, overlap, help, retry and read comparison
 python scripts/probe_request_counts.py # CLI, MCP, Qwen results, late receipts and replays, offline
+python scripts/probe_telegram.py     # local answer retry and race, simulated Telegram, no token
 python scripts/probe_pr_links.py     # local gh fixture built with rustc, add --real-interval for a minute-long poll
 python scripts/probe_continuity.py   # restart, verification of a Git revision and usage coverage
 python scripts/probe_mcp.py      # MCP stdio end-to-end probe → PROBE OK
@@ -709,4 +719,4 @@ Design docs: [storage & tools spec](docs/storage-and-tools-spec.md) · [UI spec]
 
 В **Процессы → Решения** собраны открытые вопросы и материалы на приёмку из всех проектов. Если карточка требует и ответа, и проверки версии, она появится один раз с двумя действиями. Чтобы увидеть только свои вопросы, введите имя в поле «Адресат». Чтобы проверить результат, откройте исходную карточку.
 
-В разделе **Процессы** также доступны шаблоны, дерево подзадач, правила запуска и недельный отчёт. Для ответов из рабочего чата есть отдельный адаптер Slack. [Сценарии, метрики и подключение Slack](docs/project-workflows.md)
+В разделе **Процессы** также доступны шаблоны, дерево подзадач, правила запуска и недельный отчёт. Ответы на вопросы можно передавать из Slack или личного чата Telegram. [Сценарии, метрики и подключение адаптеров](docs/project-workflows.md)

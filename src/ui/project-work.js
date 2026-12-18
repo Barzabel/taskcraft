@@ -286,7 +286,8 @@ window.TaskCraftProcesses = (() => {
           item(
             title(d.question),
             p(d.answer.text),
-            p(d.answer.actor + " · " + when(d.answer.at)),
+            p([d.answer.actor, d.answer.channel === "telegram" ? "Telegram" :
+              d.answer.channel === "slack" ? "Slack" : "Доска", when(d.answer.at)].join(" · ")),
           ),
         );
     });
@@ -694,7 +695,7 @@ window.TaskCraftProcesses = (() => {
     main.append(
       title("Использование процессов"),
       p(
-        `Вопросы за неделю: задано ${u.asked}, получено ответов ${u.answered}, из них через Slack ${u.slack_answers}.`,
+        `Вопросы за неделю: задано ${u.asked}, получено ответов ${u.answered}, через Slack ${u.slack_answers}, через Telegram ${u.telegram_answers || 0}.`,
       ),
       p(
         `Запуски шаблонов: вручную ${u.manual_runs}, по времени ${u.calendar_runs}, после приёмки ${u.approval_runs}.`,

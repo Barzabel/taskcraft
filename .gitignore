@@ -9,3 +9,7 @@ __pycache__/
 /.qwen/
 /.taskcraft/
 /.playwright-mcp/
+telegram-users.json
+slack-users.json
+*.sqlite
+*.sqlite-*
