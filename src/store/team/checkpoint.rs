@@ -190,6 +190,9 @@ impl Assignment {
         ts: &str,
     ) -> Result<bool> {
         required(&note)?;
+        // #108: checkpoint notes (including the runner's unaccepted-report
+        // fallback) share the comment-sized cap.
+        check_text_bytes("checkpoint note", &note, MAX_COMMENT_BYTES)?;
         let details = details.normalize(&note)?;
         if let Some(key) = &client_checkpoint_id {
             stats::validate_event_id(key).map_err(|_| conflict("invalid client_checkpoint_id"))?;

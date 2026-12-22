@@ -318,6 +318,8 @@ window.TaskCraftTeam = function ({
           metric('Прошли проверку', percent(row.acceptance_percent), row.accepted + ' из ' + row.reviewed + ' версий'),
           metric('Учтено расходов', amount(row), 'Запусков с ценой ' + row.priced_calls + ' из ' + row.calls)),
         hint(requests(row)),
+        ...(data.compacted ? [hint('История глубже 128 попыток на задачу свёрнута в агрегат (' + data.compacted.attempts +
+          ' попыток): итоги учитывают её, строки исполнителей и моделей — только живую историю. Точные интервалы занятости свёрнутой части недоступны.')] : []),
         timeline(selected),
         timeline(target, true),
         ...budgetSummary(data.budget),

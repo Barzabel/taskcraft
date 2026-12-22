@@ -1,0 +1,343 @@
+use super::*;
+
+fn setup(parent: bool) -> (tempfile::TempDir, Store, Manager) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::new(dir.path());
+    store.project_create("p").unwrap();
+    let models = json!({"version":1,"providers":{"local":{"kind":"openai","base_url":"http://127.0.0.1/v1"}},
+        "models":{"m":{"provider":"local","model":"offline","tier":"local"}},
+        "defaults":{"chain":["m"],"max_attempts":1}});
+    fs::write(dir.path().join("models.json"), models.to_string()).unwrap();
+    let mut policy = json!({"version":1,"project":"p","manager":"boss",
+        "profiles":{"dev":{"role":"developer","client":"codex","workdir":".",
+            "model_config":"models.json","reserve_microusd":10}}});
+    if parent {
+        policy["parent"] = 1.into()
+    } else {
+        policy["tasks"] = json!([2, 4, 5])
+    }
+    let path = dir.path().join("dispatch.json");
+    fs::write(&path, policy.to_string()).unwrap();
+    for (name, kind, parent, block) in [
+        ("board", "coordination", None, None),
+        ("one", "development", Some(1), None),
+        ("two", "development", None, None),
+        ("wait", "development", Some(1), Some(vec![2])),
+        ("design", "design", Some(1), None),
+    ] {
+        store
+            .task_create_with_parent(
+                "p",
+                name,
+                "",
+                Some("pending"),
+                None,
+                None,
+                block,
+                Some(kind),
+                parent,
+            )
+            .unwrap();
+    }
+    if parent {
+        let reg = store
+            .agent_register(
+                "p",
+                "boss",
+                Some("session"),
+                vec!["manager".into()],
+                vec![],
+                None,
+            )
+            .unwrap();
+        store.remember_local("p", &reg).unwrap();
+        let take = serde_json::from_value(json!({"operation":"take","id":1})).unwrap();
+        store
+            .agent_work("p", "boss", "session", take)
+            .unwrap()
+            .unwrap();
+    }
+    let manager = store
+        .bind_dispatch(Config::load(&path).unwrap(), None)
+        .unwrap();
+    (dir, store, manager)
+}
+
+#[test]
+fn concurrent_idempotent_intents_and_cancellation() {
+    let (_dir, s, m) = setup(false);
+    let answers = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..4)
+            .map(|_| scope.spawn(|| s.enqueue(&m, 2, "dev", "same").unwrap()))
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    let job = &answers[0];
+    assert!(answers.iter().all(|answer| answer == job));
+    assert_eq!(job["state"], "queued");
+    assert_eq!(s.jobs("p").unwrap().len(), 1);
+    assert!(s.enqueue(&m, 2, "dev", "different").is_err());
+    assert!(s.enqueue(&m, 3, "dev", "same").is_err());
+    let id = job["dispatch_id"].as_str();
+    assert_eq!(
+        s.dispatch_status(&m, id, true).unwrap()["state"],
+        "cancelled"
+    );
+    assert!(s.next_dispatch(m.config.clone()).unwrap().is_none());
+    assert_eq!(
+        s.enqueue(&m, 2, "dev", "same").unwrap()["state"],
+        "cancelled"
+    );
+    assert_eq!(s.task_get("p", 2).unwrap().task.status, Status::Pending);
+}
+
+#[test]
+fn enforces_scope_budget_dependencies_and_role_before_pickup() {
+    for parent in [false, true] {
+        let (_dir, s, m) = setup(parent);
+        for id in [1, 3, 4, 5] {
+            assert!(s.enqueue(&m, id, "dev", "one").is_err());
+        }
+        assert!(s.enqueue(&m, 2, "boss", "one").is_err());
+        assert!(s.enqueue(&m, 2, "dev", "../agent").is_err());
+        if parent {
+            // A project cannot enable a new budget while the parent is claimed.
+            assert_eq!(s.enqueue(&m, 2, "dev", "one").unwrap()["state"], "queued");
+            continue;
+        }
+        s.set_team_budget("p", Some(9)).unwrap();
+        assert!(s.enqueue(&m, 2, "dev", "one").is_err());
+        s.set_team_budget("p", Some(10)).unwrap();
+        s.enqueue(&m, 2, "dev", "one").unwrap();
+        s.set_team_budget("p", Some(9)).unwrap();
+        assert!(s.next_dispatch(m.config.clone()).unwrap().is_none());
+        assert_eq!(s.enqueue(&m, 2, "dev", "one").unwrap()["state"], "failed");
+    }
+}
+
+#[test]
+fn manager_replacement_does_not_inherit_intents_even_with_same_session_id() {
+    let (_dir, s, m) = setup(true);
+    s.enqueue(&m, 2, "dev", "one").unwrap();
+    s.agent_deregister("p", "boss", "session").unwrap();
+    let replacement = s
+        .agent_register(
+            "p",
+            "boss",
+            Some("session"),
+            vec!["manager".into()],
+            vec![],
+            None,
+        )
+        .unwrap();
+    s.remember_local("p", &replacement).unwrap();
+    assert!(s.dispatch_status(&m, None, false).is_err());
+    assert!(s.next_dispatch(m.config.clone()).unwrap().is_none());
+    assert!(s.jobs("p").unwrap()[0].state == State::Failed);
+}
+
+fn pickup(store: &Store, ticket: &Ticket) -> Result<Option<Receipt>> {
+    let reg = store.agent_register(
+        "p",
+        "dev",
+        Some("worker"),
+        vec!["developer".into()],
+        vec![],
+        None,
+    )?;
+    let skip = HashSet::new();
+    let mut filter = plan::PickupFilter::new(&skip, None).for_runner(&reg);
+    filter.ticket = Some(ticket);
+    let take = serde_json::from_value(json!({"operation":"take","id":2})).unwrap();
+    store.work_filtered("p", "dev", "worker", take, &mut filter, Capture::Current)
+}
+
+#[test]
+fn pickup_revalidates_task_and_cancellation_under_project_lock() {
+    for cancel in [false, true] {
+        let (_dir, s, m) = setup(false);
+        s.enqueue(&m, 2, "dev", "one").unwrap();
+        let ticket = s.next_dispatch(m.config.clone()).unwrap().unwrap();
+        if cancel {
+            s.dispatch_status(&m, Some(&ticket.id), true).unwrap();
+        } else {
+            let dir = s.project_dir("p").unwrap();
+            let _lock = acquire_lock(&dir).unwrap();
+            let mut data = s.load_tasks(&dir, "p").unwrap();
+            data.tasks[1].subject = "changed in the same timestamp".into();
+            project_work::save(&dir, &mut data).unwrap();
+        }
+        assert!(pickup(&s, &ticket).is_err());
+        assert_eq!(s.task_get("p", 2).unwrap().task.status, Status::Pending);
+        let receipt = s.finish_dispatch(&ticket, None).unwrap();
+        assert_eq!(
+            receipt["state"],
+            if cancel { "cancelled" } else { "failed" }
+        );
+    }
+}
+
+#[test]
+fn interrupted_worker_is_not_replayed_or_mistaken_for_success() {
+    let (_dir, s, m) = setup(false);
+    let guard = s.dispatch_lock("p").unwrap();
+    assert!(s.dispatch_lock("p").is_err());
+    s.enqueue(&m, 2, "dev", "one").unwrap();
+    let ticket = s.next_dispatch(m.config.clone()).unwrap().unwrap();
+    assert_eq!(pickup(&s, &ticket).unwrap().unwrap().attempt, 1);
+    drop(guard);
+    let _next = s.dispatch_lock("p").unwrap();
+    s.recover_dispatches("p").unwrap();
+    assert!(s.next_dispatch(m.config.clone()).unwrap().is_none());
+    assert_eq!(
+        s.enqueue(&m, 2, "dev", "one").unwrap()["state"],
+        "needs_review"
+    );
+}
+
+#[test]
+fn a_new_profile_cannot_read_or_cancel_jobs_from_another_scope() {
+    let (dir, s, m) = setup(false);
+    let response = s.enqueue(&m, 2, "dev", "one").unwrap();
+    let file = dir.path().join("dispatch.json");
+    let mut policy: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    policy["tasks"] = json!([3]);
+    fs::write(&file, policy.to_string()).unwrap();
+    let other = s.bind_dispatch(Config::load(&file).unwrap(), None).unwrap();
+    assert!(
+        s.dispatch_status(&other, response["dispatch_id"].as_str(), true)
+            .is_err()
+    );
+    assert_eq!(
+        s.dispatch_status(&other, None, false).unwrap()["recent"],
+        json!([])
+    );
+    assert!(s.next_dispatch(other.config).unwrap().is_none());
+    assert_eq!(s.enqueue(&m, 2, "dev", "one").unwrap()["state"], "failed");
+}
+
+#[test]
+fn manager_loss_after_claim_prevents_budget_admission() {
+    let (_dir, s, m) = setup(true);
+    s.enqueue(&m, 2, "dev", "one").unwrap();
+    let ticket = s.next_dispatch(m.config.clone()).unwrap().unwrap();
+    let receipt = pickup(&s, &ticket).unwrap().unwrap();
+    let worker = Worker {
+        agent: "dev".into(),
+        session: "worker".into(),
+        attempt: receipt.attempt,
+    };
+    let slot = journal::Journal::create(&s, "p", 2, &worker, "runner-1".into(), "m").unwrap();
+    s.agent_deregister("p", "boss", "session").unwrap();
+    let result = s.reserve_call(
+        "p",
+        worker,
+        2,
+        "runner-1".into(),
+        Some(10),
+        Some((&slot.call, Some(&ticket))),
+    );
+    assert!(result.is_err());
+    let data = s.load_tasks(&s.project_dir("p").unwrap(), "p").unwrap();
+    assert!(!has_runner_call(&data, 2));
+    assert!(data.work.budget.reservations().next().is_none());
+}
+
+// #107: a torn or unreadable dispatch journal is not proof of cancellation.
+// Only an authoritative read showing the job no longer running counts.
+#[test]
+fn transient_journal_reads_are_not_cancellation_but_real_cancel_is() {
+    let (_dir, s, m) = setup(false);
+    s.enqueue(&m, 2, "dev", "one").unwrap();
+    let ticket = s.next_dispatch(m.config.clone()).unwrap().unwrap();
+    let receipt = pickup(&s, &ticket).unwrap().unwrap();
+    assert!(!s.dispatch_cancelled(&ticket, receipt.attempt));
+    let journal = s.local_dir("p").unwrap().join("dispatch.json");
+    let good = fs::read(&journal).unwrap();
+    // A read racing the atomic replace can see torn JSON.
+    fs::write(&journal, b"{\"jobs\": [torn").unwrap();
+    assert!(s.jobs("p").is_err());
+    assert!(!s.dispatch_cancelled(&ticket, receipt.attempt));
+    fs::write(&journal, &good).unwrap();
+    assert!(!s.dispatch_cancelled(&ticket, receipt.attempt));
+    // A real cancellation still interrupts the attempt.
+    s.dispatch_status(&m, Some(&ticket.id), true).unwrap();
+    assert!(s.dispatch_cancelled(&ticket, receipt.attempt));
+    // A stale attempt number is no longer current either.
+    assert!(s.dispatch_cancelled(&ticket, receipt.attempt + 1));
+}
+
+#[cfg(windows)]
+#[test]
+fn sharing_violation_on_the_journal_is_not_cancellation() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let (_dir, s, m) = setup(false);
+    s.enqueue(&m, 2, "dev", "one").unwrap();
+    let ticket = s.next_dispatch(m.config.clone()).unwrap().unwrap();
+    let receipt = pickup(&s, &ticket).unwrap().unwrap();
+    let journal = s.local_dir("p").unwrap().join("dispatch.json");
+    // No sharing: every concurrent fs::read fails with a sharing violation,
+    // exactly the transient Io the MoveFileExW replace window produces.
+    let hold = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&journal)
+        .unwrap();
+    assert!(matches!(s.jobs("p"), Err(StoreError::Io(_))));
+    assert!(!s.dispatch_cancelled(&ticket, receipt.attempt));
+    drop(hold);
+    assert!(!s.dispatch_cancelled(&ticket, receipt.attempt));
+}
+
+// #113: the daemon's lock-free probe tolerates the same transient journal I/O
+// as #107's dispatch_cancelled — a probe error is "nothing ready this poll",
+// not a daemon exit. Once the journal is readable the queued job is picked up.
+#[cfg(windows)]
+#[test]
+fn sharing_violation_on_the_journal_does_not_kill_the_dispatch_probe() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let (_dir, s, m) = setup(false);
+    s.enqueue(&m, 2, "dev", "one").unwrap();
+    let journal = s.local_dir("p").unwrap().join("dispatch.json");
+    let hold = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&journal)
+        .unwrap();
+    assert!(matches!(s.jobs("p"), Err(StoreError::Io(_))));
+    assert!(s.next_dispatch(m.config.clone()).unwrap().is_none());
+    drop(hold);
+    let ticket = s.next_dispatch(m.config.clone()).unwrap().unwrap();
+    assert_eq!(ticket.task_id, 2);
+}
+
+// #113: a torn journal is "nothing ready" for the lock-free probe, but the
+// authoritative read under the project lock still reports real corruption.
+#[test]
+fn a_corrupt_journal_still_errors_under_the_project_lock() {
+    let (_dir, s, m) = setup(false);
+    s.enqueue(&m, 2, "dev", "one").unwrap();
+    let journal = s.local_dir("p").unwrap().join("dispatch.json");
+    let good = fs::read(&journal).unwrap();
+    fs::write(&journal, b"{\"jobs\": [torn").unwrap();
+    // The probe cannot prove readiness from a torn read; it reports nothing.
+    assert!(s.next_dispatch(m.config.clone()).unwrap().is_none());
+    fs::write(&journal, &good).unwrap();
+    // Restore a queued job, then corrupt the journal while a poll is blocked
+    // on the project lock: the authoritative read under the lock must error.
+    let dir = s.project_dir("p").unwrap();
+    let lock = acquire_lock(&dir).unwrap();
+    let probe = std::thread::scope(|scope| {
+        let handle = scope.spawn(|| s.next_dispatch(m.config.clone()));
+        // Let the poll pass the lock-free probe and block on the project lock.
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        fs::write(&journal, b"{\"jobs\": [torn").unwrap();
+        drop(lock);
+        handle.join().unwrap()
+    });
+    assert!(matches!(probe, Err(StoreError::Workflow(message))
+        if message.contains("invalid local dispatch journal")));
+}

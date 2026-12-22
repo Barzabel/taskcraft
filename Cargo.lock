@@ -1052,6 +1052,7 @@ dependencies = [
  "chrono",
  "clap",
  "csv",
+ "libc",
  "rmcp",
  "schemars",
  "serde",
@@ -1060,6 +1061,7 @@ dependencies = [
  "tokio",
  "url",
  "uuid",
+ "windows-sys",
 ]
 
 [[package]]

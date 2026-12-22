@@ -36,6 +36,9 @@ pub const DEFAULT_PORT: u16 = 7878;
 pub const START_HINT: &str = "write: human via UI; Ctrl+C to stop";
 const INDEX_HTML: &str = include_str!("ui/index.html");
 const MAX_HEAD_BYTES: usize = 16 * 1024;
+/// #98: a general ceiling on any request body, enforced before allocation so a
+/// local script cannot exhaust the UI server's memory with a huge Content-Length.
+const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 
 /// Exact §11 write-security and validation error texts (tests/probes assert them).
 const ERR_MEDIA_TYPE: &str = "unsupported media type: Content-Type must be application/json";
@@ -159,6 +162,17 @@ where
         })
         .transpose()?;
     if let Some(len) = content_length {
+        // #98: reject an oversized body before reading or allocating it.
+        if len > MAX_BODY_BYTES {
+            writer
+                .write_all(&json_response(
+                    413,
+                    &error_body("Тело запроса больше 8 МиБ."),
+                ))
+                .await?;
+            writer.flush().await?;
+            anyhow::bail!("request body too large");
+        }
         // JSON can encode one input byte in six characters. Never wait for an
         // oversized upload or announce Continue for a body we will reject.
         if path == "/api/jira" && len > 6 * crate::store::jira::MAX_TEXT_BYTES + 65536 {
@@ -941,10 +955,23 @@ fn handle_attachment(req: &Request, store: &Store) -> Vec<u8> {
         return json_response(400, &error_body("missing query parameter: project"));
     };
     match store.attachment_path(&project, id, &name) {
-        Ok(path) => match std::fs::read(&path) {
-            Ok(bytes) => binary_response(attachment_content_type(&name), &bytes),
-            Err(e) => json_response(500, &error_body(&format!("read attachment: {e}"))),
-        },
+        Ok(path) => {
+            // #106: bound the read with the same ceiling attach enforces, so a
+            // legacy oversized file cannot exhaust the UI server's memory.
+            match std::fs::metadata(&path) {
+                Ok(meta) if meta.len() > crate::store::MAX_ATTACHMENT_BYTES => {
+                    return json_response(413, &error_body("attachment exceeds the 128 MiB limit"));
+                }
+                Err(e) => {
+                    return json_response(500, &error_body(&format!("read attachment: {e}")));
+                }
+                Ok(_) => {}
+            }
+            match std::fs::read(&path) {
+                Ok(bytes) => binary_response(attachment_content_type(&name), &bytes),
+                Err(e) => json_response(500, &error_body(&format!("read attachment: {e}"))),
+            }
+        }
         Err(e) => json_response(error_status(&e), &error_body(&e.to_string())),
     }
 }
@@ -954,11 +981,9 @@ fn projects_payload(store: &Store) -> Result<Vec<u8>, StoreError> {
         .project_list()?
         .into_iter()
         .map(|p| {
-            // The selector must keep working when one project's tasks.json is broken.
-            let task_count = store
-                .task_list(&p.name, None, None, None)
-                .map(|v| v.len())
-                .unwrap_or(0);
+            // The selector must keep working when one project's tasks.json is
+            // broken. #100: the count is cached by mtime, not re-parsed per hit.
+            let task_count = store.cached_task_count(&p.name);
             ProjectWithCount {
                 name: p.name,
                 created_at: p.created_at,
@@ -1348,7 +1373,11 @@ async fn handle_conn(stream: TcpStream, store: Store, port: u16) -> anyhow::Resu
     let mut reader = BufReader::new(rd);
     let req =
         tokio::time::timeout(READ_TIMEOUT, read_request(&mut reader, &mut wr, port)).await??;
-    let response = route(&req, &store);
+    // #96: route() runs synchronous store calls that take the project lock with
+    // a blocking busy-wait. Keep them off the tokio worker threads.
+    let response = tokio::task::spawn_blocking(move || route(&req, &store))
+        .await
+        .map_err(|e| anyhow::anyhow!("UI route worker: {e}"))?;
     wr.write_all(&response).await?;
     wr.flush().await?;
     Ok(())
@@ -3594,5 +3623,118 @@ mod tests {
         assert!(INDEX_HTML.contains(".drawer-time.project-meta"));
         assert!(INDEX_HTML.contains(".card:focus-within"));
         assert!(INDEX_HTML.contains("@media (prefers-reduced-motion: reduce)"));
+    }
+
+    #[tokio::test]
+    async fn oversized_request_body_is_rejected_with_413_before_reading() {
+        let head = format!(
+            "POST /api/tasks HTTP/1.1\r\nHost: 127.0.0.1:7878\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            MAX_BODY_BYTES + 1
+        );
+        let (mut client, server) = tokio::io::duplex(4096);
+        tokio::io::AsyncWriteExt::write_all(&mut client, head.as_bytes())
+            .await
+            .unwrap();
+        drop(client); // EOF: only the head arrives, the body must never be read.
+        let mut reader = BufReader::new(server);
+        let mut writer = Vec::new();
+        assert!(
+            read_request(&mut reader, &mut writer, TEST_PORT)
+                .await
+                .is_err()
+        );
+        let (status, _, body) = resp_parts(&writer);
+        assert_eq!(status, 413);
+        assert!(body["error"].as_str().unwrap().contains("8 МиБ"));
+    }
+
+    #[test]
+    fn comment_and_task_text_fields_are_bounded() {
+        let (_dir, store) = write_store();
+        store
+            .task_create("p", "T", "", None, None, None, None)
+            .unwrap();
+        let long_comment = "x".repeat(crate::store::MAX_COMMENT_BYTES + 1);
+        let err = store
+            .comment_add("p", 1, "a", "developer", &long_comment)
+            .unwrap_err();
+        assert!(err.to_string().contains("comment text"), "{err}");
+        // A comment exactly at the limit is still accepted.
+        let at_limit = "x".repeat(crate::store::MAX_COMMENT_BYTES);
+        store
+            .comment_add("p", 1, "a", "developer", &at_limit)
+            .unwrap();
+        let long_text = "x".repeat(crate::store::MAX_TASK_TEXT_BYTES + 1);
+        assert!(
+            store
+                .task_create("p", "Big", &long_text, None, None, None, None)
+                .is_err()
+        );
+        assert!(
+            store
+                .task_update("p", 1, None, Some(&long_text), None, None, None, None, None)
+                .is_err()
+        );
+        assert!(
+            store
+                .task_update("p", 1, None, None, Some(&long_text), None, None, None, None)
+                .is_err()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_ui_writes_and_lock_contention_do_not_starve_workers() {
+        let (_dir, store) = write_store();
+        store
+            .task_create("p", "T", "", None, None, None, None)
+            .unwrap();
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server_store = store.clone();
+        let server = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let store = server_store.clone();
+                tokio::spawn(async move {
+                    let _ = handle_conn(stream, store, port).await;
+                });
+            }
+        });
+        // #96: route() now runs on the blocking pool, so concurrent UI writes
+        // contending on the project lock must not saturate the two tokio workers
+        // nor surface a Busy error.
+        let mut clients = Vec::new();
+        for i in 0..12 {
+            let store = store.clone();
+            clients.push(tokio::spawn(async move {
+                let _ = store.comment_add("p", 1, "b", "developer", &format!("w{i}"));
+                let body = serde_json::json!({"author":"a","role":"developer","text":format!("c{i}")});
+                let payload = serde_json::to_string(&body).unwrap();
+                let raw = format!(
+                    "POST /api/tasks/1/comments?project=p HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                    payload.len()
+                );
+                let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                    .await
+                    .unwrap();
+                tokio::io::AsyncWriteExt::write_all(&mut stream, raw.as_bytes())
+                    .await
+                    .unwrap();
+                let mut resp = Vec::new();
+                tokio::io::AsyncReadExt::read_to_end(&mut stream, &mut resp)
+                    .await
+                    .unwrap();
+                resp
+            }));
+        }
+        for client in clients {
+            let resp = tokio::time::timeout(std::time::Duration::from_secs(20), client)
+                .await
+                .expect("UI request timed out (worker starvation?)")
+                .unwrap();
+            let (status, _, body) = resp_parts(&resp);
+            assert!((200..300).contains(&status), "response: {body}");
+            assert!(body.get("error").is_none(), "Busy/error response: {body}");
+        }
+        server.abort();
     }
 }

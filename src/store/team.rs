@@ -9,6 +9,7 @@ mod brief;
 pub(crate) mod budget;
 mod checkpoint;
 mod coordination;
+pub(crate) mod dispatch;
 #[cfg(test)]
 mod fence_tests;
 mod inbox;
@@ -446,6 +447,23 @@ fn last_note(items: &[Assignment]) -> Option<String> {
 
 fn conflict(message: &str) -> StoreError {
     StoreError::Workflow(message.into())
+}
+
+/// #99: the next monotonic attempt number. Compaction removes old records, so
+/// the history length is no longer a valid counter; use the highest surviving
+/// number (or the compacted high-water mark) instead. Never reuses a number.
+pub(super) fn next_attempt_number(data: &TasksFile, id: u64) -> u64 {
+    let last = data
+        .work
+        .assignments
+        .get(&id)
+        .and_then(|h| h.last())
+        .map(|a| a.number);
+    let compacted = data.work.compacted.get(&id).map(|c| c.max_number);
+    last.into_iter()
+        .chain(compacted)
+        .max()
+        .map_or(1, |n| n + 1)
 }
 
 // Releases, retries and process restarts must not reset the transfer count.
@@ -1089,13 +1107,16 @@ impl Store {
                     return Ok(None);
                 }
                 let id = t.id;
+                if let Some(ticket) = filter.ticket {
+                    self.admit_dispatch(ticket, &data, &agents, reg, t)?;
+                }
                 expire(
                     &mut data.work.assignments,
                     id,
                     t.lease_until.as_deref().unwrap_or(&ts),
                 )?;
+                let number = next_attempt_number(&data, id);
                 let items = data.work.assignments.entry(id).or_default();
-                let number = items.len() as u64 + 1;
                 items.push(Assignment {
                     number,
                     agent: agent.into(),
@@ -1213,6 +1234,10 @@ impl Store {
             } => {
                 required(&summary)?;
                 required(&expected)?;
+                // #114: expected persists in the workflow; comment-sized cap as #98.
+                check_text_bytes("expected", &expected, MAX_COMMENT_BYTES)?;
+                // #108: the summary becomes the task result; same cap as #98.
+                check_text_bytes("result", &summary, MAX_TASK_TEXT_BYTES)?;
                 if t.work_type != WorkType::Development {
                     return Err(conflict("submit requires a development attempt"));
                 }
@@ -1247,6 +1272,8 @@ impl Store {
             }
             WorkAction::Handoff { to, summary, .. } => {
                 required(&summary)?;
+                // #108: handoff notes live in attempt history; comment-sized cap.
+                check_text_bytes("handoff note", &summary, MAX_COMMENT_BYTES)?;
                 t.work_type = target(&to)?;
                 t.owner = None;
                 t.status = Status::Pending;
@@ -1255,12 +1282,16 @@ impl Store {
             }
             WorkAction::Finish { result, .. } => {
                 required(&result)?;
+                // #108: agent results carry the same cap as operator writes (#98).
+                check_text_bytes("result", &result, MAX_TASK_TEXT_BYTES)?;
                 t.status = Status::Completed;
                 t.result = result;
                 a.outcome = Some("completed".into());
             }
             WorkAction::Release { reason, .. } => {
                 required(&reason)?;
+                // #112: release reasons live in attempt history; comment-sized cap.
+                check_text_bytes("release reason", &reason, MAX_COMMENT_BYTES)?;
                 t.status = Status::Pending;
                 a.outcome = Some("released".into());
                 a.notes.push(reason);
@@ -2092,5 +2123,251 @@ mod tests {
             s.team_status("p", None).unwrap()["queue"][0]["reason"],
             "manual"
         );
+    }
+
+    // #108: agent deliveries carry the same text caps as operator writes.
+    #[test]
+    fn agent_delivery_text_is_bounded() {
+        let (root, s) = setup();
+        let path = root.path().join("p/tasks.json");
+        s.agent_work("p", "a", "s", take()).unwrap();
+        let big_result = "x".repeat(MAX_TASK_TEXT_BYTES + 1);
+        let big_note = "x".repeat(MAX_COMMENT_BYTES + 1);
+        let before = fs::read(&path).unwrap();
+        let err = s
+            .agent_work(
+                "p",
+                "a",
+                "s",
+                Finish {
+                    id: 1,
+                    attempt: 1,
+                    result: big_result.clone(),
+                },
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("result"), "{err}");
+        let err = s
+            .agent_work(
+                "p",
+                "a",
+                "s",
+                Handoff {
+                    id: 1,
+                    attempt: 1,
+                    to: "development".into(),
+                    summary: big_note.clone(),
+                },
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("handoff note"), "{err}");
+        let err = s
+            .agent_work(
+                "p",
+                "a",
+                "s",
+                Checkpoint {
+                    id: 1,
+                    attempt: 1,
+                    note: big_note,
+                    client_checkpoint_id: None,
+                    details: Default::default(),
+                },
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("checkpoint note"), "{err}");
+        assert_eq!(before, fs::read(&path).unwrap());
+        // Submit on a development attempt: the cap fires before checkout proof.
+        s.agent_register("p", "dev", Some("ds"), vec!["developer".into()], vec![], None)
+            .unwrap();
+        s.task_create_with_work_type(
+            "p",
+            "Dev",
+            "",
+            Some("pending"),
+            None,
+            None,
+            None,
+            Some("development"),
+        )
+        .unwrap();
+        s.agent_work(
+            "p",
+            "dev",
+            "ds",
+            Take {
+                id: Some(2),
+                any_owner: false,
+                balanced: false,
+                accept_offers: false,
+                lease_ttl: Some(90),
+                context_chars: None,
+                max_handoffs: None,
+            },
+        )
+        .unwrap();
+        let before_submit = fs::read(&path).unwrap();
+        let err = s
+            .agent_work(
+                "p",
+                "dev",
+                "ds",
+                Submit {
+                    id: 2,
+                    attempt: 1,
+                    summary: big_result,
+                    expected: "check".into(),
+                },
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("result"), "{err}");
+        assert_eq!(before_submit, fs::read(&path).unwrap());
+        // A result exactly at the limit is still accepted.
+        s.agent_work(
+            "p",
+            "a",
+            "s",
+            Finish {
+                id: 1,
+                attempt: 1,
+                result: "x".repeat(MAX_TASK_TEXT_BYTES),
+            },
+        )
+        .unwrap();
+        assert_eq!(s.task_get("p", 1).unwrap().task.status, Status::Completed);
+    }
+
+    // #114: Submit.expected persists in the workflow; comment-sized cap as #98.
+    #[test]
+    fn submit_expected_is_bounded() {
+        let (root, s) = setup();
+        let path = root.path().join("p/tasks.json");
+        s.agent_register("p", "dev", Some("ds"), vec!["developer".into()], vec![], None)
+            .unwrap();
+        s.task_create_with_work_type(
+            "p",
+            "Dev",
+            "",
+            Some("pending"),
+            None,
+            None,
+            None,
+            Some("development"),
+        )
+        .unwrap();
+        s.agent_work(
+            "p",
+            "dev",
+            "ds",
+            Take {
+                id: Some(2),
+                any_owner: false,
+                balanced: false,
+                accept_offers: false,
+                lease_ttl: Some(90),
+                context_chars: None,
+                max_handoffs: None,
+            },
+        )
+        .unwrap();
+        let before = fs::read(&path).unwrap();
+        let err = s
+            .agent_work(
+                "p",
+                "dev",
+                "ds",
+                Submit {
+                    id: 2,
+                    attempt: 1,
+                    summary: "done".into(),
+                    expected: "x".repeat(MAX_COMMENT_BYTES + 1),
+                },
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("expected"), "{err}");
+        assert_eq!(before, fs::read(&path).unwrap());
+        // Expected exactly at the limit is accepted with a clean linked checkout.
+        let repo = root.path().join("repo");
+        fs::create_dir(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let result = std::process::Command::new("git")
+                .current_dir(&repo)
+                .args(["-c", "user.name=test", "-c", "user.email=test@example.invalid"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "test git command {args:?}");
+            String::from_utf8(result.stdout).unwrap().trim().to_owned()
+        };
+        git(&["init", "-q"]);
+        fs::write(repo.join("file.txt"), "fixture").unwrap();
+        git(&["add", "file.txt"]);
+        let tree = git(&["write-tree"]);
+        let rev = git(&["commit-tree", &tree, "-m", "fixture"]);
+        git(&["update-ref", "HEAD", &rev]);
+        s.bind_workspace("p", &repo, vec![]).unwrap();
+        s.agent_work(
+            "p",
+            "dev",
+            "ds",
+            Submit {
+                id: 2,
+                attempt: 1,
+                summary: "done".into(),
+                expected: "x".repeat(MAX_COMMENT_BYTES),
+            },
+        )
+        .unwrap();
+        let submitted = s.task_get("p", 2).unwrap();
+        assert_eq!(submitted.task.status, Status::Pending);
+        assert_eq!(submitted.task.work_type, WorkType::Testing);
+        assert_eq!(
+            submitted.task.workflow.unwrap().expected.len(),
+            MAX_COMMENT_BYTES
+        );
+    }
+
+    // #112: release reasons live in attempt history; comment-sized cap.
+    #[test]
+    fn release_reason_is_bounded() {
+        let (root, s) = setup();
+        let path = root.path().join("p/tasks.json");
+        s.agent_work("p", "a", "s", take()).unwrap();
+        let before = fs::read(&path).unwrap();
+        let err = s
+            .agent_work(
+                "p",
+                "a",
+                "s",
+                Release {
+                    id: 1,
+                    attempt: 1,
+                    reason: "x".repeat(MAX_COMMENT_BYTES + 1),
+                },
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("release reason"), "{err}");
+        assert_eq!(before, fs::read(&path).unwrap());
+        // A reason exactly at the limit is still accepted and recorded.
+        s.agent_work(
+            "p",
+            "a",
+            "s",
+            Release {
+                id: 1,
+                attempt: 1,
+                reason: "x".repeat(MAX_COMMENT_BYTES),
+            },
+        )
+        .unwrap();
+        let released = s.task_get("p", 1).unwrap();
+        assert_eq!(released.task.status, Status::Pending);
+        assert_eq!(released.task.claimed_by, None);
+        let data: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let notes = data["work"]["assignments"]["1"][0]["notes"]
+            .as_array()
+            .unwrap();
+        assert_eq!(notes[0].as_str().unwrap().len(), MAX_COMMENT_BYTES);
     }
 }

@@ -270,7 +270,9 @@ impl Store {
             previous.ended_at = Some(until);
             let ttl = previous.ttl;
             let delegation = previous.delegation.clone();
-            let number = items.len() as u64 + 1;
+            // #99: monotonic across compaction — the last surviving number is
+            // the high-water mark, not the (possibly compacted) history length.
+            let number = previous.number + 1;
             items.push(Assignment {
                 number,
                 agent: agent.into(),

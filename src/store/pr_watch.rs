@@ -5,6 +5,11 @@ use serde::{Deserialize, Serialize};
 use std::{process::Stdio, time::Duration};
 use uuid::Uuid;
 
+/// #100: (task id, watch version, next due timestamp) for one live watch.
+type PrSchedule = Vec<(u64, String, Option<i64>)>;
+/// #100: a project's cached schedule plus the tasks.json mtime it was read at.
+type ScheduleCache = Option<(Option<std::time::SystemTime>, PrSchedule)>;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PrStatus {
     state: String,
@@ -541,22 +546,93 @@ impl Store {
         Ok(self.view(&data, &updated))
     }
 
+    #[cfg(test)]
     fn due_prs(&self, project: &str, at: i64) -> super::Result<Vec<(u64, String)>> {
+        self.due_prs_cached(project, at, &mut None)
+    }
+
+    /// #100: cheap mtime of tasks.json so the monitor can skip re-parsing an
+    /// unchanged file. None when it cannot be stat'd (forces a re-read).
+    fn tasks_mtime(&self, project: &str) -> Option<std::time::SystemTime> {
+        let path = self.project_dir(project).ok()?.join("tasks.json");
+        std::fs::metadata(path).and_then(|m| m.modified()).ok()
+    }
+
+    /// #100: the watch schedule (task id, version, next_at) for live tasks.
+    fn pr_schedule(&self, project: &str) -> super::Result<PrSchedule> {
         let data = self.load_tasks(&self.project_dir(project)?, project)?;
-        let mut due = Vec::new();
+        let mut schedule = Vec::new();
         for t in &data.tasks {
             if !matches!(t.status, Status::Completed | Status::Deleted)
                 && let Some(watch) = &t.pr_watch
             {
-                due.extend(
-                    watch
-                        .links()
-                        .filter(|w| w.due(at))
-                        .map(|w| (t.id, w.version.clone())),
-                );
+                for w in watch.links() {
+                    schedule.push((t.id, w.version.clone(), w.next_at));
+                }
             }
         }
-        Ok(due)
+        Ok(schedule)
+    }
+
+    /// #100: task count for the board selector, cached by tasks.json mtime so
+    /// /api/projects does not re-parse every project on each request. Keyed by
+    /// the full file path so distinct projects never share an entry.
+    pub(crate) fn cached_task_count(&self, project: &str) -> usize {
+        use std::collections::HashMap;
+        use std::sync::Mutex;
+        static CACHE: Mutex<Option<HashMap<String, (std::time::SystemTime, usize)>>> =
+            Mutex::new(None);
+        let Ok(dir) = self.project_dir(project) else {
+            return 0;
+        };
+        let path = dir.join("tasks.json");
+        let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+        let key = path.display().to_string();
+        if let Some(m) = mtime {
+            let mut guard = CACHE.lock().unwrap();
+            if let Some((cached_m, count)) = guard.get_or_insert_with(HashMap::new).get(&key)
+                && *cached_m == m
+            {
+                return *count;
+            }
+        }
+        let count = self
+            .task_list(project, None, None, None)
+            .map(|v| v.len())
+            .unwrap_or(0);
+        if let Some(m) = mtime {
+            CACHE
+                .lock()
+                .unwrap()
+                .get_or_insert_with(HashMap::new)
+                .insert(key, (m, count));
+        }
+        count
+    }
+
+    /// #100: due watches reusing a per-project mtime cache. An unchanged
+    /// tasks.json is parsed only once; watches still fire on time because the
+    /// cached schedule is filtered against the current clock every tick. A
+    /// write (check reschedule, edit) bumps mtime and invalidates the cache.
+    fn due_prs_cached(
+        &self,
+        project: &str,
+        at: i64,
+        cache: &mut ScheduleCache,
+    ) -> super::Result<Vec<(u64, String)>> {
+        let mtime = self.tasks_mtime(project);
+        let fresh = cache
+            .as_ref()
+            .is_some_and(|(m, _)| mtime.is_some() && *m == mtime);
+        if !fresh {
+            *cache = Some((mtime, self.pr_schedule(project)?));
+        }
+        let (_, schedule) = cache.as_ref().expect("cache populated");
+        Ok(schedule
+            .iter()
+            .filter(|(_, _, next)| next.is_some_and(|n| n <= at))
+            .map(|(id, version, _)| (*id, version.clone()))
+            .collect())
     }
 
     // Both acquisition and completion re-read under the same lock as ordinary task writes.
@@ -663,25 +739,43 @@ async fn read_pr(url: String) -> Result<PrStatus, String> {
 }
 
 pub async fn monitor(store: Store) {
+    // #100: per-project mtime cache of the watch schedule, so an unchanged
+    // tasks.json is not re-parsed every 5 s tick.
+    type Cache = std::collections::HashMap<String, ScheduleCache>;
+    let mut cache: Cache = Default::default();
     loop {
-        match store.project_list() {
-            Ok(projects) => {
-                for project in projects {
-                    match store.due_prs(&project.name, Utc::now().timestamp()) {
-                        Ok(ids) => {
-                            for (id, version) in ids {
-                                if let Err(e) =
-                                    store.check_pr(&project.name, id, &version, read_pr).await
-                                {
-                                    eprintln!("PR check {}/{}: {e}", project.name, id);
-                                }
-                            }
-                        }
-                        Err(e) => eprintln!("PR checks {}: {e}", project.name),
-                    }
+        // #96: discovery takes blocking project locks; run it on the blocking
+        // pool, then perform the async PR checks on the runtime.
+        let discovery = store.clone();
+        let mut tick_cache = std::mem::take(&mut cache);
+        let (due, returned) = tokio::task::spawn_blocking(move || {
+            let mut due: Vec<(String, Vec<(u64, String)>)> = Vec::new();
+            let projects = match discovery.project_list() {
+                Ok(projects) => projects,
+                Err(e) => {
+                    eprintln!("PR checks: {e}");
+                    return (due, tick_cache);
+                }
+            };
+            let at = Utc::now().timestamp();
+            for project in projects {
+                let entry = tick_cache.entry(project.name.clone()).or_default();
+                match discovery.due_prs_cached(&project.name, at, entry) {
+                    Ok(ids) => due.push((project.name, ids)),
+                    Err(e) => eprintln!("PR checks {}: {e}", project.name),
                 }
             }
-            Err(e) => eprintln!("PR checks: {e}"),
+            (due, tick_cache)
+        })
+        .await
+        .unwrap_or_default();
+        cache = returned;
+        for (project, ids) in due {
+            for (id, version) in ids {
+                if let Err(e) = store.check_pr(&project, id, &version, read_pr).await {
+                    eprintln!("PR check {project}/{id}: {e}");
+                }
+            }
         }
         tokio::time::sleep(Duration::from_secs(5)).await;
     }
@@ -734,6 +828,50 @@ mod tests {
 
     fn current_watch(store: &Store) -> PrWatch {
         store.task_get("p", 1).unwrap().task.pr_watch.unwrap()
+    }
+
+    #[test]
+    fn due_prs_cache_skips_unchanged_files_and_invalidates_on_write() {
+        let (dir, store, version) = setup();
+        let path = dir.path().join("p/tasks.json");
+        let mut cache = None;
+        // The fresh watch is due now; the first call parses and warms the cache.
+        let due = store
+            .due_prs_cached("p", Utc::now().timestamp(), &mut cache)
+            .unwrap();
+        assert_eq!(due, [(1, version.clone())]);
+        assert!(cache.is_some());
+        let mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
+        // Corrupt the file but restore its mtime: a cache hit must NOT re-parse.
+        std::fs::write(&path, b"{ this is not json").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+        let due = store
+            .due_prs_cached("p", Utc::now().timestamp(), &mut cache)
+            .unwrap();
+        assert_eq!(due, [(1, version.clone())], "unchanged mtime must reuse cache");
+        // A later clock still fires the cached watch without re-parsing.
+        assert_eq!(
+            store.due_prs_cached("p", i64::MAX, &mut cache).unwrap(),
+            [(1, version.clone())]
+        );
+        // Bumping mtime invalidates the cache: the corrupt file now fails to parse.
+        let later = mtime + std::time::Duration::from_secs(5);
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(later)
+            .unwrap();
+        assert!(
+            store
+                .due_prs_cached("p", Utc::now().timestamp(), &mut cache)
+                .is_err()
+        );
     }
 
     #[test]

@@ -137,6 +137,7 @@ pub(crate) struct PickupFilter<'a> {
     plan: Option<(&'a TaskPlan, Instant)>,
     reserved: HashSet<u64>,
     registration: Option<&'a AgentRegistration>,
+    pub(crate) ticket: Option<&'a super::dispatch::Ticket>,
     pub state: PlanState,
     pub waiting_on: Option<u64>,
 }
@@ -148,6 +149,7 @@ impl<'a> PickupFilter<'a> {
             plan,
             reserved: HashSet::new(),
             registration: None,
+            ticket: None,
             state: PlanState::Idle,
             waiting_on: None,
         }

@@ -116,15 +116,53 @@ impl Messages {
 pub(super) fn read_stream(
     mut reader: impl BufRead,
     mut journal: Option<&mut Journal>,
+    terminal: Option<&std::sync::OnceLock<std::time::Instant>>,
 ) -> io::Result<Option<Decoded>> {
     let mut messages = Messages::default();
     let mut line = Vec::new();
-    while reader.read_until(b'\n', &mut line)? > 0 {
+    let mut denied = false;
+    // #94: cap a single line like the wire frame so one giant line cannot OOM
+    // the runner; an oversized line rejects the attempt and drains the rest.
+    const MAX_LINE: u64 = 4 * 1024 * 1024;
+    loop {
+        line.clear();
+        let n = io::Read::take(&mut reader, MAX_LINE + 1).read_until(b'\n', &mut line)?;
+        if n == 0 {
+            break;
+        }
+        if n as u64 > MAX_LINE {
+            if let Some(slot) = &mut journal {
+                slot.snapshot(Evidence::Reject)?;
+            }
+            io::copy(&mut reader, &mut io::sink())?;
+            return Ok(Some(Decoded::Conflict(None)));
+        }
         let observed = serde_json::from_slice(&line)
             .ok()
             .and_then(|v| messages.observe(v));
+        if let Some(end) = terminal
+            && observed == Some(true)
+        {
+            if messages.last["type"] == "result" {
+                let _ = end.set(std::time::Instant::now());
+            }
+            // In headless mode a refused tool request can be followed by a
+            // perfectly formatted success report. It is not proof of delivery.
+            denied |= messages.last["message"]["content"]
+                .as_array()
+                .is_some_and(|parts| {
+                    parts.iter().any(|p| {
+                        p["type"] == "tool_result"
+                            && p["is_error"] == true
+                            && p["content"]
+                                .as_str()
+                                .is_some_and(|s| s.contains("permission was declined"))
+                    })
+                });
+        }
         if let Some(slot) = &mut journal {
             match observed {
+                _ if denied => slot.snapshot(Evidence::Reject)?,
                 Some(true) => messages.checkpoint(slot)?,
                 Some(false) => {}
                 None => slot.snapshot(Evidence::Reject)?,
@@ -136,14 +174,16 @@ pub(super) fn read_stream(
             // Do not pick the adapter or launch a fallback on this input.
             return Ok(Some(Decoded::Conflict(None)));
         }
-        line.clear();
+    }
+    if denied {
+        return Ok(Some(Decoded::Conflict(messages.result_usage)));
     }
     Ok(messages.finish(false))
 }
 
 pub(super) fn decode(stdout: &str, stream: bool) -> Option<Decoded> {
     if stream {
-        return read_stream(stdout.as_bytes(), None).ok()?;
+        return read_stream(stdout.as_bytes(), None, None).ok()?;
     }
     // Only the closing bracket of the outer array may be missing.
     let open = stdout.trim_start().starts_with('[') && !stdout.trim_end().ends_with(']');
@@ -412,5 +452,32 @@ mod tests {
             bad["message"]["content"][0]["type"] = json!(kind);
             assert!(candidate(&bad.to_string(), true).is_none());
         }
+    }
+
+    #[test]
+    fn declined_tool_text_is_only_a_fallback_contract() {
+        let terminal = std::sync::OnceLock::new();
+        let declined = json!({"type":"assistant","parent_tool_use_id":null,
+            "message":{"role":"assistant","content":[
+                {"type":"tool_result","is_error":true,
+                 "content":"The user denied permission. permission was declined"}]}});
+        let answer = assistant(DONE);
+        let stream = format!("{declined}\n{answer}\n");
+        // The legacy wording still rejects a following success report.
+        assert!(matches!(
+            read_stream(stream.as_bytes(), None, Some(&terminal)).unwrap(),
+            Some(Decoded::Conflict(_))
+        ));
+        // A reworded denial is NOT caught by the text fallback; the structural
+        // scope_denied guard in the runner covers that case independently.
+        let reworded = json!({"type":"assistant","parent_tool_use_id":null,
+            "message":{"role":"assistant","content":[
+                {"type":"tool_result","is_error":true,
+                 "content":"The operation was not approved"}]}});
+        let stream = format!("{reworded}\n{answer}\n");
+        assert!(matches!(
+            read_stream(stream.as_bytes(), None, Some(&terminal)).unwrap(),
+            Some(Decoded::Draft(..))
+        ));
     }
 }

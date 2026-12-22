@@ -463,6 +463,15 @@ pub const ALLOWED_ATTACHMENT_KINDS: &str = "image, screenshot, document";
 /// `text_extract_path` lets a client read the rest.
 pub const ATTACHMENT_TEXT_INLINE_LIMIT: usize = 4000;
 
+/// #98: bound free-text fields so one comment/description/result cannot bloat
+/// tasks.json and slow every later save/load. Kept below jira's 2 MiB cap.
+pub const MAX_COMMENT_BYTES: usize = 256 * 1024;
+pub const MAX_TASK_TEXT_BYTES: usize = 1024 * 1024;
+/// #112: stored check observations match the run-check output cap.
+pub const MAX_CHECK_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
+/// #106: attachment ceiling, aligned with the 128 MiB artifact cap.
+pub const MAX_ATTACHMENT_BYTES: u64 = 128 * 1024 * 1024;
+
 /// Kind of an attached file (#79). `screenshot` is only ever explicit — a name cannot tell a
 /// screen from a photo, so the extension default yields `image` or `document`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -745,6 +754,11 @@ pub struct CommentsView {
     pub after_id: Option<u64>,
 }
 
+/// #105: the tasks.json schema this binary understands. A file written by a
+/// newer binary carries a higher version; refuse it instead of silently
+/// dropping unknown fields on the next save. Legacy files default to 0.
+pub(crate) const TASKS_SCHEMA_VERSION: u64 = 1;
+
 #[derive(Debug, Serialize, Deserialize)]
 struct TasksFile {
     project: String,
@@ -752,6 +766,8 @@ struct TasksFile {
     tasks: Vec<Task>,
     #[serde(default)]
     work: project_work::ProjectWork,
+    #[serde(default)]
+    schema_version: u64,
 }
 
 #[derive(Debug)]
@@ -784,6 +800,8 @@ pub enum StoreError {
     SelfBlock(u64),
     /// Prebuilt message: `corrupt file: <path> — <parse error>`.
     Corrupt(String),
+    /// #105: tasks.json was written by a newer schema (found, supported).
+    SchemaTooNew(u64, u64),
     /// Project dir display path; message ends with a backslash per spec.
     Busy(String),
     EmptyJournalText,
@@ -928,6 +946,11 @@ impl fmt::Display for StoreError {
             }
             StoreError::SelfBlock(id) => write!(f, "task #{id} cannot block itself"),
             StoreError::Corrupt(msg) => write!(f, "{msg}"),
+            StoreError::SchemaTooNew(found, supported) => write!(
+                f,
+                "tasks.json schema version {found} requires a newer taskcraft (this binary \
+                 supports {supported}); upgrade before opening this project"
+            ),
             StoreError::Busy(dir) => write!(f, "storage busy: lock timeout in {dir}\\"),
             StoreError::EmptyJournalText => write!(f, "journal text must not be empty"),
             StoreError::EmptyProjectAuthor => write!(f, "project author must not be empty"),
@@ -1621,8 +1644,11 @@ fn write_atomic(
         .create_new(true)
         .open(&tmp)
         .map_err(|e| io_op("create tmp", &tmp, e))?;
+    // fsync before rename: a crash must never leave the renamed file empty
+    // or stale (NTFS journals the rename, not the tmp file's data).
     let written = write(&mut file)
         .and_then(|_| file.flush())
+        .and_then(|_| file.sync_all())
         .map_err(|e| io_op("write tmp", &tmp, e));
     drop(file);
     let result =
@@ -1631,6 +1657,16 @@ fn write_atomic(
         let _ = fs::remove_file(&tmp);
     }
     result
+}
+
+/// #98: reject an over-long free-text field with a clear, field-named error.
+fn check_text_bytes(field: &str, text: &str, max: usize) -> Result<()> {
+    if text.len() > max {
+        return Err(StoreError::InvalidQuery(format!(
+            "{field} exceeds the {max}-byte limit"
+        )));
+    }
+    Ok(())
 }
 
 fn normalize_about(text: &str) -> String {
@@ -1994,6 +2030,7 @@ impl Store {
             next_id: 1,
             tasks: Vec::new(),
             work: Default::default(),
+            schema_version: TASKS_SCHEMA_VERSION,
         };
         write_json_atomic(&dir, "tasks.json", &initial)?;
         let meta = ProjectMeta {
@@ -2324,6 +2361,13 @@ impl Store {
         check_project_file(dir, &path)?;
         let text = fs::read_to_string(&path).map_err(|e| io_op("read", &path, e))?;
         let mut data: TasksFile = serde_json::from_str(&text).map_err(|e| corrupt(&path, e))?;
+        // #105: never open (and later overwrite) a file from a newer schema.
+        if data.schema_version > TASKS_SCHEMA_VERSION {
+            return Err(StoreError::SchemaTooNew(
+                data.schema_version,
+                TASKS_SCHEMA_VERSION,
+            ));
+        }
         // The directory name is the truth; the stored `project` is advisory.
         data.project = project.to_string();
         for t in &mut data.tasks {
@@ -2520,6 +2564,9 @@ impl Store {
         if subject.trim().is_empty() {
             return Err(StoreError::EmptySubject);
         }
+        // #114: subject persists in tasks.json; comment-sized cap as #98.
+        check_text_bytes("subject", subject, MAX_COMMENT_BYTES)?;
+        check_text_bytes("description", description, MAX_TASK_TEXT_BYTES)?;
         let status = match status {
             None => Status::Pending,
             Some(s) => Status::parse(s)?,
@@ -2843,6 +2890,16 @@ impl Store {
             && s.trim().is_empty()
         {
             return Err(StoreError::EmptySubject);
+        }
+        if let Some(s) = subject {
+            // #114: same subject cap as task_create.
+            check_text_bytes("subject", s, MAX_COMMENT_BYTES)?;
+        }
+        if let Some(d) = description {
+            check_text_bytes("description", d, MAX_TASK_TEXT_BYTES)?;
+        }
+        if let Some(r) = result {
+            check_text_bytes("result", r, MAX_TASK_TEXT_BYTES)?;
         }
         let new_status = match status {
             None => None,
@@ -3807,6 +3864,7 @@ impl Store {
         if text.trim().is_empty() {
             return Err(StoreError::EmptyCommentText);
         }
+        check_text_bytes("comment text", text, MAX_COMMENT_BYTES)?;
         let dir = self.project_dir(project)?;
         let _lock = acquire_lock(&dir)?;
         let data = self.load_tasks(&dir, project)?;
@@ -4168,6 +4226,16 @@ impl Store {
                 file.display().to_string(),
             ));
         }
+        // #106: reject an oversized source before reading it into memory.
+        let len = file
+            .metadata()
+            .map_err(|e| io_op("stat attachment", file, e))?
+            .len();
+        if len > MAX_ATTACHMENT_BYTES {
+            return Err(StoreError::InvalidQuery(format!(
+                "attachment exceeds the 128 MiB limit ({len} bytes)"
+            )));
+        }
         let raw_name = file
             .file_name()
             .map(|name| name.to_string_lossy().to_string())
@@ -4198,9 +4266,9 @@ impl Store {
             let adir = Self::attachments_dir(&dir, id);
             fs::create_dir_all(&adir).map_err(|e| io_op("create attachments dir", &adir, e))?;
             let stored_name = unique_attachment_name(&adir, &name);
-            let stored_path = adir.join(&stored_name);
-            fs::write(&stored_path, &bytes)
-                .map_err(|e| io_op("write attachment", &stored_path, e))?;
+            // #106: tmp+rename+fsync so a crash never leaves a partial file
+            // under the name already recorded (with its sha256) in tasks.json.
+            write_atomic(&adir, &stored_name, |f| f.write_all(&bytes))?;
             let text_rel = match &text_body {
                 None => None,
                 Some(body) => {
@@ -4211,9 +4279,7 @@ impl Store {
                         .unwrap_or(&name)
                         .to_string();
                     let text_name = unique_attachment_name(&adir, &format!("{stem}.txt"));
-                    let text_path = adir.join(&text_name);
-                    fs::write(&text_path, body.as_bytes())
-                        .map_err(|e| io_op("write attachment text", &text_path, e))?;
+                    write_atomic(&adir, &text_name, |f| f.write_all(body.as_bytes()))?;
                     Some(format!("attachments/{id}/{text_name}"))
                 }
             };
@@ -4348,6 +4414,7 @@ impl Store {
             .open(&path)
             .map_err(|e| io_op("journal open", &path, e))?;
         file.write_all(chunk.as_bytes())
+            .and_then(|_| file.sync_all())
             .map_err(|e| io_op("journal write", &path, e))?;
         Ok(entry)
     }
@@ -4711,6 +4778,41 @@ mod tests {
                 .unwrap_err()
                 .to_string(),
             "task subject must not be empty"
+        );
+    }
+
+    // #114: subject persists in tasks.json; comment-sized cap as #98.
+    #[test]
+    fn subject_is_bounded() {
+        let (dir, store) = setup();
+        store.project_create("p").unwrap();
+        store
+            .task_create("p", "ok", "", None, None, None, None)
+            .unwrap();
+        let path = dir.path().join("p/tasks.json");
+        let before = std::fs::read(&path).unwrap();
+        let big = "x".repeat(MAX_COMMENT_BYTES + 1);
+        let err = store
+            .task_create("p", &big, "", None, None, None, None)
+            .unwrap_err();
+        assert!(err.to_string().contains("subject"), "{err}");
+        let err = store
+            .task_update("p", 1, Some(&big), None, None, None, None, None, None)
+            .unwrap_err();
+        assert!(err.to_string().contains("subject"), "{err}");
+        assert_eq!(before, std::fs::read(&path).unwrap());
+        // A subject exactly at the limit is accepted on create and update.
+        let at_limit = "x".repeat(MAX_COMMENT_BYTES);
+        let created = store
+            .task_create("p", &at_limit, "", None, None, None, None)
+            .unwrap();
+        assert_eq!(created.task.subject.len(), MAX_COMMENT_BYTES);
+        store
+            .task_update("p", 1, Some(&at_limit), None, None, None, None, None, None)
+            .unwrap();
+        assert_eq!(
+            store.task_get("p", 1).unwrap().task.subject.len(),
+            MAX_COMMENT_BYTES
         );
     }
 
@@ -5088,6 +5190,39 @@ mod tests {
             )
         );
         fs::remove_file(&lock).unwrap();
+    }
+
+    #[test]
+    fn newer_schema_version_is_refused_without_silent_field_loss() {
+        let (dir, store) = setup();
+        store.project_create("p").unwrap();
+        create_task(&store, "p", "t");
+        let path = dir.path().join("p/tasks.json");
+        // The current binary stamps its schema version on every save.
+        let stamped: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(stamped["schema_version"], TASKS_SCHEMA_VERSION);
+        // Simulate a file written by a newer binary: bumped version + a field
+        // this binary does not know about.
+        let mut newer = stamped.clone();
+        newer["schema_version"] = serde_json::json!(TASKS_SCHEMA_VERSION + 1);
+        newer["future_field"] = serde_json::json!({"keep": true});
+        fs::write(&path, serde_json::to_vec_pretty(&newer).unwrap()).unwrap();
+        let before = fs::read(&path).unwrap();
+        let err = store.task_get("p", 1).unwrap_err();
+        assert!(matches!(err, StoreError::SchemaTooNew(..)), "{err}");
+        // A write attempt must fail without dropping the newer fields.
+        assert!(
+            store
+                .task_update("p", 1, Some("X"), None, None, None, None, None, None)
+                .is_err()
+        );
+        assert_eq!(fs::read(&path).unwrap(), before);
+        // A legacy file without the version still reads as before.
+        let mut legacy = stamped;
+        legacy.as_object_mut().unwrap().remove("schema_version");
+        fs::write(&path, serde_json::to_vec_pretty(&legacy).unwrap()).unwrap();
+        store.task_get("p", 1).unwrap();
     }
 
     #[test]
@@ -8082,6 +8217,37 @@ mod tests {
     }
 
     #[test]
+    fn attach_rejects_oversized_source_and_writes_atomically() {
+        let (dir, store) = setup();
+        store.project_create("p").unwrap();
+        create_task(&store, "p", "t");
+        // A sparse file just over the ceiling: rejected before any read/write.
+        let huge = dir.path().join("huge.bin");
+        let f = fs::File::create(&huge).unwrap();
+        f.set_len(MAX_ATTACHMENT_BYTES + 1).unwrap();
+        drop(f);
+        let before = fs::read(dir.path().join("p/tasks.json")).unwrap();
+        let err = store
+            .task_attach("p", 1, &huge, None, "", None, None)
+            .unwrap_err();
+        assert!(err.to_string().contains("128 MiB"), "{err}");
+        assert_eq!(fs::read(dir.path().join("p/tasks.json")).unwrap(), before);
+        assert!(!dir.path().join("p/attachments/1").exists());
+        // A normal attach lands a complete file with no leftover temporary twin.
+        let payload = b"\x89PNG\r\n\x1a\n payload";
+        let src = source_file(&dir, "ok.png", payload);
+        let v = store.task_attach("p", 1, &src, None, "", None, None).unwrap();
+        assert_eq!(fs::read(&v.path).unwrap(), payload);
+        let adir = dir.path().join("p/attachments/1");
+        let leftover: Vec<_> = fs::read_dir(&adir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftover.is_empty(), "temporary file leaked: {leftover:?}");
+    }
+
+    #[test]
     fn attach_text_extract_is_normalized_and_inlined_with_limit() {
         let (dir, store) = setup();
         store.project_create("p").unwrap();
@@ -8679,6 +8845,185 @@ mod tests {
         assert_eq!(tasks[1].task.recurring_from, Some(1));
         assert_eq!(tasks[1].task.status, Status::Pending);
         assert_eq!(tasks[1].task.repeat, Some(weekly()));
+    }
+
+    // #112: operator verified-workflow texts carry the same caps as #98/#108.
+    #[test]
+    fn workflow_operator_text_is_bounded() {
+        let (dir, store) = bus_setup();
+        let path = dir.path().join("p/tasks.json");
+        store
+            .task_create("p", "caps", "", Some("pending"), None, None, None)
+            .unwrap();
+        store
+            .task_workflow(
+                "p",
+                1,
+                WorkflowAction::Start {
+                    expected: "ok".into(),
+                },
+            )
+            .unwrap();
+        register_worker(&store, "dev", "developer");
+        register_worker(&store, "tester", "tester");
+        store
+            .task_claim_with_session("p", 1, "dev", false, None, Some("session-dev"))
+            .unwrap();
+        let dev = Worker {
+            agent: "dev".into(),
+            session: "session-dev".into(),
+            attempt: 1,
+        };
+        let before = std::fs::read(&path).unwrap();
+        let err = store
+            .task_workflow(
+                "p",
+                1,
+                WorkflowAction::Checkpoint {
+                    worker: dev.clone(),
+                    note: "x".repeat(MAX_COMMENT_BYTES + 1),
+                },
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("checkpoint note"), "{err}");
+        let err = store
+            .task_workflow(
+                "p",
+                1,
+                WorkflowAction::Submit {
+                    worker: dev.clone(),
+                    revision: "rev-1".into(),
+                    summary: "x".repeat(MAX_TASK_TEXT_BYTES + 1),
+                },
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("result"), "{err}");
+        assert_eq!(before, std::fs::read(&path).unwrap());
+        // Texts exactly at the limits are accepted.
+        store
+            .task_workflow(
+                "p",
+                1,
+                WorkflowAction::Checkpoint {
+                    worker: dev.clone(),
+                    note: "x".repeat(MAX_COMMENT_BYTES),
+                },
+            )
+            .unwrap();
+        store
+            .task_workflow(
+                "p",
+                1,
+                WorkflowAction::Submit {
+                    worker: dev,
+                    revision: "rev-1".into(),
+                    summary: "x".repeat(MAX_TASK_TEXT_BYTES),
+                },
+            )
+            .unwrap();
+        store
+            .task_claim_with_session("p", 1, "tester", false, None, Some("session-tester"))
+            .unwrap();
+        let tester = Worker {
+            agent: "tester".into(),
+            session: "session-tester".into(),
+            attempt: 2,
+        };
+        let before = std::fs::read(&path).unwrap();
+        let err = store
+            .task_workflow(
+                "p",
+                1,
+                WorkflowAction::Reject {
+                    worker: tester.clone(),
+                    reason: "x".repeat(MAX_COMMENT_BYTES + 1),
+                },
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("reject reason"), "{err}");
+        let err = store
+            .task_workflow(
+                "p",
+                1,
+                WorkflowAction::Verify {
+                    worker: tester.clone(),
+                    report: Report {
+                        revision: "rev-1".into(),
+                        check: "x".repeat(MAX_COMMENT_BYTES + 1),
+                        observed: "ok".into(),
+                        exit_code: 0,
+                    },
+                },
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("check"), "{err}");
+        let err = store
+            .task_workflow(
+                "p",
+                1,
+                WorkflowAction::Verify {
+                    worker: tester.clone(),
+                    report: Report {
+                        revision: "rev-1".into(),
+                        check: "cargo test".into(),
+                        observed: "x".repeat(MAX_CHECK_OUTPUT_BYTES + 1),
+                        exit_code: 0,
+                    },
+                },
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("observed"), "{err}");
+        assert_eq!(before, std::fs::read(&path).unwrap());
+        // An observation exactly at the run-check output cap is accepted.
+        store
+            .task_workflow(
+                "p",
+                1,
+                WorkflowAction::Verify {
+                    worker: tester,
+                    report: Report {
+                        revision: "rev-1".into(),
+                        check: "cargo test".into(),
+                        observed: "x".repeat(MAX_CHECK_OUTPUT_BYTES),
+                        exit_code: 0,
+                    },
+                },
+            )
+            .unwrap();
+    }
+
+    // #114: Start.expected persists in tasks.json; comment-sized cap as #98.
+    #[test]
+    fn workflow_start_expected_is_bounded() {
+        let (dir, store) = bus_setup();
+        let path = dir.path().join("p/tasks.json");
+        store
+            .task_create("p", "caps", "", Some("pending"), None, None, None)
+            .unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let err = store
+            .task_workflow(
+                "p",
+                1,
+                WorkflowAction::Start {
+                    expected: "x".repeat(MAX_COMMENT_BYTES + 1),
+                },
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("expected"), "{err}");
+        assert_eq!(before, std::fs::read(&path).unwrap());
+        // Expected exactly at the limit is accepted and persisted.
+        store
+            .task_workflow(
+                "p",
+                1,
+                WorkflowAction::Start {
+                    expected: "x".repeat(MAX_COMMENT_BYTES),
+                },
+            )
+            .unwrap();
+        let flow = store.task_get("p", 1).unwrap().task.workflow.unwrap();
+        assert_eq!(flow.expected.len(), MAX_COMMENT_BYTES);
     }
 
     // ── #85 стадия ревью: статус review, reviewer, request/return/approve ───

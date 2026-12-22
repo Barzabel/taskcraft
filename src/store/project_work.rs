@@ -17,6 +17,10 @@ pub(super) struct ProjectWork {
     pub(super) builds: Vec<workspace::Build>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) assignments: team::History,
+    /// #99: aggregated usage of compacted-away completed attempts, so the
+    /// budget stays exact without scanning (or storing) the full history.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) compacted: BTreeMap<u64, team::budget::Compacted>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) sources: BTreeMap<u64, knowledge::SourceBook>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -363,6 +367,15 @@ fn template(data: &TasksFile, id: &str) -> Result<Template> {
 
 /// All producers (UI, agent, CLI, review, verified workflow) pass through this boundary.
 pub(super) fn save(dir: &Path, data: &mut TasksFile) -> Result<()> {
+    // #105: refuse to overwrite a newer schema, then stamp the version this
+    // binary writes so a future downgrade can detect fields it cannot keep.
+    if data.schema_version > super::TASKS_SCHEMA_VERSION {
+        return Err(super::StoreError::SchemaTooNew(
+            data.schema_version,
+            super::TASKS_SCHEMA_VERSION,
+        ));
+    }
+    data.schema_version = super::TASKS_SCHEMA_VERSION;
     let at = Utc::now().timestamp();
     for task in &data.tasks {
         let history = data.work.timeline.entry(task.id).or_default();
@@ -393,6 +406,7 @@ pub(super) fn save(dir: &Path, data: &mut TasksFile) -> Result<()> {
         }
     }
     team::offers::prune(data);
+    team::budget::compact(data);
     critical::observe(data, at);
     write_json_atomic(dir, "tasks.json", data)
 }
@@ -499,6 +513,22 @@ fn next_time(first: i64, frequency: Frequency, after: i64) -> Option<i64> {
         }
     }
     None
+}
+
+/// Format a calendar launch label without panicking on a DST hole. A local
+/// time may be ambiguous (fall-back) or non-existent (spring-forward); neither
+/// may abort the tick for every other project. Fall back to UTC when the zone
+/// cannot map the instant at all.
+fn launch_time_label<Tz: TimeZone>(tz: &Tz, due_at: i64) -> String
+where
+    Tz::Offset: std::fmt::Display,
+{
+    if let Some(dt) = tz.timestamp_opt(due_at, 0).latest() {
+        return dt.format("%F %R %Z").to_string();
+    }
+    chrono::DateTime::from_timestamp(due_at, 0)
+        .map(|dt| dt.format("%F %R UTC").to_string())
+        .unwrap_or_else(|| format!("timestamp {due_at}"))
 }
 
 pub(super) fn set_parent(data: &mut TasksFile, task: u64, parent: Option<u64>) -> Result<()> {
@@ -1017,15 +1047,7 @@ impl Store {
                     &r.template,
                     format!("calendar:{}:{due_at}", r.id),
                     Some(r.id),
-                    format!(
-                        "{} · {}",
-                        r.name,
-                        Local
-                            .timestamp_opt(due_at, 0)
-                            .single()
-                            .unwrap()
-                            .format("%F %R %Z")
-                    ),
+                    format!("{} · {}", r.name, launch_time_label(&Local, due_at)),
                     at,
                 )?;
                 let next = next_time(first_at, frequency, at);
@@ -1400,5 +1422,65 @@ mod tests {
         assert_eq!(r["workflow_returns"], 1);
         assert_eq!(r["completed"], 1);
         assert_eq!(r["longest_wait"], json!([[1, 30]]));
+    }
+
+    /// A zone that reports a spring-forward gap (None) and a fall-back
+    /// ambiguity for chosen instants, so the label helper can be tested
+    /// without depending on the host machine's timezone.
+    #[derive(Clone)]
+    struct DstTz;
+    impl TimeZone for DstTz {
+        type Offset = chrono::FixedOffset;
+        fn from_offset(_: &Self::Offset) -> Self {
+            DstTz
+        }
+        fn offset_from_local_date(
+            &self,
+            _: &chrono::NaiveDate,
+        ) -> chrono::LocalResult<Self::Offset> {
+            chrono::LocalResult::Single(chrono::FixedOffset::east_opt(0).unwrap())
+        }
+        fn offset_from_utc_date(&self, _: &chrono::NaiveDate) -> Self::Offset {
+            chrono::FixedOffset::east_opt(0).unwrap()
+        }
+        fn offset_from_local_datetime(
+            &self,
+            _: &chrono::NaiveDateTime,
+        ) -> chrono::LocalResult<Self::Offset> {
+            chrono::LocalResult::Single(chrono::FixedOffset::east_opt(0).unwrap())
+        }
+        fn offset_from_utc_datetime(&self, _: &chrono::NaiveDateTime) -> Self::Offset {
+            chrono::FixedOffset::east_opt(0).unwrap()
+        }
+        fn timestamp_opt(&self, secs: i64, nsecs: u32) -> chrono::LocalResult<chrono::DateTime<Self>> {
+            const GAP: i64 = 1_700_000_000;
+            const AMBIG: i64 = 1_700_000_100;
+            if secs == GAP {
+                return chrono::LocalResult::None;
+            }
+            let Some(utc) = chrono::Utc.timestamp_opt(secs, nsecs).single() else {
+                return chrono::LocalResult::None;
+            };
+            let dt = utc.with_timezone(&DstTz);
+            if secs == AMBIG {
+                return chrono::LocalResult::Ambiguous(dt, dt);
+            }
+            chrono::LocalResult::Single(dt)
+        }
+    }
+
+    #[test]
+    fn calendar_label_survives_dst_gap_and_ambiguity() {
+        // Non-existent local time (spring-forward gap): no panic, UTC fallback.
+        let gap = launch_time_label(&DstTz, 1_700_000_000);
+        assert!(gap.contains("UTC"), "{gap}");
+        // Ambiguous local time (fall-back): no panic, a valid mapping is used.
+        let ambig = launch_time_label(&DstTz, 1_700_000_100);
+        assert!(!ambig.is_empty() && !ambig.contains("UTC"), "{ambig}");
+        // A normal instant still formats with the zone label.
+        let normal = launch_time_label(&DstTz, 1_600_000_000);
+        assert!(normal.contains("2020"), "{normal}");
+        // Out-of-range timestamps fall back instead of panicking.
+        assert!(launch_time_label(&DstTz, i64::MAX).contains("timestamp"));
     }
 }

@@ -1,0 +1,32 @@
+{
+  "version": 1,
+  "project": "lab",
+  "manager": "codex-manager",
+  "tasks": [42],
+  "profiles": {
+    "codex-analyst": {
+      "client": "codex",
+      "role": "analyst",
+      "model_config": "models.json",
+      "workdir": "checkout",
+      "timeout_secs": 300
+    },
+    "codex-developer": {
+      "client": "codex-app-server",
+      "role": "developer",
+      "model_config": "models.json",
+      "workdir": "checkout",
+      "sandbox": "workspace-write",
+      "handoff_to": "testing",
+      "max_handoffs": 3,
+      "timeout_secs": 900
+    },
+    "qwen-tester": {
+      "client": "qwen",
+      "role": "tester",
+      "model_config": "models.json",
+      "workdir": "checkout",
+      "timeout_secs": 600
+    }
+  }
+}

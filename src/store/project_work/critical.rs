@@ -891,6 +891,7 @@ mod tests {
             next_id: edges.len() as u64 + 1,
             tasks,
             work: ProjectWork::default(),
+            schema_version: 0,
         }
     }
 

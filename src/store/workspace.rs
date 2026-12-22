@@ -1,11 +1,16 @@
 //! Machine-local checkout binding. No paths or commands are taken from project data.
 //! Git and build processes, file reads and hashing always run outside the tasks lock.
 use super::*;
+use crate::runner::process::{Limit, Process};
 use std::io::Read;
 use std::process::Command;
 
 const MAX_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_OUTPUTS: usize = 16;
+/// #101: default wall ceiling for an operator build command, and the cap on
+/// build stdout forwarded to the CLI stderr before the rest is drained.
+const BUILD_TIMEOUT_SECS: u64 = 600;
+const BUILD_OUTPUT_LIMIT: u64 = 8 * 1024 * 1024;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct Binding {
@@ -337,17 +342,31 @@ impl Store {
             ));
         }
         let stamps = binding.stamps()?;
-        let mut child = Command::new(&command[0])
-            .args(&command[1..])
-            .current_dir(&binding.root)
-            .stdout(std::process::Stdio::piped())
-            .spawn()?;
-        // Keep stdout machine-readable even for verbose builds.
-        let mut log = child.stdout.take().expect("piped build output");
-        let copied = std::io::copy(&mut log, &mut std::io::stderr());
-        drop(log);
-        let status = child.wait()?;
-        copied?;
+        // #101: own the whole build tree (job/process group) with a wall timeout.
+        // stdout/stderr are drained on detached threads so a background descendant
+        // that inherits stdout cannot hang the CLI after the command itself exits;
+        // such descendants are killed with the tree on completion or timeout.
+        let mut cmd = Command::new(&command[0]);
+        cmd.args(&command[1..]).current_dir(&binding.root);
+        let mut process = Process::spawn(&mut cmd)?;
+        drop(process.child.stdin.take());
+        let mut log = process.child.stdout.take().expect("piped build output");
+        std::thread::spawn(move || {
+            // Keep stdout machine-readable even for verbose builds, capped, then
+            // drain the remainder so the build never blocks on a full pipe.
+            let mut capped = (&mut log).take(BUILD_OUTPUT_LIMIT);
+            let _ = std::io::copy(&mut capped, &mut std::io::stderr());
+            let _ = std::io::copy(&mut log, &mut std::io::sink());
+        });
+        let mut errlog = process.child.stderr.take().expect("piped build stderr");
+        std::thread::spawn(move || {
+            let _ = std::io::copy(&mut errlog, &mut std::io::stderr());
+        });
+        let mut limit = Limit::new(Some(std::time::Duration::from_secs(BUILD_TIMEOUT_SECS)), &|| false);
+        let status = process
+            .wait(&mut limit)
+            .map_err(|e| error(&format!("build I/O: {e}")))?
+            .map_err(|reason| error(&format!("build stopped: {reason}")))?;
         if !status.success() {
             return Err(error("build command failed, no build recorded"));
         }

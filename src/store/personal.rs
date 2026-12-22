@@ -94,6 +94,8 @@ impl PersonalAction {
             }
             Action::Finish if mine && task.status == Status::InProgress => {
                 if let Some(result) = self.result.filter(|s| !s.trim().is_empty()) {
+                    // #108: the UI "Завершить" path carries the same result cap.
+                    check_text_bytes("result", &result, MAX_TASK_TEXT_BYTES)?;
                     task.result = result;
                 }
                 task.status = Status::Completed;
@@ -281,6 +283,27 @@ mod tests {
             s.personal_work("p", 1, edit).unwrap().task.result,
             "Вторая версия"
         );
+    }
+
+    // #108: the UI "Завершить" path carries the same result cap as task_update.
+    #[test]
+    fn personal_finish_rejects_an_over_long_result_without_writing() {
+        let (root, s, t) = setup("backlog");
+        let active = apply(&s, &t, Take);
+        let path = root.path().join("p/tasks.json");
+        let before = fs::read(&path).unwrap();
+        let mut finish = request(&active, Finish);
+        finish.result = Some("x".repeat(MAX_TASK_TEXT_BYTES + 1));
+        let err = s.personal_work("p", 1, finish).unwrap_err();
+        assert!(err.to_string().contains("result"), "{err}");
+        assert_eq!(before, fs::read(&path).unwrap());
+        assert_eq!(s.task_get("p", 1).unwrap().task.status, Status::InProgress);
+        // Exactly at the limit is still accepted.
+        let mut finish = request(&active, Finish);
+        finish.result = Some("x".repeat(MAX_TASK_TEXT_BYTES));
+        let done = s.personal_work("p", 1, finish).unwrap().task;
+        assert_eq!(done.status, Status::Completed);
+        assert_eq!(done.result.len(), MAX_TASK_TEXT_BYTES);
     }
 
     #[test]

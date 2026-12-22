@@ -438,6 +438,8 @@ impl Store {
         match action {
             WorkflowAction::Start { expected } => {
                 required(&expected, "expected")?;
+                // #114: expected persists in tasks.json; comment-sized cap as #98.
+                check_text_bytes("expected", &expected, MAX_COMMENT_BYTES)?;
                 if task.workflow.is_some()
                     || task.claimed_by.is_some()
                     || !matches!(task.status, Status::Backlog | Status::Pending)
@@ -488,6 +490,8 @@ impl Store {
                 match action {
                     WorkflowAction::Checkpoint { note, .. } => {
                         required(&note, "note")?;
+                        // #112: operator checkpoints carry the same cap as agent ones (#108).
+                        check_text_bytes("checkpoint note", &note, MAX_COMMENT_BYTES)?;
                         if !attempt
                             .checkpoints
                             .last()
@@ -513,6 +517,8 @@ impl Store {
                     }
                     WorkflowAction::Reject { reason, .. } => {
                         required(&reason, "reason")?;
+                        // #112: the reason is retained in checkpoints; comment-sized cap.
+                        check_text_bytes("reject reason", &reason, MAX_COMMENT_BYTES)?;
                         if task.work_type != WorkType::Testing {
                             return Err(reject("reject requires a testing attempt"));
                         }
@@ -531,6 +537,8 @@ impl Store {
                         }
                         required(&revision, "revision")?;
                         required(&summary, "summary")?;
+                        // #112: the summary becomes the task result; same cap as #98/#108.
+                        check_text_bytes("result", &summary, MAX_TASK_TEXT_BYTES)?;
                         if snapshot
                             .as_ref()
                             .is_some_and(|s| s.dirty || s.revision != revision)
@@ -558,6 +566,9 @@ impl Store {
                             return Err(reject("verify requires a testing attempt"));
                         }
                         required(&report.check, "check")?;
+                        // #112: bound the stored report; observed matches the run-check output cap.
+                        check_text_bytes("check", &report.check, MAX_COMMENT_BYTES)?;
+                        check_text_bytes("observed", &report.observed, MAX_CHECK_OUTPUT_BYTES)?;
                         if flow.candidate.as_ref().map(|c| &c.revision) != Some(&report.revision) {
                             return Err(reject(
                                 "tested revision differs from the submitted revision",

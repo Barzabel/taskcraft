@@ -1,0 +1,24 @@
+{
+  "version": 1,
+  "providers": {
+    "responses": {
+      "kind": "openai",
+      "base_url": "https://api.openai.com/v1",
+      "api_key_env": "TASKCRAFT_CODEX_API_KEY",
+      "timeout_s": 180
+    },
+    "chat": {
+      "kind": "openai",
+      "base_url": "http://127.0.0.1:8080/v1",
+      "timeout_s": 180
+    }
+  },
+  "models": {
+    "codex-model": { "provider": "responses", "model": "gpt-5.4", "tier": "strong" },
+    "qwen-model": { "provider": "chat", "model": "qwen3-coder", "tier": "local" }
+  },
+  "roles": {
+    "tester": { "chain": ["qwen-model"], "max_attempts": 1 }
+  },
+  "defaults": { "chain": ["codex-model"], "max_attempts": 1 }
+}

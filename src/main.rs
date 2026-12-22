@@ -1,6 +1,7 @@
 //! taskcraft-cli: human CLI + `mcp` subcommand (stdio MCP server) + `ui` (board; human writes via UI).
 //! CLI surface per docs/storage-and-tools-spec.md §3, ui per §4.
 
+mod dispatch;
 mod export;
 mod import;
 mod mcp;
@@ -62,6 +63,9 @@ struct Cli {
 enum Command {
     /// Run the MCP server over stdio (stdout carries only the protocol).
     Mcp {
+        /// Explicitly enable manager dispatch for the project in this trusted local file.
+        #[arg(long)]
+        dispatch_config: Option<PathBuf>,
         /// Limit this server to the runner's project and current work attempt.
         #[arg(long, allow_hyphen_values = true, requires_all = ["runner_task", "runner_agent", "runner_role", "runner_attempt"])]
         runner_project: Option<String>,
@@ -354,6 +358,21 @@ enum AgentCmd {
     },
     /// List live and expired registrations by agent id.
     List { project: Option<String> },
+    /// Serve the local manager's durable dispatch queue (one client at a time).
+    Dispatch {
+        /// Trusted operator JSON. The project is fixed in this file.
+        #[arg(long)]
+        config: PathBuf,
+        /// Process at most one queued job and exit.
+        #[arg(long, conflicts_with_all = ["check", "status"])]
+        once: bool,
+        /// Validate configuration and provider environment without starting an agent.
+        #[arg(long, conflicts_with = "status")]
+        check: bool,
+        /// Print recent local dispatches without starting a worker.
+        #[arg(long)]
+        status: bool,
+    },
     /// Run tasks through the role-resolved model chain (P1).
     Run {
         project: Option<String>,
@@ -378,6 +397,11 @@ enum AgentCmd {
         /// Qwen Code executable (default: qwen from PATH)
         #[arg(long)]
         qwen_bin: Option<PathBuf>,
+        #[command(flatten)]
+        client: runner::ClientOptions,
+        /// Local dispatch authority for a manager working on one parent task.
+        #[arg(long, requires_all = ["task", "agent_id"])]
+        dispatch_config: Option<PathBuf>,
         /// Qwen Code tool approval. Use auto for the classifier on supported clients.
         #[arg(long, value_enum, default_value = "yolo")]
         approval_mode: runner::ApprovalMode,
@@ -423,7 +447,7 @@ enum AgentCmd {
         /// Recover just this attempt and load its checkpoints before running the model.
         #[arg(long, requires_all=["agent_id","task"])]
         resume_attempt: Option<u64>,
-        /// Reserve this upper bound in micro-USD before each Qwen invocation, including retries.
+        /// Reserve this upper bound in micro-USD before each client invocation, including retries.
         #[arg(long)]
         reserve_microusd: Option<u64>,
         /// Task lease in seconds (default 600)
@@ -1092,6 +1116,73 @@ fn format_task_full(v: &TaskView) -> String {
     out
 }
 
+/// #111 (class #101): run an operator check command owning the whole process
+/// tree (job/process group) with a wall timeout. stdout is drained on a
+/// detached thread with a cap so a background descendant that inherits the
+/// pipe cannot hang the CLI after the command itself exits; such descendants
+/// are killed with the tree. Non-UTF8 output (typical CP866/CP1251 in Windows
+/// cmd) is decoded lossily with a marker so the report is never lost.
+fn run_check_command(
+    command: &[String],
+    root: Option<&std::path::Path>,
+) -> anyhow::Result<(String, i32)> {
+    use crate::runner::process::{Limit, Process};
+    const CHECK_TIMEOUT_SECS: u64 = 600;
+    const CHECK_OUTPUT_LIMIT: usize = crate::store::MAX_CHECK_OUTPUT_BYTES;
+    let mut cmd = std::process::Command::new(&command[0]);
+    if let Some(root) = root {
+        cmd.current_dir(root);
+    }
+    cmd.args(&command[1..]);
+    let mut process = Process::spawn(&mut cmd)?;
+    drop(process.child.stdin.take());
+    let buffer = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = buffer.clone();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let mut out = process.child.stdout.take().expect("piped check output");
+    std::thread::spawn(move || {
+        let mut chunk = [0u8; 8192];
+        let mut kept = 0usize;
+        loop {
+            match std::io::Read::read(&mut out, &mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if kept < CHECK_OUTPUT_LIMIT {
+                        let take = n.min(CHECK_OUTPUT_LIMIT - kept);
+                        sink.lock().unwrap().extend_from_slice(&chunk[..take]);
+                        kept += take;
+                    }
+                }
+            }
+        }
+        let _ = done_tx.send(());
+    });
+    let mut errlog = process.child.stderr.take().expect("piped check stderr");
+    std::thread::spawn(move || {
+        let _ = std::io::copy(&mut errlog, &mut std::io::stderr());
+    });
+    let mut limit = Limit::new(
+        Some(std::time::Duration::from_secs(CHECK_TIMEOUT_SECS)),
+        &|| false,
+    );
+    let status = process
+        .wait(&mut limit)?
+        .map_err(|reason| anyhow::anyhow!("check stopped: {reason}"))?;
+    // The tree is dead; give the drain a bounded grace to reach EOF.
+    let _ = done_rx.recv_timeout(std::time::Duration::from_secs(2));
+    let bytes = buffer.lock().unwrap().clone();
+    let decoded = String::from_utf8_lossy(&bytes);
+    let observed = if matches!(decoded, std::borrow::Cow::Owned(_)) {
+        format!("{decoded}\n[check output was not valid UTF-8; decoded with replacement characters]")
+    } else {
+        decoded.into_owned()
+    };
+    // #112: lossy decoding can expand invalid bytes up to 3x; keep the stored
+    // observation within the same cap the store enforces on Verify.
+    let observed = crate::runner::cap_text_bytes(&observed, CHECK_OUTPUT_LIMIT);
+    Ok((observed, status.code().unwrap_or(-1)))
+}
+
 fn print_task_full(v: &TaskView) {
     print!("{}", format_task_full(v));
 }
@@ -1472,6 +1563,9 @@ fn resolve_command_project(
             },
         },
         Command::Agent { cmd } => match cmd {
+            AgentCmd::Dispatch { .. } => {
+                return resolve_catalog_root(data_dir, data_dir_explicit, cwd);
+            }
             AgentCmd::Team { project, .. }
             | AgentCmd::Budget { project, .. }
             | AgentCmd::Inbox { project, .. }
@@ -1654,6 +1748,7 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
     }
     match cli.command {
         Command::Mcp {
+            dispatch_config,
             runner_project,
             runner_task,
             runner_agent,
@@ -1673,7 +1768,13 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
                 ),
                 _ => anyhow::bail!("incomplete runner scope"),
             };
-            mcp::serve_stdio(store, scope).await?
+            let manager = dispatch_config
+                .map(|path| -> anyhow::Result<_> {
+                    let config = dispatch::Config::load(&path)?;
+                    Ok(store.bind_dispatch(config, scope.as_ref())?)
+                })
+                .transpose()?;
+            mcp::serve_stdio(store, scope, manager).await?
         }
         Command::Ui { port } => ui::serve(store, port.unwrap_or(ui::DEFAULT_PORT)).await?,
         Command::Model { cmd } => match cmd {
@@ -2231,21 +2332,14 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
                     worker.session = store.local_registration(project, &worker.agent)?.session_id;
                 }
                 let candidate = store.check_candidate(project, id, &worker, &revision)?;
-                let mut check = std::process::Command::new(&command[0]);
-                if let Some(root) = candidate.root() {
-                    check.current_dir(root);
-                }
-                check
-                    .args(&command[1..])
-                    .stderr(std::process::Stdio::inherit());
                 let started = std::time::Instant::now();
-                let output = check.output()?;
+                let (observed, exit_code) = run_check_command(&command, candidate.root())?;
                 let candidate = candidate.timed(started.elapsed());
                 let report = store::Report {
                     revision,
                     check: serde_json::to_string(&command)?,
-                    observed: String::from_utf8(output.stdout)?,
-                    exit_code: output.status.code().unwrap_or(-1),
+                    observed,
+                    exit_code,
                 };
                 let view = store.record_local_check(project, id, worker, report, candidate)?;
                 print_task_full(&view);
@@ -2724,6 +2818,14 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
                     print_agent(&agent);
                 }
             }
+            AgentCmd::Dispatch {
+                config,
+                once,
+                check,
+                status,
+            } => {
+                dispatch::serve(store, &data_dir, &config, once, check, status)?;
+            }
             AgentCmd::Run {
                 project,
                 role,
@@ -2733,6 +2835,8 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
                 deadline_secs,
                 max_tasks,
                 qwen_bin,
+                client,
+                dispatch_config,
                 approval_mode,
                 strict_report,
                 stream_recovery,
@@ -2768,6 +2872,9 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
                         .transpose()?,
                     model_config: model_config.clone(),
                     qwen_bin: qwen_bin.unwrap_or_else(|| PathBuf::from("qwen")),
+                    client,
+                    dispatch_config,
+                    ticket: None,
                     approval_mode,
                     strict_report,
                     stream_recovery,
@@ -4144,5 +4251,36 @@ mod tests {
             store::WorkType::Development
         );
         assert!(!temp.path().join("data").exists());
+    }
+
+    // #111: run-check must not hang on a background child holding stdout, and
+    // must record a report even for non-UTF8 (CP866) output.
+    #[test]
+    fn run_check_drains_background_child_and_decodes_non_utf8() {
+        let python = if cfg!(windows) { "python" } else { "python3" };
+        let dir = tempfile::tempdir().unwrap();
+        // The parent exits immediately but leaves a child holding stdout open.
+        let script = "import subprocess, sys; subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); print('parent done')";
+        let command = vec![python.to_string(), "-c".into(), script.into()];
+        let started = std::time::Instant::now();
+        let (observed, code) = run_check_command(&command, Some(dir.path())).unwrap();
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(15),
+            "run-check hung on inherited stdout"
+        );
+        assert_eq!(code, 0);
+        assert!(observed.contains("parent done"), "{observed}");
+        // CP866 "Привет" — invalid UTF-8, the report must still be recorded.
+        let script = r"import sys; sys.stdout.buffer.write(b'\xcf\xf0\xe8\xe2\xe5\xf2')";
+        let command = vec![python.to_string(), "-c".into(), script.into()];
+        let (observed, code) = run_check_command(&command, Some(dir.path())).unwrap();
+        assert_eq!(code, 0);
+        assert!(observed.contains("decoded with replacement"), "{observed}");
+        // Plain UTF-8 output passes through without the marker.
+        let command = vec![python.to_string(), "-c".into(), "print('ok')".into()];
+        let (observed, code) = run_check_command(&command, Some(dir.path())).unwrap();
+        assert_eq!(code, 0);
+        assert!(observed.contains("ok"));
+        assert!(!observed.contains("decoded with replacement"));
     }
 }

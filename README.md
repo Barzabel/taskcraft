@@ -3,7 +3,7 @@
 Local-first task tracker for AI agent teams and humans. One Rust binary, three faces:
 
 - **CLI** for people and agents — search evidence, collect task context, coordinate work and maintain projects.
-- **MCP stdio server** for agents — 33 tools over JSON-RPC, works with any MCP client (Qwen Code, Claude, etc.).
+- **MCP stdio server** for agents — 33 tools by default. A separate [manager configuration](docs/agent-dispatch.md) enables scoped dispatch to Codex and Qwen Code.
 - **Workspace** (`ui`) for people. See open work across projects, track your own tasks, import Jira issues, assign work and review results. The board and list run on loopback with embedded assets.
 
 The tracker and search run locally on plain files. Optional PR checks, chat adapters and model providers use their configured services.
@@ -630,9 +630,24 @@ Config path: `--model-config <path>` (global flag), then env `TASKCRAFT_MODELS`,
 - `model check` validates the file and fails if a referenced env var is unset. `model check --probe` additionally checks each provider's `/models` endpoint through the system `curl` (any HTTP status means reachable).
 - `tier: local` is accepted only with a loopback `base_url`; `free`/`cheap`/`strong` describe policy/reporting, not quality.
 
+### Dispatch from a manager
+
+An existing Codex session can request work through a dedicated Taskcraft MCP server. The operator supplies a local [profile file](examples/dispatch/manager.json) and [model registry](examples/dispatch/models.json). Set the project, allowed task IDs, provider, credentials and checkout before starting the worker. The example grants write access to its Codex developer.
+
+```sh
+taskcraft-cli --data-dir /path/to/data agent dispatch --config /path/to/manager.json --check
+taskcraft-cli --data-dir /path/to/data agent dispatch --config /path/to/manager.json
+# Configure a separate stdio MCP server in the manager with this command
+taskcraft-cli --data-dir /path/to/data mcp --dispatch-config /path/to/manager.json
+```
+
+Use `agent_dispatch_status({})` to see profiles and worker availability. Submit an eligible task with `agent_dispatch`, reuse the request ID on retries, then check `agent_dispatch_status` or request interruption with `agent_dispatch_cancel`. Workers cannot recursively dispatch through their assigned MCP server. See [setup, scope, billing, recovery and local tests](docs/agent-dispatch.md).
+
+On Windows, `--check` and task pickup probe the default MXC sandbox for Codex write profiles before starting a model. On incompatible hosts, use a read-only developer profile for proposed patches and review them in a separate checkout. The assigned MCP server checks `max_tool_calls` before each request across reconnects. Inspect `runner_mcp_call` records in the run trace for tool names and outcomes.
+
 ### Agent run (P1–P3)
 
-`taskcraft-cli agent run [project] --role <role>` registers a worker, claims a task and runs it through the role-resolved model chain using headless Qwen Code. TaskCraft manages the assignment, renewals, completion and release. The model can read the project, comment on its assigned task and work in `--workdir`.
+`taskcraft-cli agent run [project] --role <role>` registers a worker and claims work using the role's model plan. The default `--client qwen` uses headless Qwen Code. Select `codex` for one-shot Codex, `codex-app-server` for its native protocol, or `codex-acp` and `qwen-acp` for the ACP v1 pilot. Codex requires a Responses-compatible provider. Taskcraft handles renewals, usage, delivery and release. New clients use strict reports, local recovery and a 600-second invocation limit by default. Override it with `--client-timeout-secs`.
 
 ```sh
 # show the resolved chain and command without touching the task
@@ -647,8 +662,8 @@ taskcraft-cli --model-config models.json agent run myproject --role developer --
 - For a bounded shift, use `--plan 2,4 --deadline-secs 900` and optionally `--max-tasks 2`. The worker waits for dependencies and renews its registration. The deadline controls new claims. Active calls keep their own timeouts. Inspect `plan_stop` in the run log.
 - `--once` stops after one task. Otherwise the runner works until idle, skipping cards already attempted in this run and new repeats it just spawned.
 - After stopping the old process, inspect `agent resume myproject`. To continue an eligible ordinary attempt, supply the same `--agent-id`, `--task` and the old `--resume-attempt N` to `agent run`. The new attempt keeps the original lease length. The runner schedules renewals from the actual deadlines and keeps renewing across model changes.
-- `--approval-mode auto` opts into the [Qwen Code classifier](https://qwenlm.github.io/qwen-code-docs/en/users/features/approval-mode/). The existing default is `yolo`, which automatically approves tools. Use an isolated working directory. The runner sends the multiline brief over stdin.
-- `--reserve-microusd N` covers **one Qwen Code invocation**, including its internal tool loop and any classifier requests. Each fallback needs a new reservation. Set a realistic upper bound and provider-side limits. If the OS refuses to start the client, the runner cancels that reservation without recording a model call. Once a process has started, an unknown bill blocks further launches in a limited project until reconciliation.
+- `--approval-mode auto` enables the [Qwen Code classifier](https://qwenlm.github.io/qwen-code-docs/en/users/features/approval-mode/). Scoped Taskcraft reads are pre-approved. Explicit manager and dispatch profiles also allow their scoped comment and coordination tools. Standalone headless Qwen retains its original `yolo` default. Use an isolated working directory. The runner sends the multiline brief over stdin.
+- `--reserve-microusd N` covers **one client invocation**, including its internal tool loop and any classifier requests. Each fallback needs a new reservation. Set a realistic upper bound and provider-side limits. If the OS refuses to start the client, the runner cancels that reservation without recording a model call. Once a process has started, an unknown bill blocks further launches in a limited project until reconciliation.
 - `--max-handoffs N` skips ordinary tasks with at least N transfers since completion, including transfers before restart. An explicit target at the limit fails before model execution. Inspect its history and decide how to continue.
 - `--handoff-to testing` places a successful task in the next role's queue with a structured report. Without a handoff, success completes the task. Use the verified workflow for mandatory independent checks.
 - `--verify-output "OK"` requires a developer in the project's bound checkout. The developer may create a new commit. Changing the checkout directory or the configured output files during the run can prevent submission. Restore the original binding and review any saved draft before proceeding.
@@ -694,6 +709,9 @@ Omit `--id` to scan the project. A live process keeps its call. A complete answe
 ```sh
 cargo test                       # storage, MCP, runner and UI tests
 cargo build --release --locked   # build the binary used by the probes
+python scripts/probe_dispatch.py # five simulated clients, real MCP, queue, cancellation and recovery checks
+python scripts/probe_dispatch_limits.py # Python 3.11+, reconnects, write limits, diagnostics and MXC preflight
+python scripts/probe_dispatch_clients.py --client codex # optional installed CLIs, loopback provider
 python scripts/probe_workspace.py # primary selection, restart, personal work and an MCP race
 python scripts/probe_workspace_roots.py # consistent CLI/MCP/UI discovery inside one Git repository
 python scripts/probe_intake.py    # observation, analysis, development, independent verification and acceptance

@@ -437,6 +437,59 @@ impl Store {
                 }
             }
         }
+        // #109: compacted-away history still counts in totals. Per-agent and
+        // per-model rows keep only live attribution; busy_seconds stays the
+        // live union and span/gap are suppressed because exact intervals of
+        // the folded part cannot be reconstructed.
+        let mut compacted = budget::CompactedStats::default();
+        let mut compacted_attempts = 0u64;
+        let mut compacted_cost = 0u64;
+        let mut compacted_priced = 0u64;
+        for t in data
+            .tasks
+            .iter()
+            .filter(|t| t.status != Status::Deleted && id.is_none_or(|i| i == t.id))
+        {
+            if let Some(c) = data.work.compacted.get(&t.id) {
+                compacted_attempts += c.attempts;
+                compacted_cost = compacted_cost.saturating_add(c.known_microusd);
+                compacted_priced += c.priced as u64;
+                compacted.fold(&c.stats);
+            }
+        }
+        if compacted_attempts > 0 {
+            totals.compacted = true;
+            totals.attempts += compacted_attempts;
+            totals.completed += compacted.completed;
+            totals.handoffs += compacted.handoffs;
+            totals.released += compacted.released;
+            totals.expired += compacted.expired;
+            totals.resumed += compacted.resumed;
+            totals.effort_seconds += compacted.effort_seconds;
+            totals.missing_time += compacted.missing_time;
+            totals.unmetered_attempts += compacted.unmetered_attempts;
+            totals.usage.calls += compacted.calls;
+            totals.usage.failed_calls += compacted.failed_calls;
+            totals.usage.token_calls += compacted.token_calls;
+            totals.usage.timed_calls += compacted.timed_calls;
+            totals.usage.priced_calls += compacted_priced;
+            accrue(
+                &mut totals.usage.cost_microusd,
+                (compacted_priced > 0).then_some(compacted_cost),
+            );
+            accrue(
+                &mut totals.usage.input_tokens,
+                (compacted.token_calls > 0).then_some(compacted.input_tokens),
+            );
+            accrue(
+                &mut totals.usage.output_tokens,
+                (compacted.token_calls > 0).then_some(compacted.output_tokens),
+            );
+            accrue(
+                &mut totals.usage.duration_ms,
+                (compacted.timed_calls > 0).then_some(compacted.duration_ms),
+            );
+        }
         if let Some(id) = id
             && !found
         {
@@ -475,6 +528,14 @@ impl Store {
                 })
                 .collect(),
         );
+        if compacted_attempts > 0 {
+            result["compacted"] = json!({
+                "attempts": compacted_attempts,
+                "calls": compacted.calls,
+                "effort_seconds": compacted.effort_seconds,
+                "known_microusd": compacted_cost,
+            });
+        }
         if timeline {
             // Stable ties retain attempt order inside a task, including the
             // ordinary -> verified boundary in the same timestamp second.
@@ -733,6 +794,9 @@ struct Metrics {
     acceptance_percent: Option<f64>,
     #[serde(skip)]
     intervals: Vec<(i64, i64)>,
+    // #109: part of the history is compacted; exact span/gap are unknowable.
+    #[serde(skip)]
+    compacted: bool,
 }
 
 #[derive(Default, Serialize)]
@@ -848,6 +912,7 @@ impl Metrics {
             }
         }
         if self.missing_time == 0
+            && !self.compacted
             && let Some((first, _)) = self.intervals.first()
         {
             let span = (until - first) as u64;

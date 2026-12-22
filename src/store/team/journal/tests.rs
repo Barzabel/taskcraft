@@ -43,7 +43,7 @@ fn setup(reserve: Option<u64>) -> (tempfile::TempDir, Store, Journal) {
         1,
         "runner-1".into(),
         reserve,
-        Some(slot.call.clone()),
+        Some((&slot.call, None)),
     )
     .unwrap();
     slot.admitted();

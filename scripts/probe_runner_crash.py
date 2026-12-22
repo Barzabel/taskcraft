@@ -14,6 +14,30 @@ from probe_coordination import DEFAULT_EXE, P, PROJECT, connected, create, regis
 from probe_runner import fake_qwen, offline_config
 
 
+def watch_windows_child(pid):
+    """Keep the original process handle so PID reuse cannot satisfy the assertion."""
+    import ctypes
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    kernel.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    kernel.WaitForSingleObject.restype = wintypes.DWORD
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    handle = kernel.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE only
+    if not handle:
+        raise ctypes.WinError(ctypes.get_last_error())
+    assert kernel.WaitForSingleObject(handle, 0) == 258, "fixture already exited"
+
+    def assert_stopped():
+        try:
+            assert kernel.WaitForSingleObject(handle, 5000) == 0, "orphaned client after runner crash"
+        finally:
+            kernel.CloseHandle(handle)
+    return assert_stopped
+
+
 def client(root):
     launcher = fake_qwen(root)
     (root / "fake.py").write_text("""
@@ -94,6 +118,7 @@ def probe(exe, root, *, stream=False, baseline=False, expiry=False, refusal=Fals
             return
         with subprocess.Popen([*cmd, *run, "runner"], cwd=root, stdout=subprocess.DEVNULL,
                               stderr=subprocess.DEVNULL) as parent:
+            stopped = None
             try:
                 deadline = time.monotonic() + 12
                 while not (root / "ready").exists():
@@ -110,12 +135,22 @@ def probe(exe, root, *, stream=False, baseline=False, expiry=False, refusal=Fals
                     assert not json.loads(preview.stdout)["work"][0]["can_resume"]
                 active = tool("task_get", card)
                 assert active["status"] == "in_progress" and calls() == 1 and parent.poll() is None
+                if os.name == "nt" and not baseline:
+                    stopped = watch_windows_child(int((root / "calls").read_text().strip()))
             finally:
                 if parent.poll() is None:
                     parent.kill()
                     parent.wait(timeout=5)
-                (root / "stop").touch()
-                if (root / "ready").exists():
+                # The Windows job closes with the parent, including all its
+                # descendants. Require actual exit before signalling a fallback.
+                if stopped:
+                    try:
+                        stopped()
+                    finally:
+                        (root / "stop").touch()
+                else:
+                    (root / "stop").touch()
+                if not stopped and (root / "ready").exists():
                     for _ in range(100):
                         if (root / "stopped").exists():
                             break

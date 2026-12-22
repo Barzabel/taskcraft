@@ -19,6 +19,147 @@ pub(crate) struct Budget {
     cancelled: Vec<Call>,
 }
 
+/// #99: usage aggregated from completed attempts compacted out of the live
+/// history. `max_number` keeps attempt numbering monotonic across compaction.
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub(crate) struct Compacted {
+    pub attempts: u64,
+    pub max_number: u64,
+    pub known_microusd: u64,
+    pub priced: usize,
+    pub unknown: usize,
+    /// #109: metrics folded out of the live history so stats/timeline totals
+    /// survive compaction instead of silently shrinking.
+    #[serde(default)]
+    pub stats: CompactedStats,
+}
+
+/// #109: per-metric aggregates of compacted-away attempts. Per-agent and
+/// per-model attribution and exact busy/span intervals cannot be
+/// reconstructed from these sums; the UI marks the folded history.
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct CompactedStats {
+    pub calls: u64,
+    pub failed_calls: u64,
+    pub token_calls: u64,
+    pub timed_calls: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub duration_ms: u64,
+    pub completed: u64,
+    pub handoffs: u64,
+    pub released: u64,
+    pub expired: u64,
+    pub resumed: u64,
+    pub effort_seconds: u64,
+    pub missing_time: u64,
+    pub unmetered_attempts: u64,
+}
+
+impl CompactedStats {
+    fn fold_attempt(&mut self, a: &Assignment) {
+        if a.usage.is_empty() {
+            self.unmetered_attempts += 1;
+        }
+        for u in &a.usage {
+            self.calls += 1;
+            self.failed_calls += u64::from(u.failed);
+            if let (Some(input), Some(output)) = (u.input_tokens, u.output_tokens) {
+                self.token_calls += 1;
+                self.input_tokens = self.input_tokens.saturating_add(input);
+                self.output_tokens = self.output_tokens.saturating_add(output);
+            }
+            if let Some(duration) = u.duration_ms {
+                self.timed_calls += 1;
+                self.duration_ms = self.duration_ms.saturating_add(duration);
+            }
+        }
+        // Mirrors the outcome mapping in stats::attempts.
+        match a.outcome.as_deref() {
+            Some("completed") => self.completed += 1,
+            Some(to) if to.starts_with('→') => self.handoffs += 1,
+            Some("resumed") => self.resumed += 1,
+            Some("expired" | "requeued") => self.expired += 1,
+            Some(_) => self.released += 1,
+            None => {}
+        }
+        let timestamp = |s: &str| {
+            chrono::DateTime::parse_from_rfc3339(s)
+                .ok()
+                .map(|d| d.timestamp())
+        };
+        if let Some((from, to)) = timestamp(&a.started_at)
+            .zip(a.ended_at.as_deref().and_then(timestamp))
+            .filter(|(s, e)| e >= s)
+        {
+            self.effort_seconds = self.effort_seconds.saturating_add((to - from) as u64);
+        } else {
+            self.missing_time += 1;
+        }
+    }
+
+    pub(crate) fn fold(&mut self, other: &CompactedStats) {
+        self.calls = self.calls.saturating_add(other.calls);
+        self.failed_calls = self.failed_calls.saturating_add(other.failed_calls);
+        self.token_calls = self.token_calls.saturating_add(other.token_calls);
+        self.timed_calls = self.timed_calls.saturating_add(other.timed_calls);
+        self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
+        self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
+        self.duration_ms = self.duration_ms.saturating_add(other.duration_ms);
+        self.completed = self.completed.saturating_add(other.completed);
+        self.handoffs = self.handoffs.saturating_add(other.handoffs);
+        self.released = self.released.saturating_add(other.released);
+        self.expired = self.expired.saturating_add(other.expired);
+        self.resumed = self.resumed.saturating_add(other.resumed);
+        self.effort_seconds = self.effort_seconds.saturating_add(other.effort_seconds);
+        self.missing_time = self.missing_time.saturating_add(other.missing_time);
+        self.unmetered_attempts = self
+            .unmetered_attempts
+            .saturating_add(other.unmetered_attempts);
+    }
+}
+
+/// #99: drop safely-dead completed attempts beyond the kept tail, folding their
+/// usage into `work.compacted`. Live, pending-call and recovery attempts are
+/// never compacted, so delivery fences and recover-runs keep working.
+pub(in crate::store) fn compact(data: &mut TasksFile) {
+    // Keep a generous recent tail so history pagination and recovery stay
+    // intact; only safely-dead attempts beyond it are folded into the aggregate.
+    const KEEP: usize = 128;
+    for (&id, history) in &mut data.work.assignments {
+        if history.len() <= KEEP {
+            continue;
+        }
+        let split = history.len() - KEEP;
+        let entry = data.work.compacted.entry(id).or_default();
+        let mut remove = 0;
+        for a in &history[..split] {
+            let dead = a.outcome.is_some()
+                && a.runner_call.is_none()
+                && !a.report_recovery.as_ref().is_some_and(|r| r.pending());
+            if !dead {
+                break;
+            }
+            for u in &a.usage {
+                if let Some(cost) = u.cost_microusd {
+                    entry.known_microusd = entry.known_microusd.saturating_add(cost);
+                    entry.priced += 1;
+                } else {
+                    entry.unknown += 1;
+                }
+            }
+            entry.stats.fold_attempt(a);
+            entry.attempts += 1;
+            entry.max_number = entry.max_number.max(a.number);
+            remove += 1;
+        }
+        if remove > 0 {
+            history.drain(..remove);
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 struct Call {
     id: u64,
@@ -142,6 +283,12 @@ impl Totals {
                 }
             }
         }
+        // #99: compacted-away attempts still count toward the budget ceiling.
+        for c in data.work.compacted.values() {
+            totals.known = totals.known.saturating_add(c.known_microusd);
+            totals.priced += c.priced;
+            totals.unknown += c.unknown;
+        }
         totals.pending = pending.len();
         if details {
             for (call, max) in pending {
@@ -161,6 +308,25 @@ impl Totals {
                 .saturating_sub(self.reserved)
         })
     }
+}
+
+pub(super) fn check_ceiling(data: &TasksFile, amount: Option<u64>) -> Result<Option<u64>> {
+    let limit = data.work.budget.limit_microusd;
+    if limit.is_none() && amount.is_none() {
+        return Ok(None);
+    }
+    let max = amount
+        .filter(|n| (1..=stats::MAX_USAGE).contains(n))
+        .ok_or_else(|| conflict("budget requires a positive, bounded max_microusd"))?;
+    if let Some(limit) = limit {
+        let remaining = Totals::read(data, false)
+            .remaining(limit)
+            .ok_or_else(|| conflict("project budget blocked by unpriced usage, reconcile first"))?;
+        if max > remaining {
+            return Err(conflict("insufficient remaining project budget"));
+        }
+    }
+    Ok(Some(max))
 }
 
 fn report(data: &TasksFile, details: bool) -> Value {
@@ -379,7 +545,7 @@ impl Store {
         id: u64,
         event_id: String,
         max_microusd: Option<u64>,
-        pending: Option<journal::PendingCall>,
+        admission: Option<(&journal::PendingCall, Option<&dispatch::Ticket>)>,
     ) -> Result<Option<Receipt>> {
         let dir = self.project_dir(project)?;
         let _lock = acquire_lock(&dir)?;
@@ -390,6 +556,10 @@ impl Store {
             .find(|t| t.id == id)
             .ok_or_else(|| StoreError::TaskNotFound(id, project.into()))?;
         let verified = task.workflow.is_some();
+        if let Some((_, Some(ticket))) = admission {
+            self.check_launch(ticket, &data, &dir, task, &worker)?;
+        }
+        let pending = admission.map(|(call, _)| call.clone());
         if has_runner_call(&data, id) {
             return Err(pending_call_error());
         }
@@ -429,18 +599,7 @@ impl Store {
             return Err(conflict("event id already used, reserved or cancelled"));
         }
         budget.require_slot(&call, records)?;
-        if budget.limit_microusd.is_some() || max_microusd.is_some() {
-            let max_microusd = max_microusd
-                .filter(|n| (1..=stats::MAX_USAGE).contains(n))
-                .ok_or_else(|| conflict("budget requires a positive, bounded max_microusd"))?;
-            if let Some(limit) = budget.limit_microusd {
-                let remaining = Totals::read(&data, false).remaining(limit).ok_or_else(|| {
-                    conflict("project budget blocked by unpriced usage, reconcile first")
-                })?;
-                if max_microusd > remaining {
-                    return Err(conflict("insufficient remaining project budget"));
-                }
-            }
+        if let Some(max_microusd) = check_ceiling(&data, max_microusd)? {
             data.work.budget.holds.push(Hold { call, max_microusd });
         } else if pending.is_some() {
             data.work.budget.holds.push(Hold {
@@ -580,6 +739,109 @@ mod tests {
             cost_microusd,
             tokens: Some((input, output)),
         })
+    }
+
+    #[test]
+    fn compaction_bounds_history_and_keeps_budget_and_numbering_exact() {
+        let (root, s) = setup(None);
+        // Build 160 completed attempts on task 1 (setup already took attempt 1),
+        // beyond the 128-attempt retention window.
+        for attempt in 1..=160u64 {
+            s.usage("p", worker(attempt), 1, event(&format!("e{attempt}"), Some(10)))
+                .unwrap();
+            let release = serde_json::from_value(
+                json!({"operation":"release","id":1,"attempt":attempt,"reason":"cycle"}),
+            )
+            .unwrap();
+            s.agent_work("p", "dev", "private", release).unwrap();
+            if attempt < 160 {
+                take(&s, 1);
+            }
+        }
+        let data = s.load_tasks(&root.path().join("p"), "p").unwrap();
+        let history = data.work.assignments.get(&1).unwrap();
+        // The live history is bounded, not linear in the number of attempts.
+        assert!(history.len() <= 130, "history not compacted: {}", history.len());
+        assert_eq!(
+            data.work.compacted.get(&1).unwrap().attempts,
+            160 - history.len() as u64
+        );
+        // The budget still accounts for every compacted attempt's usage.
+        let budget = s.team_budget("p").unwrap();
+        assert_eq!(budget["known_microusd"], 1600);
+        assert_eq!(budget["priced_calls"], 160);
+        assert_eq!(budget["unknown_calls"], 0);
+        // Attempt numbering stays monotonic across compaction (no reuse).
+        assert_eq!(super::super::next_attempt_number(&data, 1), 161);
+        assert_eq!(history.last().unwrap().number, 160);
+        // The assignment history (what #99 compacts) stays bounded instead of
+        // growing linearly with the attempt count. The separate critical-path
+        // timing log is outside this task's scope.
+        let history_bytes = serde_json::to_vec(&data.work.assignments).unwrap().len();
+        let unbounded = 160 * serde_json::to_vec(&history[0]).unwrap().len();
+        assert!(
+            (history_bytes as u64) < unbounded as u64,
+            "history did not shrink: {history_bytes} vs {unbounded}"
+        );
+    }
+
+    // #109: stats totals must keep counting compacted-away history.
+    #[test]
+    fn stats_totals_survive_compaction() {
+        let (root, s) = setup(None);
+        // 160 released attempts, each with one priced call carrying a full
+        // token pair and a duration (setup already took attempt 1).
+        for attempt in 1..=160u64 {
+            s.usage(
+                "p",
+                worker(attempt),
+                1,
+                Usage {
+                    event_id: format!("e{attempt}"),
+                    model: None,
+                    cost_microusd: Some(10),
+                    duration_ms: Some(45),
+                    failed: false,
+                    input_tokens: Some(32),
+                    output_tokens: Some(7),
+                    provider_requests: None,
+                    classifier_requests: None,
+                    usage_before_reconcile: None,
+                },
+            )
+            .unwrap();
+            let release = serde_json::from_value(
+                json!({"operation":"release","id":1,"attempt":attempt,"reason":"cycle"}),
+            )
+            .unwrap();
+            s.agent_work("p", "dev", "private", release).unwrap();
+            if attempt < 160 {
+                take(&s, 1);
+            }
+        }
+        let data = s.load_tasks(&root.path().join("p"), "p").unwrap();
+        let live = data.work.assignments.get(&1).unwrap().len() as u64;
+        let compacted = data.work.compacted.get(&1).unwrap();
+        assert!(compacted.attempts > 0, "history was not compacted");
+        assert_eq!(compacted.attempts + live, 160);
+        let stats = s.team_stats("p").unwrap();
+        let totals = &stats["totals"];
+        assert_eq!(totals["attempts"], 160);
+        assert_eq!(totals["calls"], 160);
+        assert_eq!(totals["released"], 160);
+        assert_eq!(totals["input_tokens"], 160 * 32);
+        assert_eq!(totals["output_tokens"], 160 * 7);
+        assert_eq!(totals["cost_microusd"], 1600);
+        assert_eq!(totals["duration_ms"], 160 * 45);
+        assert_eq!(totals["fully_reported"]["input_tokens"], 160 * 32);
+        assert_eq!(stats["compacted"]["attempts"], compacted.attempts);
+        assert_eq!(stats["compacted"]["calls"], compacted.stats.calls);
+        // Exact busy/span intervals of the folded part cannot be reconstructed.
+        assert!(totals["span_seconds"].is_null());
+        assert!(totals["gap_seconds"].is_null());
+        // The timeline carries the same truncation marker.
+        let timeline = s.team_timeline("p", Some(1)).unwrap();
+        assert_eq!(timeline["compacted"]["attempts"], compacted.attempts);
     }
 
     #[test]
