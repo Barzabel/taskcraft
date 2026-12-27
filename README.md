@@ -3,7 +3,7 @@
 Local-first task tracker for AI agent teams and humans. One Rust binary, three faces:
 
 - **CLI** for people and agents — search evidence, collect task context, coordinate work and maintain projects.
-- **MCP stdio server** for agents — 33 tools by default. A separate [manager configuration](docs/agent-dispatch.md) enables scoped dispatch to Codex and Qwen Code.
+- **MCP stdio server** for agents — 34 tools by default. A separate [manager configuration](docs/agent-dispatch.md) enables scoped dispatch to Codex and Qwen Code.
 - **Workspace** (`ui`) for people. See open work across projects, track your own tasks, import Jira issues, assign work and review results. The board and list run on loopback with embedded assets.
 
 The tracker and search run locally on plain files. Optional PR checks, chat adapters and model providers use their configured services.
@@ -31,6 +31,12 @@ Windows: use `target\release\taskcraft-cli.exe`.
 You can also start `ui` on an empty data root. The first screen offers **Создать проект**. Keep the primary checkbox selected to give the team a common destination. For an existing workspace, open **Проекты** and choose **Сделать основным**. Existing tasks stay in their original projects.
 
 [All tasks](http://127.0.0.1:7878/?view=workspace) combines projects. A [task link](http://127.0.0.1:7878/?project=myproject&task=1) always includes the project. Open the link on the same machine and port. The address preserves the selected view and task without search text or drafts.
+
+## Turn a plan into subtasks
+
+On an existing task, choose **Подзадачи → Из плана**. Paste a Markdown list and review the proposed cards before saving. Indent a line like `After: 1, 2` to wait for earlier items. The default is backlog. To queue development with independent testing, opt in and give each item an indented `Expected: value` line. The board does not start agents.
+
+The CLI and the full MCP profile share this preview. See the [walkthrough](docs/workspace.md#подзадачи-из-плана), [example skill](examples/skills/taskcraft-plan/SKILL.md), [design research](docs/plan-research.md) and [experiment](docs/plan-experiment.md).
 
 ## Find earlier work and brief an agent
 
@@ -116,6 +122,7 @@ taskcraft-cli project list
 taskcraft-cli project create <name> [--primary | --separate]
 taskcraft-cli project primary [<name> | --clear]
 taskcraft-cli task jira [<project>] <file-or-dash> [--site <https-url>] [--apply <preview-token>]
+taskcraft-cli task plan [<project>] <file-or-dash> --parent <id> [--verify] [--apply <preview-token>]
 taskcraft-cli task create [<project>] <subject> [--parent <id>] [--status <st>] [--work-type <type>] [--priority <p>] [--description <text>] [--owner <name>] [--blocked-by <id,id>] [--repeat <days>d|off] [--repeat-anchor completion|scheduled]
 taskcraft-cli task update [<project>] <id> [--subject ...] [--description ...] [--status ...] [--work-type <type>] [--priority ...] [--owner ...] [--blocked-by ...] [--repeat <days>d|off] [--repeat-anchor completion|scheduled]
 taskcraft-cli task list [<project>] [--status <st>] [--priority <p>] [--owner <name>] [--recurring] [--markdown]
@@ -516,10 +523,10 @@ taskcraft-cli mcp
 
 Newline-delimited JSON-RPC over stdio; stdout carries protocol only, logs go to stderr; clean exit on stdin EOF. Built on [rmcp](https://crates.io/crates/rmcp).
 
-**33 tools**
+**34 tools**
 
 - Projects and journals — `project_list`, `project_create`, `project_get`, `project_update`, `journal_append`, `journal_read`
-- Tasks and evidence — `task_create`, `task_update`, `task_list`, `task_get`, `task_search`, `task_context`, `task_review_packet`, `task_sources`, `task_conflicts`, `task_comment_add`, `task_comments_read`
+- Tasks and evidence — `task_create`, `task_plan`, `task_update`, `task_list`, `task_get`, `task_search`, `task_context`, `task_review_packet`, `task_sources`, `task_conflicts`, `task_comment_add`, `task_comments_read`
 - Coordination — `team_status`, `agent_sync`, `agent_work`, `agent_inbox`, `task_workflow`, `task_review`, `task_claim`, `task_release`, `task_next`, `task_wait`, `task_heartbeat`
 - Identity — `agent_register`, `agent_heartbeat`, `agent_drain`, `agent_deregister`, `agent_list`
 
@@ -632,6 +639,8 @@ Config path: `--model-config <path>` (global flag), then env `TASKCRAFT_MODELS`,
 
 ### Dispatch from a manager
 
+To [start a manager from the CLI](docs/agent-dispatch.md#запустить-менеджера-или-исполнителя-из-taskcraft), prepare a `coordination` parent and eligible direct children. Set `parent` in the operator profile, start the dispatch worker, then use `agent run` with `--role manager`, the matching `--agent-id`, `--task` and `--dispatch-config`. The board only prepares cards. Ordinary dispatch takes unclaimed `pending` work. Cards with an active verification workflow follow `task workflow`.
+
 An existing Codex session can request work through a dedicated Taskcraft MCP server. The operator supplies a local [profile file](examples/dispatch/manager.json) and [model registry](examples/dispatch/models.json). Set the project, allowed task IDs, provider, credentials and checkout before starting the worker. The example grants write access to its Codex developer.
 
 ```sh
@@ -675,7 +684,7 @@ taskcraft-cli --model-config models.json agent run myproject --role developer --
 - A reopened dependency prevents new reservations and fallback launches. If the model already returned `done` and a workflow rule prevents delivery, the runner tries to save an **unaccepted report** as a checkpoint on the same attempt. The command still fails. Look for `report_checkpointed` and inspect `agent team myproject --id 12` before starting another paid call. [Recover without another invocation](docs/agent-context.md#сохранённый-ответ-при-отказе-в-сдаче).
 - `model check --probe` additionally checks each provider's `/models` endpoint through the system `curl` (any HTTP status means reachable).
 
-The MCP process started by `agent run` exposes ten project reads, `runner_inbox` and `task_comment_add`. Call `runner_inbox` with `{"project":"myproject"}` to check for new messages and questions without advancing the cursor. It uses the current assignment and accepts no session secret or agent name. Use the task ID, author and role from the brief. A stale assignment loses the inbox preview and cannot post, even on retry. Standalone `taskcraft-cli mcp` keeps all 33 tools. The profile only limits that MCP connection. Shell commands, filesystem access and other clients need separate controls. Custom `--qwen-bin` wrappers must support a temporary JSON file as the `--mcp-config` argument.
+The MCP process started by `agent run` exposes ten project reads, `runner_inbox` and `task_comment_add`. Call `runner_inbox` with `{"project":"myproject"}` to check for new messages and questions without advancing the cursor. It uses the current assignment and accepts no session secret or agent name. Use the task ID, author and role from the brief. A stale assignment loses the inbox preview and cannot post, even on retry. Standalone `taskcraft-cli mcp` keeps all 34 tools. The profile only limits that MCP connection. Shell commands, filesystem access and other clients need separate controls. Custom `--qwen-bin` wrappers must support a temporary JSON file as the `--mcp-config` argument.
 
 See the [runner contract, §29](docs/storage-and-tools-spec.md), [report and MCP measurements](docs/flash-research.md), [resume and fallback experiment](docs/ergo-research.md) and [original design](docs/superpowers/specs/2026-12-03-multi-model-role-runner-design.md).
 

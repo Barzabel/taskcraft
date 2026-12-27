@@ -6,6 +6,7 @@
 //!   POST /api/projects                         -> create {name} through Store::project_create
 //!   GET/POST /api/workspace                    -> read catalog or change primary with expected
 //!   POST /api/jira?project=<n>                 -> preview or confirm an offline import
+//!   POST /api/tasks/{id}/plan?project=<n>      -> preview or create children from a checklist
 //!   POST /api/tasks/{id}/personal?project=<n>  -> take, finish, reopen ordinary work
 //!   GET  /api/project?project=<name>           -> editable metadata + ABOUT.md
 //!   POST /api/project/edit?project=<name>      -> human edit {author, description?, links?, about?}
@@ -435,6 +436,7 @@ enum WriteRoute<'a> {
     ProjectCreate,
     Primary,
     Jira,
+    Plan(&'a str),
     Personal(&'a str),
     ProjectEdit,
     Workflow(&'a str),
@@ -482,6 +484,7 @@ fn write_route_for(path: &str) -> Option<WriteRoute<'_>> {
             "queue" => Some(WriteRoute::Queue(id)),
             "sources" => Some(WriteRoute::Sources(id)),
             "workflow" => Some(WriteRoute::Workflow(id)),
+            "plan" => Some(WriteRoute::Plan(id)),
             "transfer" => Some(WriteRoute::Transfer(id)),
             "personal" => Some(WriteRoute::Personal(id)),
             "accept" => Some(WriteRoute::Accept(id)),
@@ -1038,6 +1041,22 @@ fn route(req: &Request, store: &Store) -> Vec<u8> {
                 )
             }
             WriteRoute::ProjectEdit => handle_project_edit(req, store),
+            WriteRoute::Plan(id) => {
+                let Some(project) = query_param(&req.query, "project") else {
+                    return json_response(400, &error_body("Укажите проект."));
+                };
+                let Ok(id) = id.parse() else {
+                    return json_response(400, &error_body("Укажите номер задачи."));
+                };
+                let Ok(input) = serde_json::from_slice(&req.body) else {
+                    return json_response(400, &error_body("Проверьте поля плана."));
+                };
+                process_json(
+                    store
+                        .task_plan(&project, id, input)
+                        .map(|p| serde_json::json!(p)),
+                )
+            }
             WriteRoute::Workflow(id) => handle_start_workflow(req, store, id),
             WriteRoute::PrWatch(id) => handle_pr_watch(req, store, id),
             WriteRoute::Transfer(id) => match id.parse::<u64>() {
@@ -1179,6 +1198,9 @@ fn route(req: &Request, store: &Store) -> Vec<u8> {
     }
     if req.path == "/jira.js" {
         return js_response(include_bytes!("ui/jira.js"));
+    }
+    if req.path == "/plan.js" {
+        return js_response(include_bytes!("ui/plan.js"));
     }
     if req.path == "/workspace.css" {
         return asset_response("text/css", include_bytes!("ui/workspace.css"));

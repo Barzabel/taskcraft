@@ -749,6 +749,22 @@ enum TaskCmd {
         #[arg(long = "status", action = clap::ArgAction::Append)]
         status: Vec<String>,
     },
+    /// Preview a Markdown checklist under one parent. Repeat with --apply TOKEN to create all children.
+    Plan {
+        project: Option<String>,
+        /// UTF-8 checklist or - for stdin. Indent "After: 1, 2" to depend on earlier items.
+        #[arg(required_unless_present = "project")]
+        file: Option<String>,
+        /// Existing task in this project, e.g. the original analysis.
+        #[arg(long)]
+        parent: u64,
+        /// Queue for development with testing. Each item must have an indented "Expected: value".
+        #[arg(long)]
+        verify: bool,
+        /// Confirm the same preview. Omit to inspect the proposed cards without writing.
+        #[arg(long)]
+        apply: Option<String>,
+    },
     /// Preview a local Jira CSV or list of keys/links. Repeat with --apply TOKEN to confirm.
     Jira {
         project: Option<String>,
@@ -1462,6 +1478,18 @@ fn parse_omitted_id(value: String) -> anyhow::Result<u64> {
         .map_err(|e| anyhow::anyhow!("invalid value '{value}' for '<ID>': {e}"))
 }
 
+fn read_bounded_text(path: &str, max_bytes: usize) -> anyhow::Result<String> {
+    use std::io::Read;
+    let input: Box<dyn Read> = if path == "-" {
+        Box::new(std::io::stdin().lock())
+    } else {
+        Box::new(std::fs::File::open(path)?)
+    };
+    let mut text = String::new();
+    input.take(max_bytes as u64 + 1).read_to_string(&mut text)?;
+    Ok(text)
+}
+
 fn normalize_omitted_project_args(command: &mut Command) -> anyhow::Result<()> {
     match command {
         Command::Task { cmd } => match cmd {
@@ -1494,7 +1522,9 @@ fn normalize_omitted_project_args(command: &mut Command) -> anyhow::Result<()> {
                     shift_project_value(project, id, "ID", parse_omitted_id)
                 }
             },
-            TaskCmd::Jira { project, file, .. } | TaskCmd::Import { project, file, .. } => {
+            TaskCmd::Plan { project, file, .. }
+            | TaskCmd::Jira { project, file, .. }
+            | TaskCmd::Import { project, file, .. } => {
                 shift_project_value(project, file, "FILE", Ok)
             }
             TaskCmd::Comment { cmd } => match cmd {
@@ -1548,6 +1578,7 @@ fn resolve_command_project(
             | TaskCmd::Approve { project, .. }
             | TaskCmd::Return { project, .. }
             | TaskCmd::Export { project, .. }
+            | TaskCmd::Plan { project, .. }
             | TaskCmd::Jira { project, .. }
             | TaskCmd::Import { project, .. }
             | TaskCmd::Claim { project, .. }
@@ -2244,23 +2275,36 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
                 )?;
                 print_task_full(&v);
             }
+            TaskCmd::Plan {
+                project,
+                file,
+                parent,
+                verify,
+                apply,
+            } => {
+                let path = file.expect("file normalized before dispatch");
+                let text = read_bounded_text(&path, store::plan::MAX_TEXT_BYTES)?;
+                let plan = store.task_plan(
+                    project
+                        .as_deref()
+                        .expect("project resolved before dispatch"),
+                    parent,
+                    store::plan::PlanInput {
+                        text,
+                        verify,
+                        apply,
+                    },
+                )?;
+                println!("{}", serde_json::to_string_pretty(&plan)?);
+            }
             TaskCmd::Jira {
                 project,
                 file,
                 site,
                 apply,
             } => {
-                use std::io::Read;
                 let path = file.expect("file normalized before dispatch");
-                let input: Box<dyn Read> = if path == "-" {
-                    Box::new(std::io::stdin().lock())
-                } else {
-                    Box::new(std::fs::File::open(&path)?)
-                };
-                let mut text = String::new();
-                input
-                    .take(store::jira::MAX_TEXT_BYTES as u64 + 1)
-                    .read_to_string(&mut text)?;
+                let text = read_bounded_text(&path, store::jira::MAX_TEXT_BYTES)?;
                 let project = project
                     .as_deref()
                     .expect("project resolved before dispatch");
@@ -3193,9 +3237,9 @@ mod tests {
                 | TaskCmd::Export { project, .. }
                 | TaskCmd::Next { project, .. }
                 | TaskCmd::Wait { project, .. } => (project.clone(), None),
-                TaskCmd::Jira { project, file, .. } | TaskCmd::Import { project, file, .. } => {
-                    (project.clone(), file.clone())
-                }
+                TaskCmd::Plan { project, file, .. }
+                | TaskCmd::Jira { project, file, .. }
+                | TaskCmd::Import { project, file, .. } => (project.clone(), file.clone()),
                 TaskCmd::Comment { cmd } => match cmd {
                     CommentCmd::Add { project, id, .. } | CommentCmd::List { project, id, .. } => {
                         (project.clone(), id.map(|id| id.to_string()))

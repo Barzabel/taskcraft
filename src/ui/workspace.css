@@ -165,7 +165,8 @@ button.btn { font-size: 13px; font-weight: 500; min-height: 34px; }
 .task-properties .input { height: 32px; }
 .task-family { margin: 16px 0; padding-block: 12px; border-block: 1px solid var(--border); display: grid; gap: 8px; }
 .family-title, .family-link { display: flex; align-items: center; gap: 8px; }
-.family-title button { margin-left: auto; }
+.family-title { flex-wrap: wrap; }
+.family-actions { display: flex; flex-wrap: wrap; gap: 4px 16px; margin-left: auto; }
 .parent-result { margin-block: 8px; color: var(--text-2); font-size: 13px; }
 .parent-result summary { cursor: pointer; color: var(--accent); }
 .parent-result p { max-height: min(30dvh, 240px); overflow: auto; overflow-wrap: anywhere; padding: 8px 10px; background: var(--bg); border-radius: 6px; }
@@ -316,14 +317,40 @@ dialog::backdrop { background: #19243747; }
 #drawer-body > [data-process-task] { margin-bottom: 20px; }
 .card-row { flex-wrap: wrap; }
 .card-parent { color: var(--text-3); font-size: 12px; }
-#finish-dialog, #jira-dialog { border: 1px solid var(--border); padding: 0; border-radius: 12px; width: min(94vw,520px);
+#finish-dialog, #jira-dialog, #plan-dialog { border: 1px solid var(--border); padding: 0; border-radius: 12px; width: min(94vw,520px);
   max-height: 90dvh; color: var(--text); overflow: auto; }
-#finish-form, #jira-form { padding: clamp(16px,3vw,24px); }
-#finish-form h2, #jira-form h2 { font-size: 20px; margin: 0; font-weight: 600; }
-#finish-task, #jira-destination { overflow-wrap: anywhere; color: var(--text-2); }
-#finish-form .form-footer, #jira-form .form-footer { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 16px; }
+#finish-form, #jira-form, #plan-form { padding: clamp(16px,3vw,24px); }
+#finish-form h2, #jira-form h2, #plan-form h2 { font-size: 20px; margin: 0; font-weight: 600; }
+#finish-task, #jira-destination, #plan-destination { overflow-wrap: anywhere; color: var(--text-2); }
+#finish-form .form-footer, #jira-form .form-footer, #plan-form .form-footer { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 16px; }
 #finish-form textarea.input, #jira-text.input { min-height: 116px; max-height: 30dvh; resize: vertical; }
-#jira-dialog { width: min(94vw,680px); }
+#jira-dialog, #plan-dialog { width: min(94vw,680px); }
+#plan-destination { margin: 4px 0 20px; font-size: 13px; max-height: 12dvh; overflow: auto; }
+.plan-input-label { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between;
+  gap: 4px 12px; font-size: 13px; font-weight: 500; }
+#plan-text { width: 100%; margin-top: 6px; min-height: 108px; max-height: 36dvh; resize: vertical; line-height: 1.5; }
+#plan-fields .form-check { margin: 18px 0 0; font-weight: 500; }
+.plan-note, #plan-omitted { color: var(--text-3); font-size: 13px; margin: 6px 0 0; }
+#plan-mode { margin-left: 21px; }
+#plan-summary { font-weight: 500; margin: 0; }
+#plan-omitted { color: var(--warn); }
+#plan-rows { list-style: none; padding: 0; margin: 12px 0; border-block: 1px solid var(--border);
+  max-height: 42dvh; overflow: auto; overscroll-behavior: contain; }
+#plan-rows li { display: grid; grid-template-columns: minmax(40px,auto) 1fr; gap: 4px 10px;
+  padding: 12px 4px; overflow-wrap: anywhere; }
+#plan-rows li + li { border-top: 1px solid var(--border); }
+#plan-rows .line-id { padding-top: 2px; }
+#plan-rows li > div { min-width: 0; }
+#plan-rows p { margin: 4px 0 0; font-size: 13px; color: var(--text-2); white-space: pre-wrap; }
+#plan-rows code { background: var(--bg); padding: 1px 5px; border-radius: 4px; }
+#plan-rows .plan-after { color: var(--text-2); }
+#plan-rows .link-action { text-align: left; overflow-wrap: anywhere; }
+#plan-error { overflow-wrap: anywhere; }
+@media (max-width: 480px) {
+  #plan-form h2 { font-size: 17px; }
+  .family-actions { margin-left: 0; }
+  #plan-rows li { grid-template-columns: minmax(30px,auto) 1fr; gap: 6px; padding: 9px 0; }
+}
 .jira-header, .jira-destination, .jira-source div { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .jira-destination { margin: 16px 0; }
 #jira-form label { display: block; flex: 1; min-width: 0; font-weight: 500; font-size: 13px; }

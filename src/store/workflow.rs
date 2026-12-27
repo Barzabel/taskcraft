@@ -240,6 +240,30 @@ impl Workflow {
     }
 }
 
+/// Start on an in-memory card. The caller owns the project lock and save.
+pub(super) fn start(task: &mut Task, expected: String) -> Result<()> {
+    required(&expected, "expected")?;
+    check_text_bytes("expected", &expected, MAX_COMMENT_BYTES)?;
+    if task.workflow.is_some()
+        || task.claimed_by.is_some()
+        || !matches!(task.status, Status::Backlog | Status::Pending)
+    {
+        return Err(reject(
+            "start requires an unclaimed backlog or pending card without a workflow",
+        ));
+    }
+    if !matches!(task.work_type, WorkType::General | WorkType::Development) {
+        return Err(reject("start requires a general or development task"));
+    }
+    task.workflow = Some(Workflow {
+        expected,
+        candidate: None,
+        attempts: Vec::new(),
+    });
+    queue(task, WorkType::Development);
+    Ok(())
+}
+
 fn queue(task: &mut Task, stage: WorkType) {
     task.work_type = stage;
     task.status = Status::Pending;
@@ -436,28 +460,7 @@ impl Store {
         let ts = now();
         let mut completed_now = false;
         match action {
-            WorkflowAction::Start { expected } => {
-                required(&expected, "expected")?;
-                // #114: expected persists in tasks.json; comment-sized cap as #98.
-                check_text_bytes("expected", &expected, MAX_COMMENT_BYTES)?;
-                if task.workflow.is_some()
-                    || task.claimed_by.is_some()
-                    || !matches!(task.status, Status::Backlog | Status::Pending)
-                {
-                    return Err(reject(
-                        "start requires an unclaimed backlog or pending card without a workflow",
-                    ));
-                }
-                if !matches!(task.work_type, WorkType::General | WorkType::Development) {
-                    return Err(reject("start requires a general or development task"));
-                }
-                task.workflow = Some(Workflow {
-                    expected,
-                    candidate: None,
-                    attempts: Vec::new(),
-                });
-                queue(task, WorkType::Development);
-            }
+            WorkflowAction::Start { expected } => start(task, expected)?,
             WorkflowAction::Reopen => {
                 if task.status != Status::Completed {
                     return Err(reject("reopen requires a completed task"));

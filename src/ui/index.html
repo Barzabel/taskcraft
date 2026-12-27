@@ -987,6 +987,38 @@ textarea.input.comment-input { min-height: 72px; }
     </footer>
   </form>
 </dialog>
+<dialog id="plan-dialog" aria-labelledby="plan-title" aria-describedby="plan-destination">
+  <form id="plan-form">
+    <header class="jira-header">
+      <h2 id="plan-title">Подзадачи из плана</h2>
+      <button type="button" class="btn btn-quiet" id="plan-close">Закрыть</button>
+    </header>
+    <p id="plan-destination"></p>
+    <div id="plan-fields">
+      <div class="plan-input-label">
+        <label for="plan-text">Список подзадач</label>
+        <button type="button" class="link-action" id="plan-source" hidden></button>
+      </div>
+      <textarea class="input" rows="7" spellcheck="false" id="plan-text" required aria-describedby="plan-help"
+        placeholder="- Сохранить скидку&#10;  Ожидается: 90&#10;- Сверить чек&#10;  После: 1&#10;  Ожидается: 95"></textarea>
+      <p class="plan-note" id="plan-help">Вставьте до 50 пунктов с дефисами или номерами. С отступом добавьте описание и зависимости, например «После: 1, 2». Пункты [x] пропустим, сохранив нумерацию.</p>
+      <label class="form-check"><input id="plan-verify" type="checkbox" aria-describedby="plan-mode">
+        Передать в разработку с проверкой тестировщиком</label>
+      <p class="plan-note" id="plan-mode" role="status"></p>
+    </div>
+    <div id="plan-preview" hidden>
+      <p id="plan-summary" role="status"></p>
+      <p id="plan-omitted" hidden></p>
+      <ol id="plan-rows" tabindex="0" aria-label="Подзадачи и зависимости"></ol>
+      <p id="plan-action" class="plan-note"></p>
+    </div>
+    <p class="form-error" id="plan-error" role="alert" hidden></p>
+    <div class="form-footer">
+      <button type="submit" class="btn btn-primary" id="plan-submit">Предпросмотр</button>
+      <button type="button" class="btn btn-quiet" id="plan-edit" hidden>Изменить план</button>
+    </div>
+  </form>
+</dialog>
 <dialog id="jira-dialog" aria-labelledby="jira-title">
   <form id="jira-form">
     <header class="jira-header">
@@ -1049,6 +1081,7 @@ textarea.input.comment-input { min-height: 72px; }
 <script src="/workspace.js"></script>
 <script src="/personal.js"></script>
 <script src="/jira.js"></script>
+<script src="/plan.js"></script>
 <script src="/project-work.js"></script>
 <script src="/sources.js"></script>
 <script src="/knowledge.js"></script>
@@ -3122,6 +3155,9 @@ textarea.input.comment-input { min-height: 72px; }
     const children = state.tasks.filter(x => x.parent === t.id);
     const make = h('button', { type: 'button', class: 'link-action', id: 'new-child', 'data-add-child': t.id, text: 'Создать подзадачу' });
     make.onclick = () => openForm(t.id);
+    const fromPlan = h('button', { type: 'button', class: 'link-action', id: 'new-plan',
+      'aria-haspopup': 'dialog', 'aria-label': 'Подзадачи из плана', text: 'Из плана' });
+    fromPlan.onclick = () => openPlan(t);
     const total = children.length ? children.filter(x => x.status === 'completed').length + ' из ' + children.length : '';
     const related = task => {
       const link = h('button', { type: 'button', class: 'family-link' },
@@ -3133,7 +3169,8 @@ textarea.input.comment-input { min-height: 72px; }
     const parent = state.byId.get(t.parent);
     return h('section', { class: 'task-family' },
       parent ? h('div', {}, h('span', { class: 'field-label', text: 'Часть задачи' }), related(parent)) : null,
-      h('div', { class: 'family-title' }, h('span', { text: 'Подзадачи' }), total, make),
+      h('div', { class: 'family-title' }, h('span', { text: 'Подзадачи' }), total,
+        h('div', { class: 'family-actions' }, make, fromPlan)),
       children.map(related));
   }
   function renderDrawer(t) {
@@ -3796,6 +3833,10 @@ textarea.input.comment-input { min-height: 72px; }
       renderState();
       refreshTasks();
     }
+  });
+  const openPlan = window.TaskCraftPlan({
+    $, h, state, postJson, priorityInfo, refreshTasks, schedule, openDrawer,
+    current: (project, id) => state.project === project && !el.drawerRoot.hidden && drawerStack.at(-1) === id,
   });
   const jira = window.TaskCraftJira({
     $, h, state, workspace, postJson, openDrawer, chooseProject,

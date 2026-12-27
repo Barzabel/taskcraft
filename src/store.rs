@@ -23,6 +23,7 @@ pub mod knowledge;
 mod lock;
 use lock::acquire_lock;
 pub mod personal;
+pub mod plan;
 pub mod portfolio;
 pub mod pr_watch;
 pub mod project_work;

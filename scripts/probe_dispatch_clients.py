@@ -142,9 +142,31 @@ class Model(ThreadingHTTPServer):
         return None, {}
 
 
+def prepare_from_plan(exe, root, admin):
+    """Follow the board's preview, confirmation and queue actions before dispatch."""
+    from board_fixture import local_board
+    from probe_workspace import post
+
+    parent = admin.call_tool("task_create", dict(P, subject="Coordination", status="backlog"))
+    assert parent["id"] == 1
+    with local_board(exe, root) as port:
+        path = f"/api/tasks/1/plan?project={PROJECT}"
+        plan = dict(text="- [x] Already reviewed\n- Worker")
+        preview = post(port, path, plan)
+        assert not preview["applied"] and preview["skipped_lines"] == [1]
+        result = post(port, path, dict(plan, apply=preview["token"]))
+        assert result["applied"] and [row["id"] for row in result["rows"]] == [2]
+        for task_id, kind in [(1, "coordination"), (2, "development")]:
+            post(port, f"/api/tasks/{task_id}/queue?project={PROJECT}",
+                 dict(previous_status="backlog", previous_type="general", previous_owner=None,
+                      work_type=kind, owner=None))
+            task = admin.call_tool("task_get", dict(P, id=task_id))
+            assert task["work_type"] == kind and task["status"] == "pending"
+
+
 def run(args, root, server):
     exe = args.exe.resolve()
-    data = root / "data"
+    data = root / ("projects" if args.from_plan else "data")
     work = server.workspace or (root / "worker")
     work.mkdir()
     if server.workspace:
@@ -196,8 +218,11 @@ def run(args, root, server):
     server.marker = secrets.token_hex(16)
     with connected(exe, data) as admin:
         admin.call_tool("project_create", dict(name=PROJECT))
-        admin.call_tool("task_create", dict(P, subject="Coordination", status="pending", work_type="coordination"))
-        admin.call_tool("task_create", dict(P, subject="Worker", parent=1, status="pending", work_type="development"))
+        if args.from_plan:
+            prepare_from_plan(exe, root, admin)
+        else:
+            admin.call_tool("task_create", dict(P, subject="Coordination", status="pending", work_type="coordination"))
+            admin.call_tool("task_create", dict(P, subject="Worker", parent=1, status="pending", work_type="development"))
         create(admin, server.marker)
         result = subprocess.run(manager, cwd=root, env=env, capture_output=True, timeout=135)
         assert not result.returncode, result.stderr[-500:]
@@ -227,6 +252,8 @@ def run(args, root, server):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--exe", type=Path, default=DEFAULT_EXE)
+    parser.add_argument("--from-plan", action="store_true",
+                        help="Create the child from a plan and queue both cards through the disposable board API")
     parser.add_argument("--workspace-write", action="store_true",
                         help="Have a Codex worker write one marker in a disposable checkout")
     parser.add_argument("--windows-sandbox", choices=["mxc", "unelevated"])
