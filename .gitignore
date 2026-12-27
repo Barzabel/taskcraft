@@ -12,6 +12,7 @@ __pycache__/
 .taskcraft-workspace.json.*
 .taskcraft-workspace.lock/
 /.playwright-mcp/
+/.playwright-cli/
 telegram-users.json
 slack-users.json
 *.sqlite
