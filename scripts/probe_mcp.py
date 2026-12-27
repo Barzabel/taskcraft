@@ -54,6 +54,7 @@ EXPECTED_TOOLS = {
     "project_update",
     "task_create",
     "task_plan",
+    "task_plan_review",
     "task_update",
     "task_list",
     "task_get",

@@ -42,7 +42,7 @@ def probe_scope(exe, data, admin):
         "project_get": P, "task_list": P, "task_get": dict(P, id=2),
         "task_search": dict(P, query="Implement"), "team_status": P, "journal_read": P,
         "task_context": card, "task_comments_read": card, "task_conflicts": card,
-        "task_review_packet": card, "runner_inbox": P,
+        "task_review_packet": card, "task_plan_review": dict(P, parent=1), "runner_inbox": P,
     }
     post = dict(card, author="dev", role="developer", recipient="qa", text="Ready",
                 client_message_id="dev-1", exchange="request")

@@ -3,7 +3,7 @@
 Local-first task tracker for AI agent teams and humans. One Rust binary, three faces:
 
 - **CLI** for people and agents — search evidence, collect task context, coordinate work and maintain projects.
-- **MCP stdio server** for agents — 34 tools by default. A separate [manager configuration](docs/agent-dispatch.md) enables scoped dispatch to Codex and Qwen Code.
+- **MCP stdio server** for agents — 35 tools by default. A separate [manager configuration](docs/agent-dispatch.md) enables scoped dispatch to Codex and Qwen Code.
 - **Workspace** (`ui`) for people. See open work across projects, track your own tasks, import Jira issues, assign work and review results. The board and list run on loopback with embedded assets.
 
 The tracker and search run locally on plain files. Optional PR checks, chat adapters and model providers use their configured services.
@@ -37,6 +37,8 @@ You can also start `ui` on an empty data root. The first screen offers **Соз�
 On an existing task, choose **Подзадачи → Из плана**. Paste a Markdown list and review the proposed cards before saving. Indent a line like `After: 1, 2` to wait for earlier items. The default is backlog. To queue development with independent testing, opt in and give each item an indented `Expected: value` line. The board does not start agents.
 
 The CLI and the full MCP profile share this preview. See the [walkthrough](docs/workspace.md#подзадачи-из-плана), [example skill](examples/skills/taskcraft-plan/SKILL.md), [design research](docs/plan-research.md) and [experiment](docs/plan-experiment.md).
+
+Return to **Подзадачи** to check which results are verified, accepted by a human or blocked. Select **Нужно внимание** to narrow the list. For the same saved evidence use `task plan-review myproject --parent 1` or MCP `task_plan_review`. A new submission needs a fresh test even if the revision is unchanged.
 
 ## Find earlier work and brief an agent
 
@@ -82,6 +84,7 @@ The [one-hour and three-hour trials](docs/long-shift.md) show what survived a re
 |---|---|---|
 | [Save the next step once](docs/structured-checkpoints.md) | `agent work … checkpoint --next … --client-checkpoint-id …` | `agent_work` with `operation=checkpoint` |
 | [Get an answer after a disconnect](docs/peer-requests.md) | `task comment add … --exchange request` and `agent inbox` | `task_comment_add` and `agent_inbox` |
+| [Review a plan's direct children, checks, acceptance and blockers](docs/plan-review.md) | `task plan-review lab --parent 7` | `task_plan_review` |
 | [Check the submitted revision](docs/review-packet.md) | `task review-packet lab 7 --json` | `task_review_packet` |
 | [See recorded progress and explicit wait time](docs/observed-progress.md) | `agent team lab --timeline --id 7` | `team_status` with `timeline=true` |
 | [Run a bounded queue](docs/agent-plan.md) | `agent run lab --role developer --agent-id dev --plan 2,4 --deadline-secs 900` | Use `agent_work` for individual claims. Process launch stays local. |
@@ -523,10 +526,10 @@ taskcraft-cli mcp
 
 Newline-delimited JSON-RPC over stdio; stdout carries protocol only, logs go to stderr; clean exit on stdin EOF. Built on [rmcp](https://crates.io/crates/rmcp).
 
-**34 tools**
+**35 tools**
 
 - Projects and journals — `project_list`, `project_create`, `project_get`, `project_update`, `journal_append`, `journal_read`
-- Tasks and evidence — `task_create`, `task_plan`, `task_update`, `task_list`, `task_get`, `task_search`, `task_context`, `task_review_packet`, `task_sources`, `task_conflicts`, `task_comment_add`, `task_comments_read`
+- Tasks and evidence — `task_create`, `task_plan`, `task_plan_review`, `task_update`, `task_list`, `task_get`, `task_search`, `task_context`, `task_review_packet`, `task_sources`, `task_conflicts`, `task_comment_add`, `task_comments_read`
 - Coordination — `team_status`, `agent_sync`, `agent_work`, `agent_inbox`, `task_workflow`, `task_review`, `task_claim`, `task_release`, `task_next`, `task_wait`, `task_heartbeat`
 - Identity — `agent_register`, `agent_heartbeat`, `agent_drain`, `agent_deregister`, `agent_list`
 
@@ -684,7 +687,7 @@ taskcraft-cli --model-config models.json agent run myproject --role developer --
 - A reopened dependency prevents new reservations and fallback launches. If the model already returned `done` and a workflow rule prevents delivery, the runner tries to save an **unaccepted report** as a checkpoint on the same attempt. The command still fails. Look for `report_checkpointed` and inspect `agent team myproject --id 12` before starting another paid call. [Recover without another invocation](docs/agent-context.md#сохранённый-ответ-при-отказе-в-сдаче).
 - `model check --probe` additionally checks each provider's `/models` endpoint through the system `curl` (any HTTP status means reachable).
 
-The MCP process started by `agent run` exposes ten project reads, `runner_inbox` and `task_comment_add`. Call `runner_inbox` with `{"project":"myproject"}` to check for new messages and questions without advancing the cursor. It uses the current assignment and accepts no session secret or agent name. Use the task ID, author and role from the brief. A stale assignment loses the inbox preview and cannot post, even on retry. Standalone `taskcraft-cli mcp` keeps all 34 tools. The profile only limits that MCP connection. Shell commands, filesystem access and other clients need separate controls. Custom `--qwen-bin` wrappers must support a temporary JSON file as the `--mcp-config` argument.
+The MCP process started by `agent run` exposes eleven project reads, `runner_inbox` and `task_comment_add`. Call `runner_inbox` with `{"project":"myproject"}` to check for new messages and questions without advancing the cursor. It uses the current assignment and accepts no session secret or agent name. Use the task ID, author and role from the brief. A stale assignment loses the inbox preview and cannot post, even on retry. Standalone `taskcraft-cli mcp` keeps all 35 tools. The profile only limits that MCP connection. Shell commands, filesystem access and other clients need separate controls. Custom `--qwen-bin` wrappers must support a temporary JSON file as the `--mcp-config` argument.
 
 See the [runner contract, §29](docs/storage-and-tools-spec.md), [report and MCP measurements](docs/flash-research.md), [resume and fallback experiment](docs/ergo-research.md) and [original design](docs/superpowers/specs/2026-12-03-multi-model-role-runner-design.md).
 
@@ -721,6 +724,7 @@ cargo build --release --locked   # build the binary used by the probes
 python scripts/probe_dispatch.py # five simulated clients, real MCP, queue, cancellation and recovery checks
 python scripts/probe_dispatch_limits.py # Python 3.11+, reconnects, write limits, diagnostics and MXC preflight
 python scripts/probe_dispatch_clients.py --client codex # optional installed CLIs, loopback provider
+python scripts/probe_plan_review.py # saved checks, blockers, acceptance and read-only clients
 python scripts/probe_workspace.py # primary selection, restart, personal work and an MCP race
 python scripts/probe_workspace_roots.py # consistent CLI/MCP/UI discovery inside one Git repository
 python scripts/probe_intake.py    # observation, analysis, development, independent verification and acceptance

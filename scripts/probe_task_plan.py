@@ -125,12 +125,18 @@ def probe(exe, root):
         a.call_tool("task_claim", dict(current, agent="dev", session_id="s-dev"))
         a.call_tool("task_workflow", dict(current, action=dict(operation="submit", agent="dev",
                      session="s-dev", attempt=1, revision="v1", summary="Скидка сохраняется")))
+        review = b.call_tool("task_plan_review", dict(P, parent=1))
+        assert review["children"][0]["check"] == "awaiting_test"
+        assert review["children"][1]["blockers"] == [2] and review["verified"] == 0
         assert a.call_tool_raw("task_claim", dict(current, agent="dev", session_id="s-dev"))["isError"]
         held = b.call_tool("task_claim", dict(current, agent="qa", session_id="s-qa"))
         passed = b.call_tool("task_workflow", dict(current, action=dict(operation="verify", agent="qa",
                   session="s-qa", attempt=held["workflow"]["attempts"][-1]["id"], revision="v1",
                   check="cart", observed="90", exit_code=0)))
         assert passed["status"] == "completed" and not passed["human_accepted"]
+        review = a.call_tool("task_plan_review", dict(P, parent=1))
+        assert review["verified"] == 1 and review["accepted"] == 0 and review["attention"] == 1
+        assert review["children"][0]["check_source"] == "external" and review["children"][1]["blockers"] == []
         assert a.call_tool("task_claim", later)["claimed_by"] == "dev"
 
         draft = "- Сверить ссылки\n- Исправить подписи\n  After: 1\n"

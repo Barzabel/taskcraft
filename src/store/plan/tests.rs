@@ -35,6 +35,122 @@ fn saved(dir: &TempDir) -> Vec<u8> {
 }
 
 #[test]
+fn plan_review_is_read_only_direct_and_uses_all_tasks_for_dependencies() {
+    let (dir, store) = setup();
+    let list = "- Manual\n- Review\n- Blocked\n- Removed\n- Nested\n- External";
+    let p = store.task_plan(P, 1, request(list, false, None)).unwrap();
+    store
+        .task_plan(P, 1, request(list, false, p.token.as_deref()))
+        .unwrap();
+    let mut data: TasksFile = serde_json::from_slice(&saved(&dir)).unwrap();
+    data.tasks[1].status = Status::Completed;
+    data.tasks[1].human_accepted = true;
+    data.tasks[2].status = Status::Review;
+    data.tasks[3].status = Status::Blocked;
+    data.tasks[3].blocked_by = vec![2, 5, 99, 7, 7];
+    data.tasks[4].status = Status::Deleted;
+    data.work.parents.insert(6, 2);
+    data.work.parents.remove(&7);
+    project_work::save(&dir.path().join(P), &mut data).unwrap();
+    let before = saved(&dir);
+    let review = |id| serde_json::to_value(store.plan_review(P, id).unwrap()).unwrap();
+    let parent = review(1);
+    assert_eq!(parent["total"], 3);
+    assert_eq!(parent["completed"], 1);
+    assert_eq!(parent["verified"], 0);
+    assert_eq!(parent["accepted"], 1);
+    assert_eq!(parent["attention"], 2);
+    assert_eq!(parent["blocked"], 1);
+    let children = &parent["children"];
+    assert_eq!(children[0]["id"], 2);
+    assert_eq!(children[0]["check"], "none");
+    assert_eq!(children[0]["needs_attention"], false);
+    assert_eq!(children[1]["id"], 3);
+    assert_eq!(children[1]["needs_attention"], true);
+    assert_eq!(children[2]["id"], 4);
+    assert_eq!(children[2]["blockers"], serde_json::json!([7, 99]));
+    let board = store.board_snapshot(P).unwrap();
+    assert_eq!(
+        board["plan_review"]["4"]["blockers"],
+        children[2]["blockers"]
+    );
+    assert!(board["plan_review"].get("5").is_none());
+    assert_eq!(review(2)["children"][0]["id"], 6);
+    assert_eq!(review(3)["total"], 0);
+    assert!(store.plan_review(P, 5).is_err());
+    assert!(store.plan_review(P, 99).is_err());
+    assert_eq!(saved(&dir), before);
+}
+
+#[test]
+fn plan_review_distinguishes_a_new_candidate_from_the_same_revision_tested_before() {
+    use serde_json::json;
+    let (dir, store) = setup();
+    let p = store.task_plan(P, 1, request(VALID, true, None)).unwrap();
+    store
+        .task_plan(P, 1, request(VALID, true, p.token.as_deref()))
+        .unwrap();
+    let initial = saved(&dir);
+    let mut submission = json!({"id":1, "agent":"dev", "session":"session-dev",
+        "work_type":"development", "started_at":"t", "checkpoints":[],
+        "outcome":"submitted", "revision":"r1"});
+    let report = json!({"id":2, "agent":"qa", "session":"session-qa",
+        "work_type":"testing", "started_at":"t", "checkpoints":[],
+        "outcome":"passed", "revision":"r1", "captured_by_cli":true,
+        "report":{"revision":"r1","exit_code":0,"check":"local-only","observed":" 90\n"}});
+    let mut flow = json!({"candidate":{"developer":"dev","revision":"r1"},"expected":"90",
+        "attempts":[submission,report]});
+    let check = |flow: &serde_json::Value, status, work_type| {
+        let mut copy: TasksFile = serde_json::from_slice(&initial).unwrap();
+        copy.tasks[1].status = status;
+        copy.tasks[1].work_type = work_type;
+        copy.tasks[1].workflow = Some(serde_json::from_value(flow.clone()).unwrap());
+        project_work::save(&dir.path().join(P), &mut copy).unwrap();
+        let value = serde_json::to_value(store.plan_review(P, 1).unwrap()).unwrap();
+        assert_eq!(value["children"][1]["check"], "development");
+        assert!(!value.to_string().contains("session-"));
+        assert!(!value.to_string().contains("local-only"));
+        value
+    };
+    let done = |flow: &serde_json::Value| check(flow, Status::Completed, WorkType::Acceptance);
+    let good = done(&flow);
+    assert_eq!(good["verified"], 1);
+    assert_eq!(good["accepted"], 0);
+    assert_eq!(good["attention"], 1);
+    assert_eq!(good["children"][0]["check_source"], "cli");
+    for (field, bad) in [
+        ("/agent", json!("dev")),
+        ("/session", json!("session-dev")),
+        ("/session", json!(" ")),
+        ("/report/exit_code", json!(1)),
+        ("/report/observed", json!("91")),
+        ("/report/revision", json!("other")),
+        ("/revision", json!("other")),
+        ("/report/check", json!("")),
+        ("/outcome", json!("failed")),
+        ("/work_type", json!("development")),
+    ] {
+        let mut invalid = flow.clone();
+        *invalid["attempts"][1].pointer_mut(field).unwrap() = bad;
+        let result = done(&invalid);
+        assert_eq!(result["verified"], 0, "{field}");
+        assert_eq!(result["children"][0]["check"], "inconsistent", "{field}");
+        assert!(result["children"][0].get("check_source").is_none());
+    }
+    let mut reopened = flow.clone();
+    reopened["candidate"] = json!(null);
+    let again = check(&reopened, Status::Pending, WorkType::Development);
+    assert_eq!(again["verified"], 0);
+    assert_eq!(again["children"][0]["check"], "previous_report");
+    submission["id"] = json!(3);
+    flow["attempts"].as_array_mut().unwrap().push(submission);
+    let again = check(&flow, Status::Pending, WorkType::Testing);
+    assert_eq!(again["verified"], 0);
+    assert_eq!(again["children"][0]["check"], "previous_report");
+    assert_eq!(again["attention"], 2);
+}
+
+#[test]
 fn preview_is_read_only_and_checked_items_keep_their_ordinal() {
     let (dir, store) = setup();
     let original = saved(&dir);

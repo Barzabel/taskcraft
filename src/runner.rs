@@ -410,6 +410,12 @@ fn build_prompt(
     if opts.strict_report {
         prompt.push_str("Return exactly one JSON object with no surrounding text or examples.\n");
     }
+    if role == "manager" {
+        prompt.push_str(&format!(
+            "For a plan, use task_plan_review with {{\"project\":{},\"parent\":{id}}} to find blocked children and saved checks. Inspect primary evidence before reporting completion. Human acceptance is a separate decision.\n",
+            serde_json::json!(project)
+        ));
+    }
     if opts.dispatch_config.is_some() {
         prompt.push_str("Use agent_dispatch_status to discover authorized profiles. Delegate only prepared children through agent_dispatch with a stable request_id. Check agent_dispatch_status(dispatch_id, wait_secs=20) and task results before finishing. If the worker is offline, report the queued request and blocker. Never run other agents from the shell.\n");
     }
@@ -2978,6 +2984,12 @@ print(json.dumps([{"type": "result", "subtype": "success", "is_error": False,
         assert!(prompt.contains("#7"));
         assert!(prompt.contains("Do not change"));
         assert!(prompt.contains("Start with task_context"));
+        assert!(!prompt.contains("task_plan_review"));
+        opts.role = "manager".into();
+        let manager = build_prompt(&opts, 7, "Inspect", WorkType::Coordination, None, None);
+        assert!(manager.contains("task_plan_review"));
+        assert!(manager.contains("\"parent\":7"));
+        assert!(manager.contains("Human acceptance is a separate decision"));
     }
 
     #[test]

@@ -3,6 +3,7 @@
 use super::*;
 use std::collections::BTreeMap;
 
+pub(super) mod review;
 #[cfg(test)]
 mod tests;
 

@@ -84,6 +84,75 @@ pub struct Report {
     pub exit_code: i32,
 }
 
+impl Report {
+    fn passes(&self, expected: &str) -> bool {
+        self.exit_code == 0 && self.observed.trim() == expected.trim()
+    }
+}
+
+/// One interpretation of stored evidence for both the review packet and the
+/// parent summary. A revision alone cannot distinguish repeated submissions.
+pub(super) struct CheckEvidence<'a> {
+    pub submission: Option<&'a Attempt>,
+    pub latest_report: Option<&'a Attempt>,
+    pub previous: bool,
+    pub current: bool,
+}
+
+impl Workflow {
+    pub(super) fn check_evidence(&self) -> CheckEvidence<'_> {
+        let submission = self
+            .attempts
+            .iter()
+            .rposition(|a| a.outcome == Some(Outcome::Submitted))
+            .filter(|&i| {
+                let a = &self.attempts[i];
+                self.candidate.as_ref().is_some_and(|c| {
+                    a.revision.as_ref() == Some(&c.revision)
+                        && a.work_type == WorkType::Development
+                        && a.agent == c.developer
+                        && !c.developer.trim().is_empty()
+                        && !c.revision.trim().is_empty()
+                })
+            });
+        let latest = self.attempts.iter().rposition(|a| a.report.is_some());
+        let pair = submission.zip(latest);
+        let current = pair.is_some_and(|(i, j)| {
+            let dev = &self.attempts[i];
+            let qa = &self.attempts[j];
+            j > i
+                && j + 1 == self.attempts.len()
+                && qa.work_type == WorkType::Testing
+                && !qa.agent.trim().is_empty()
+                && qa.agent.trim() != dev.agent.trim()
+                && !qa.session.trim().is_empty()
+                && !dev.session.trim().is_empty()
+                && qa.session.trim() != dev.session.trim()
+                && qa
+                    .revision
+                    .as_ref()
+                    .is_none_or(|rev| Some(rev) == dev.revision.as_ref())
+                && !self.expected.trim().is_empty()
+                && qa.report.as_ref().is_some_and(|r| {
+                    Some(&r.revision) == dev.revision.as_ref()
+                        && !r.check.trim().is_empty()
+                        && qa.outcome
+                            == Some(if r.passes(&self.expected) {
+                                Outcome::Passed
+                            } else {
+                                Outcome::Failed
+                            })
+                })
+        });
+        CheckEvidence {
+            submission: submission.map(|i| &self.attempts[i]),
+            latest_report: latest.map(|i| &self.attempts[i]),
+            previous: pair.is_some_and(|(i, j)| j < i),
+            current,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, JsonSchema, Args)]
 pub struct Worker {
     #[arg(long)]
@@ -577,8 +646,7 @@ impl Store {
                                 "tested revision differs from the submitted revision",
                             ));
                         }
-                        let passed =
-                            report.exit_code == 0 && report.observed.trim() == flow.expected.trim();
+                        let passed = report.passes(&flow.expected);
                         attempt.captured_by_cli = local_check.is_some();
                         attempt.check_duration_ms = local_check.and_then(|check| check.duration_ms);
                         attempt.evidence = snapshot;

@@ -163,7 +163,10 @@ def probe(exe, root):
             denied(first, "agent_dispatch_status", dict(wait_secs=1))
             denied(first, "agent_dispatch_status", dict(dispatch_id="invalid", wait_secs=26))
             names = {t["name"] for t in first.request("tools/list", {})["tools"]}
-            assert len(names) == 13 and "agent_dispatch" in names and "agent_work" not in names, names
+            assert len(names) == 14 and "agent_dispatch" in names and "agent_work" not in names, names
+            assert first.call_tool("task_plan_review", dict(P, parent=1))["children"] == []
+            denied(first, "task_plan_review", dict(project="other", parent=1))
+            denied(first, "task_plan", dict(P, parent=1, text="- forbidden"))
             denied(first, "task_list", dict(project="other"))
             denied(first, "task_comment_add", dict(P, id=1, text="forbidden", author="boss"))
             start = dict(task_id=ids[0], profile="qwen", request_id="first")

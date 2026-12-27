@@ -1,7 +1,7 @@
 //! A review is a read of one tasks.json snapshot. Do not use TaskView here:
 //! it expands local attachment paths and text extracts.
 use super::*;
-use workflow::{Attempt, Outcome};
+use workflow::Attempt;
 
 mod code;
 #[cfg(test)]
@@ -94,54 +94,15 @@ impl Materials {
             self.warn("Нет workflow, критерия и проверяемой ревизии.");
             return None;
         };
-        let submission = flow
-            .attempts
-            .iter()
-            .rposition(|a| a.outcome == Some(Outcome::Submitted));
-        let latest_report = flow
-            .attempts
-            .iter()
-            .enumerate()
-            .rev()
-            .find(|(_, a)| a.report.is_some());
-        let mut current = false;
+        let evidence = flow.check_evidence();
         let mut revision = None;
         if let Some(candidate) = &flow.candidate {
             let rev = self.quote(&candidate.revision, 100);
             let author = self.quote(&candidate.developer, 60);
             self.candidate = Some(format!("Кандидат {rev} от {author}"));
-            if let Some(index) = submission
-                && flow.attempts[index].revision.as_ref() == Some(&candidate.revision)
-                && flow.attempts[index].work_type == WorkType::Development
-                && flow.attempts[index].agent == candidate.developer
-                && !candidate.developer.trim().is_empty()
-                && !candidate.revision.trim().is_empty()
-            {
-                let attempt = &flow.attempts[index];
+            if let Some(attempt) = evidence.submission {
                 self.rows
                     .push(format!("Сдача workflow.attempts #{}", attempt.id));
-                current = latest_report.is_some_and(|(i, a)| {
-                    i > index
-                        && i + 1 == flow.attempts.len()
-                        && a.work_type == WorkType::Testing
-                        && !a.agent.trim().is_empty()
-                        && a.agent != candidate.developer
-                        && !a.session.is_empty()
-                        && !attempt.session.is_empty()
-                        && a.session != attempt.session
-                        && a.report.as_ref().is_some_and(|r| {
-                            let passed =
-                                r.exit_code == 0 && r.observed.trim() == flow.expected.trim();
-                            r.revision == candidate.revision
-                                && !r.check.trim().is_empty()
-                                && a.outcome
-                                    == Some(if passed {
-                                        Outcome::Passed
-                                    } else {
-                                        Outcome::Failed
-                                    })
-                        })
-                });
                 if let Some(snapshot) = &attempt.evidence
                     && !snapshot.dirty
                     && snapshot.revision == candidate.revision
@@ -159,15 +120,15 @@ impl Materials {
             } else {
                 self.warn("Не найдена соответствующая сдача.");
             }
-            if !current {
+            if !evidence.current {
                 self.warn("Нет отчёта проверки после текущей сдачи.");
             }
         } else {
             self.warn("Нет текущего кандидата. Ранее сданный результат может устареть.");
         }
         self.field("Критерий workflow.expected", &flow.expected, 4000);
-        if let Some((_, attempt)) = latest_report {
-            self.report(attempt, current);
+        if let Some(attempt) = evidence.latest_report {
+            self.report(attempt, evidence.current);
         }
         if let Some(attempt) = flow.attempts.last()
             && let Some(note) = attempt.checkpoints.last()

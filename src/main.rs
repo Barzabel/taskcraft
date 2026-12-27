@@ -749,6 +749,12 @@ enum TaskCmd {
         #[arg(long = "status", action = clap::ArgAction::Append)]
         status: Vec<String>,
     },
+    /// Inspect direct children, saved verification, human acceptance and unresolved blockers as JSON.
+    PlanReview {
+        project: Option<String>,
+        #[arg(long)]
+        parent: u64,
+    },
     /// Preview a Markdown checklist under one parent. Repeat with --apply TOKEN to create all children.
     Plan {
         project: Option<String>,
@@ -1534,6 +1540,7 @@ fn normalize_omitted_project_args(command: &mut Command) -> anyhow::Result<()> {
             },
             TaskCmd::RunCheck { .. }
             | TaskCmd::Workflow { .. }
+            | TaskCmd::PlanReview { .. }
             | TaskCmd::List { .. }
             | TaskCmd::Export { .. }
             | TaskCmd::Next { .. }
@@ -1579,6 +1586,7 @@ fn resolve_command_project(
             | TaskCmd::Return { project, .. }
             | TaskCmd::Export { project, .. }
             | TaskCmd::Plan { project, .. }
+            | TaskCmd::PlanReview { project, .. }
             | TaskCmd::Jira { project, .. }
             | TaskCmd::Import { project, .. }
             | TaskCmd::Claim { project, .. }
@@ -2274,6 +2282,13 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
                     &reason,
                 )?;
                 print_task_full(&v);
+            }
+            TaskCmd::PlanReview { project, parent } => {
+                let project = project
+                    .as_deref()
+                    .expect("project resolved before dispatch");
+                let review = store.plan_review(project, parent)?;
+                println!("{}", serde_json::to_string_pretty(&review)?);
             }
             TaskCmd::Plan {
                 project,
@@ -3235,6 +3250,7 @@ mod tests {
                 }
                 TaskCmd::List { project, .. }
                 | TaskCmd::Export { project, .. }
+                | TaskCmd::PlanReview { project, .. }
                 | TaskCmd::Next { project, .. }
                 | TaskCmd::Wait { project, .. } => (project.clone(), None),
                 TaskCmd::Plan { project, file, .. }
@@ -3261,6 +3277,16 @@ mod tests {
     #[test]
     fn cli_accepts_explicit_and_omitted_project() {
         let cases: &[(&[&str], Option<&str>, Option<&str>)] = &[
+            (
+                &["taskcraft-cli", "task", "plan-review", "p", "--parent", "1"],
+                Some("p"),
+                None,
+            ),
+            (
+                &["taskcraft-cli", "task", "plan-review", "--parent", "1"],
+                None,
+                None,
+            ),
             (
                 &["taskcraft-cli", "task", "create", "p", "subject"],
                 Some("p"),

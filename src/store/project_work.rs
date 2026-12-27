@@ -946,6 +946,7 @@ impl Store {
             .collect();
         Ok(
             json!({"project": project, "tasks": tasks, "activity":activity,
+                "plan_review": plan::review::board_signals(&data),
                 "attention": {"questions": questions, "materials": materials}}),
         )
     }

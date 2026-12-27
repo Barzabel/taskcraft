@@ -101,6 +101,7 @@ class Model(ThreadingHTTPServer):
     requests = manager_steps = child_steps = 0
     dispatch_id = None
     checked = handed_off = False
+    review_plan = False
     worker = None
     marker = None
     workspace = None
@@ -124,7 +125,14 @@ class Model(ThreadingHTTPServer):
                 # The test supervisor, not an MCP request, starts the fixed --once worker.
                 self.worker()
                 return find("agent_dispatch_status"), dict(dispatch_id=self.dispatch_id)
-            self.handed_off = self.dispatch_id in latest and "handed_off" in latest
+            if self.manager_steps == 4:
+                self.handed_off = self.dispatch_id in latest and "handed_off" in latest
+                if self.review_plan:
+                    assert self.handed_off and find("task_plan_review")
+                    return find("task_plan_review"), dict(P, parent=1)
+            elif self.review_plan:
+                assert all(key in latest for key in ("Worker", "testing", "pending", "human_accepted")), latest[:350]
+                assert self.marker not in latest and "session" not in latest
         elif find("task_get"):
             self.child_steps += 1
             assert not any("agent_dispatch" in name for name in names)
@@ -215,6 +223,7 @@ def run(args, root, server):
         receipt = json.loads(result.stdout.splitlines()[-1])
         assert receipt["dispatch_id"] == server.dispatch_id and receipt["state"] == "handed_off"
     server.worker = worker
+    server.review_plan = args.review_plan
     server.marker = secrets.token_hex(16)
     with connected(exe, data) as admin:
         admin.call_tool("project_create", dict(name=PROJECT))
@@ -226,7 +235,7 @@ def run(args, root, server):
         create(admin, server.marker)
         result = subprocess.run(manager, cwd=root, env=env, capture_output=True, timeout=135)
         assert not result.returncode, result.stderr[-500:]
-        assert server.handed_off and server.checked and server.manager_steps == 4
+        assert server.handed_off and server.checked and server.manager_steps == 4 + int(args.review_plan)
         assert server.child_steps == (3 if server.workspace else 2)
         if server.workspace:
             assert (work / "tc-marker.txt").read_text(encoding="ascii").strip() == "TC_WRITE_OK"
@@ -234,6 +243,11 @@ def run(args, root, server):
         assert admin.call_tool("task_get", dict(P, id=1))["status"] == "completed"
         task = admin.call_tool("task_get", dict(P, id=2))
         assert task["work_type"] == "testing" and task["status"] == "pending"
+        if args.review_plan:
+            review = admin.call_tool("task_plan_review", dict(P, parent=1))
+            child, = review["children"]
+            assert child["id"] == 2 and child["work_type"] == "testing" and child["status"] == "pending"
+            assert not child["human_accepted"] and review["accepted"] == review["verified"] == 0
         assert admin.call_tool("task_get", dict(P, id=3))["status"] == "pending"
         events = []
         for path in (data / PROJECT / "runs").glob("*.jsonl"):
@@ -242,8 +256,11 @@ def run(args, root, server):
             events.extend(json.loads(line) for line in raw.splitlines())
         calls = [e for e in events if e["event"] == "runner_mcp_call"]
         assert [e["tool"] for e in calls if e["task_id"] == 2] == ["task_get"], calls
-        assert [e["tool"] for e in calls if e["task_id"] == 1] == [
-            "agent_dispatch", "agent_dispatch", "agent_dispatch_status"], calls
+        expected = ["agent_dispatch", "agent_dispatch", "agent_dispatch_status"]
+        if args.review_plan:
+            expected.append("task_plan_review")
+            print("Manager read the pending QA handoff through task_plan_review")
+        assert [e["tool"] for e in calls if e["task_id"] == 1] == expected, calls
         assert all(e["outcome"] == "ok" for e in calls)
         print(f"Codex manager -> {args.client} -> testing, one child after two requests, "
               f"{server.requests} local HTTP requests")
@@ -254,6 +271,8 @@ if __name__ == "__main__":
     parser.add_argument("--exe", type=Path, default=DEFAULT_EXE)
     parser.add_argument("--from-plan", action="store_true",
                         help="Create the child from a plan and queue both cards through the disposable board API")
+    parser.add_argument("--review-plan", action="store_true",
+                        help="Read the parent after handoff through the manager's scoped MCP")
     parser.add_argument("--workspace-write", action="store_true",
                         help="Have a Codex worker write one marker in a disposable checkout")
     parser.add_argument("--windows-sandbox", choices=["mxc", "unelevated"])

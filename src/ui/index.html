@@ -1177,6 +1177,7 @@ textarea.input.comment-input { min-height: 72px; }
   let pendingLink = null, linkedComment = null, activeComments = null;
   let drawerReturnFocus = null;
   let drawerSnap = null;     // снимок данных открытой таски: перерисовка только при изменении
+  let familySnap = null;
   let editingTaskId = null;
   let editSessionGeneration = 0;
   let selectorActive = null, selectorExpanded = false;
@@ -1490,7 +1491,8 @@ textarea.input.comment-input { min-height: 72px; }
     const ids = Array.isArray(t.blocked_by) ? t.blocked_by : [];
     return ids.filter((id) => {
       const b = state.byId.get(id);
-      return b && b.status !== 'completed';
+      // Only the server can distinguish a deleted dependency from a missing ID.
+      return b ? b.status !== 'completed' : t.plan_review?.blockers.includes(id);
     });
   }
 
@@ -1631,7 +1633,7 @@ textarea.input.comment-input { min-height: 72px; }
     pendingMoves.set(key, generation);
     if (state.stage) selectStage('');
     hideFieldError(entry.el.querySelector('.card-error'));
-    const optimistic = state.tasks.map((t) => t.id === id ? { ...t, status } : t);
+    const optimistic = state.tasks.map((t) => t.id === id ? { ...t, status, plan_review: undefined } : t);
     syncTasks(optimistic, true);
     subject.focus();
 
@@ -2179,11 +2181,14 @@ textarea.input.comment-input { min-height: 72px; }
       clearTimeout(skeletonTimer);
       hideSkeletons();
       const tasks = Array.isArray(body && body.tasks) ? body.tasks : [];
-      for (const task of tasks) task.activity = body.activity?.[task.id];
+      for (const task of tasks) {
+        task.activity = body.activity?.[task.id];
+        task.plan_review = body.plan_review?.[task.id];
+      }
       const visibleTasks = preserveMoves ? tasks.map((t) => {
         if (!pendingMoves.has(moveKey(project, t.id))) return t;
         const optimistic = state.byId.get(t.id);
-        return optimistic ? { ...t, status: optimistic.status } : t;
+        return optimistic ? { ...t, status: optimistic.status, plan_review: undefined } : t;
       }) : tasks;
       const withFlash = state.loaded;
       state.processAttention = body?.attention ?? { questions: [], materials: [] };
@@ -2800,8 +2805,7 @@ textarea.input.comment-input { min-height: 72px; }
     const links = []
       .concat(Array.isArray(t.blocked_by) ? t.blocked_by : [], Array.isArray(t.blocks) ? t.blocks : [], t.activity?.source_ids || [])
       .map((rid) => state.byId.get(rid) || null);
-    return JSON.stringify([t, links, personal.action(t), state.byId.get(t.parent)?.subject,
-      state.tasks.filter(x => x.parent === id).map(x => [x.id,x.subject,x.status])]);
+    return JSON.stringify([t, links, personal.action(t), state.byId.get(t.parent)?.result]);
   }
   function parentResult(parent) {
     if (!parent?.result) return null;
@@ -3151,27 +3155,91 @@ textarea.input.comment-input { min-height: 72px; }
       window.TaskCraftProcesses.open(state.project, Number(target.dataset.processTask) || null, null, target.id === 'inbox-nav');
     }
   });
-  function family(t) {
+  function familySnapshot(t) {
+    const parent = state.byId.get(t.parent);
+    return JSON.stringify([parent && [parent.subject, parent.status, statusLabel(parent)],
+      state.tasks.filter(x => x.parent === t.id).map(x =>
+        [x.id, x.subject, x.status, statusLabel(x), x.work_type, x.human_accepted, x.plan_review])]);
+  }
+  function childDetail(task) {
+    const review = task.plan_review;
+    if (!review) return null;
+    const labels = {
+      none: 'Проверка не задана',
+      development: 'Ещё не сдано',
+      awaiting_test: 'Ждёт проверки',
+      previous_report: 'Старый отчёт, нужна новая проверка',
+      changes_requested: 'На доработке',
+      inconsistent: 'Проверьте историю попыток',
+      passed: review.check_source === 'cli' ? 'Проверено через CLI' : 'Проверено по внешнему отчёту',
+    };
+    const parts = [task.status === 'blocked' ? 'Заблокирована' : statusLabel(task)];
+    if (review.check === 'none' && task.work_type === 'testing' && task.status === 'pending')
+      parts.push('Для тестировщика');
+    parts.push(labels[review.check]);
+    if (task.human_accepted) parts.push('Принято человеком');
+    else if (task.status === 'completed' ||
+      (task.work_type === 'acceptance' && ['pending', 'in_progress'].includes(task.status))) parts.push('Ждёт приёмки');
+    if (review.blockers.length) parts.push('Ждёт ' + review.blockers.map(id => '#' + id).join(', '));
+    return h('span', { class: 'family-detail', text: parts.join(' · ') });
+  }
+  function family(t, onlyAttention = false) {
+    familySnap = familySnapshot(t);
     const children = state.tasks.filter(x => x.parent === t.id);
     const make = h('button', { type: 'button', class: 'link-action', id: 'new-child', 'data-add-child': t.id, text: 'Создать подзадачу' });
     make.onclick = () => openForm(t.id);
     const fromPlan = h('button', { type: 'button', class: 'link-action', id: 'new-plan',
       'aria-haspopup': 'dialog', 'aria-label': 'Подзадачи из плана', text: 'Из плана' });
     fromPlan.onclick = () => openPlan(t);
-    const total = children.length ? children.filter(x => x.status === 'completed').length + ' из ' + children.length : '';
+    const total = children.length ? 'Готово ' + children.filter(x => x.status === 'completed').length + ' из ' + children.length : '';
     const related = task => {
-      const link = h('button', { type: 'button', class: 'family-link' },
-        h('span', { class: 'dot ' + statusDot(task), title: statusLabel(task) }),
-        h('span', { class: 'line-id', text: '#' + task.id }), task.subject);
+      const child = task.parent === t.id;
+      const link = h('button', { type: 'button', class: 'family-link', 'data-family-id': task.id,
+          'data-attention': child && task.plan_review?.needs_attention },
+        h('span', { class: 'dot ' + statusDot(task), title: statusLabel(task), 'aria-hidden': 'true' }),
+        h('span', { class: 'line-id', text: '#' + task.id }),
+        h('span', { class: 'family-copy' }, task.subject, child ? childDetail(task) : null));
       link.onclick = () => openDrawer(task.id);
       return link;
     };
     const parent = state.byId.get(t.parent);
+    const rows = children.map(related);
+    let summary = null;
+    if (children.length && children.every(x => x.plan_review)) {
+      const verified = children.filter(x => x.plan_review.check === 'passed').length;
+      const accepted = children.filter(x => x.human_accepted).length;
+      const count = children.filter(x => x.plan_review.needs_attention).length;
+      const label = 'Нужно внимание · ' + count;
+      const filter = h('button', { type: 'button', id: 'family-attention', class: 'link-action family-filter',
+        text: label, 'aria-label': label + ', показать только эти подзадачи' });
+      function show(flag) {
+        filter.setAttribute('aria-pressed', String(flag));
+        for (const row of rows) row.hidden = flag && !row.hasAttribute('data-attention');
+      }
+      filter.onclick = () => show(filter.getAttribute('aria-pressed') !== 'true');
+      show(onlyAttention && count > 0 && count < children.length);
+      summary = h('div', { class: 'family-summary' },
+        h('span', { text: 'Проверено ' + verified + ' · Принято ' + accepted }),
+        count && count < children.length ? filter : h('span', { text: label }));
+    }
     return h('section', { class: 'task-family' },
       parent ? h('div', {}, h('span', { class: 'field-label', text: 'Часть задачи' }), related(parent)) : null,
       h('div', { class: 'family-title' }, h('span', { text: 'Подзадачи' }), total,
         h('div', { class: 'family-actions' }, make, fromPlan)),
-      children.map(related));
+      summary, rows);
+  }
+  function refreshFamily(t) {
+    const old = el.drawerBody.querySelector('.task-family');
+    if (!old || familySnap === familySnapshot(t)) return;
+    const focused = old.contains(document.activeElement) && document.activeElement;
+    const next = family(t, !!old.querySelector('.family-filter[aria-pressed="true"]'));
+    old.replaceWith(next);
+    if (focused) {
+      const same = [...next.querySelectorAll('button:not([hidden])')].find(button =>
+        focused.id ? button.id === focused.id : button.dataset.familyId === focused.dataset.familyId);
+      (same || next.querySelector('.family-filter') || $('new-child')).focus({ preventScroll: true });
+    }
+    invalidatePacket();
   }
   function renderDrawer(t) {
     el.drawerTitle.textContent = 'Задача #' + t.id;
@@ -3307,7 +3375,11 @@ textarea.input.comment-input { min-height: 72px; }
     // Данные таски не менялись — не перерисовываем: polling не должен сбрасывать
     // ввод в блоке передачи (§8.3) и уводить фокус из drawerBody.
     const snap = drawerSnapshot(id);
-    if (snap !== null && snap === drawerSnap) { markOpen(id); return; }
+    if (snap !== null && snap === drawerSnap) {
+      refreshFamily(state.byId.get(id));
+      markOpen(id);
+      return;
+    }
     if (el.drawerBody.querySelector('.comment-form [aria-busy="true"], .pr-watch form[aria-busy="true"], .pr-watch form[data-dirty]') ||
         el.drawerBody.contains(document.activeElement) && document.activeElement.matches('.pr-watch input, .pr-watch select')) {
       invalidatePacket();

@@ -53,6 +53,10 @@ pub enum Status {
 }
 
 impl Status {
+    fn resolves_dependency(self) -> bool {
+        matches!(self, Status::Completed | Status::Deleted)
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Status::Backlog => "backlog",
@@ -1453,7 +1457,7 @@ fn validate_typed_claimant(
 fn resolved(tasks: &[Task], id: u64) -> bool {
     tasks
         .iter()
-        .any(|other| other.id == id && matches!(other.status, Status::Completed | Status::Deleted))
+        .any(|other| other.id == id && other.status.resolves_dependency())
 }
 
 fn blockers_done(tasks: &[Task], task: &Task) -> bool {
