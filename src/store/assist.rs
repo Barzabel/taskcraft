@@ -10,6 +10,7 @@ use std::fs;
 use std::path::Path;
 
 mod cooldown;
+pub(crate) mod oss;
 mod send;
 
 pub(crate) const DEFAULT_FREE: &str = "nvidia/nemotron-3.5-super-vl:free";
@@ -27,6 +28,8 @@ pub(crate) struct Request {
     model: Option<String>,
     #[serde(default)]
     public: bool,
+    #[serde(skip)]
+    oss: bool,
     packet: Option<String>,
     reply: Option<Reply>,
 }
@@ -91,6 +94,7 @@ fn sensitive(text: &str, public: bool) -> bool {
         "-----begin rsa private",
         "-----begin openssh private",
         "sk-or-",
+        "gsk_",
         "sk-proj-",
         "ghp_",
         "github_pat_",
@@ -134,6 +138,17 @@ fn valid_free(model: &str) -> bool {
 }
 
 fn prepare(store: &Store, project: &str, id: u64, req: &Request) -> Result<Value> {
+    let snap = store.brief(project, id, None)?;
+    prepare_snapshot(store, project, id, req, &snap)
+}
+
+fn prepare_snapshot(
+    store: &Store,
+    project: &str,
+    id: u64,
+    req: &Request,
+    snap: &Value,
+) -> Result<Value> {
     let route = req.route.as_deref().unwrap_or("subscription");
     let purpose = req.purpose.as_deref().unwrap_or("review");
     let model = match (route, req.model.as_deref()) {
@@ -145,7 +160,7 @@ fn prepare(store: &Store, project: &str, id: u64, req: &Request) -> Result<Value
         ("paid", Some(DEFAULT_PAID)) => DEFAULT_PAID,
         _ => return Err(invalid("Неизвестный маршрут или модель.")),
     };
-    if (route == "free") != req.public {
+    if (route == "free" || req.oss) != req.public {
         return Err(invalid(
             "Для бесплатной модели подтвердите, что текст общедоступен и обезличен.",
         ));
@@ -163,6 +178,10 @@ fn prepare(store: &Store, project: &str, id: u64, req: &Request) -> Result<Value
             "Извлеките только запрошенные поля или определите категорию по заданным правилам. Сохраните исходные значения. Назовите недостающие данные.",
             "proposal или unknown",
         ),
+        "patch" if req.oss && route == "free" => (
+            "Напишите код для одной вставки вместо __TASKCRAFT_EDIT__. Сохраните интерфейс и остальной код. Не повторяйте окружающий фрагмент.",
+            "proposal или unknown",
+        ),
         "proposal" => (
             "Предложите одну минимальную локальную правку текста или кода и проверку результата. Ограничьтесь предоставленным фрагментом.",
             "proposal или unknown",
@@ -174,7 +193,6 @@ fn prepare(store: &Store, project: &str, id: u64, req: &Request) -> Result<Value
     if !bounded(question, 1200) || !bounded(excerpt, 6000) {
         return Err(invalid("Укажите один вопрос и короткий фрагмент."));
     }
-    let snap = store.brief(project, id, None)?;
     let mut fields = json!({"question":question,"excerpt":excerpt});
     if !req.public {
         let dir = store.project_dir(project)?;
@@ -201,7 +219,9 @@ fn prepare(store: &Store, project: &str, id: u64, req: &Request) -> Result<Value
             "Проверьте фрагмент. Уберите секреты и личные данные, из публичного текста также пути и ссылки.",
         ));
     }
-    let format_hint = if purpose == "triage" {
+    let format_hint = if purpose == "patch" {
+        "В evidence только точный код для вставки, без метки, Markdown и пояснений. В check укажите тест и краткое обоснование. Если данных мало, верните unknown."
+    } else if purpose == "triage" {
         "В evidence верните только результат в формате из question. Не добавляйте пояснения, метки и пунктуацию к результату. Обоснование и способ сверки укажите только в check."
     } else {
         "В evidence дайте ответ и обоснование. В check укажите способ воспроизведения."
@@ -279,7 +299,7 @@ impl Store {
                 reply.verdict.as_str(),
                 "counterexample" | "none" | "unknown"
             ),
-            "tests" | "proposal" | "triage" => {
+            "tests" | "proposal" | "triage" | "patch" => {
                 matches!(reply.verdict.as_str(), "proposal" | "unknown")
             }
             _ => false,

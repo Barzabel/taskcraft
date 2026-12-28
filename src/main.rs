@@ -198,6 +198,16 @@ enum AgentCmd {
     },
     /// Prepare, save or list independent advice. Read one JSON request from stdin.
     Assist { project: String, id: u64 },
+    /// Preview a public batch from stdin. Confirm to use a paid manager and only free Qwen Code workers.
+    Oss {
+        project: String,
+        id: u64,
+        /// Review only previously saved, verified free answers. No worker calls.
+        #[arg(long)]
+        summarize: bool,
+        #[arg(long)]
+        confirm: Option<String>,
+    },
     /// Send only the exact packet previewed with agent assist. Reads the same JSON on stdin.
     Send {
         project: String,
@@ -1646,6 +1656,7 @@ fn resolve_command_project(
             | AgentCmd::Station { .. }
             | AgentCmd::Brief { .. }
             | AgentCmd::Assist { .. }
+            | AgentCmd::Oss { .. }
             | AgentCmd::Send { .. }
             | AgentCmd::Accounts { .. } => {
                 return resolve_catalog_root(data_dir, data_dir_explicit, cwd);
@@ -1810,7 +1821,7 @@ fn model_check(path: &Path, config: &models::ModelConfig, probe: bool) -> anyhow
     Ok(())
 }
 
-fn read_assist_request() -> anyhow::Result<store::assist::Request> {
+fn read_assist_request<T: serde::de::DeserializeOwned>() -> anyhow::Result<T> {
     use std::io::Read;
     let mut bytes = Vec::new();
     std::io::stdin()
@@ -2963,6 +2974,21 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
             }
             AgentCmd::Assist { project, id } => {
                 let v = store.assist(&project, id, read_assist_request()?)?;
+                println!("{}", serde_json::to_string_pretty(&v)?);
+            }
+            AgentCmd::Oss {
+                project,
+                id,
+                confirm,
+                summarize,
+            } => {
+                let v = store.oss(
+                    &project,
+                    id,
+                    read_assist_request()?,
+                    confirm.as_deref(),
+                    summarize,
+                )?;
                 println!("{}", serde_json::to_string_pretty(&v)?);
             }
             AgentCmd::Send {

@@ -45,6 +45,62 @@ def verify(meta, model, route):
     raise ValueError("price_or_route")
 
 
+def free_models(rows):
+    """Only concrete zero-price text workers. Toolcall returns calls, never text."""
+    models = {}
+    for row in rows:
+        try:
+            model = row["id"]
+            if (not FREE.fullmatch(model) or model.startswith("~") or len(model) > 120
+                    or model == "scaledown/toolcall:free"):
+                continue
+            verify(row, model, "free")
+            context = row.get("context_length")
+            models[model] = dict(id=model, tools="tools" in row.get("supported_parameters", []),
+                                 context=context if type(context) is int and context > 0 else None)
+        except (KeyError, ValueError, TypeError, ArithmeticError, AttributeError):
+            continue
+    return [models[k] for k in sorted(models)]
+
+
+def catalog(opener, key=None):
+    endpoint = (http.Request(API + "models/user", headers={"Authorization": "Bearer " + key})
+                if key else API + "models")
+    with opener.open(endpoint, timeout=15) as result:
+        return json.loads(result.read(8_500_000), parse_float=Decimal)["data"]
+
+
+def oss_model(opener, model):
+    # A worker or manager always has a concrete id. Recheck that exact variant.
+    if model != PAID and not re.fullmatch(r"[a-z0-9][a-z0-9._-]*/[a-zA-Z0-9._-]+:free", model):
+        raise ValueError("model")
+    with opener.open(API + "model/" + model, timeout=15) as result:
+        return json.loads(result.read(200_000), parse_float=Decimal)["data"]
+
+
+def tune_oss(body, meta):
+    """Reserve room for the visible JSON on models that spend tokens reasoning."""
+    params = meta.get("supported_parameters") or []
+    if "response_format" in params:
+        body["response_format"] = {"type": "json_object"}
+    caps = meta.get("reasoning") or {}
+    allowed = caps.get("supported_efforts") or []
+    if body["model"] == PAID:
+        body["max_tokens"] = 4096
+        if "reasoning" in params and "low" in allowed:
+            body["reasoning"] = {"effort": "low"}
+        return
+    if "reasoning" not in params:
+        return
+    if caps.get("mandatory") is False:
+        body["reasoning"] = {"enabled": False}
+    elif caps.get("mandatory") is True:
+        body["max_tokens"] = 4096
+        effort = next((level for level in ("minimal", "low") if level in allowed), None)
+        if effort:
+            body["reasoning"] = {"effort": effort}
+
+
 def payload(model, prompt, route):
     if not isinstance(prompt, str) or not 1 <= len(prompt.encode()) <= 12000:
         raise ValueError("invalid input")
@@ -248,19 +304,37 @@ def free_limit(headers):
 
 
 def run(request):
-    model, prompt, route, client = (request[k] for k in ("model", "text", "route", "client"))
-    if client not in ("http", "qwen"):
-        raise ValueError("client")
-    body = payload(model, prompt, route)
+    pool = request == {"action": "oss_pool"}
+    if not pool:
+        model, prompt, route, client = (request[k] for k in ("model", "text", "route", "client"))
+        if client not in ("http", "qwen"):
+            raise ValueError("client")
+        body = payload(model, prompt, route)
     key = os.environ.get("OPENROUTER_API_KEY", "")
     if not re.fullmatch(r"sk-or-[a-zA-Z0-9._-]{18,192}", key):
         return dict(ok=False, cost_microusd=0, status="missing_key", unsent=True)
+    if pool or client == "qwen":
+        try:
+            qwen_command()
+        except ValueError:
+            return dict(ok=False, cost_microusd=0, status="qwen_unavailable", unsent=True)
     opener = http.build_opener(NoRedirect)
     try:
-        with opener.open(API + "models", timeout=15) as result:
-            rows = json.loads(result.read(8_500_000))["data"]
-        verify(next(m for m in rows if m["id"] == model), model, route)
-    except (OSError, KeyError, StopIteration, ValueError, TypeError, ArithmeticError):
+        if pool:
+            rows = catalog(opener, key)
+            verify(next(m for m in rows if m["id"] == PAID), PAID, "paid")
+            lookup = http.Request(API + "key", headers={"Authorization": "Bearer " + key})
+            with opener.open(lookup, timeout=15) as result:
+                quota = json.loads(result.read(100_000))["data"]["free_model_daily_requests"]
+            if type(quota["remaining"]) is not int or quota["remaining"] < 0:
+                raise ValueError("quota")
+            return dict(ok=True, models=free_models(rows), remaining=quota["remaining"])
+        oss = request.get("oss") is True
+        meta = oss_model(opener, model) if oss else next(m for m in catalog(opener) if m["id"] == model)
+        verify(meta, model, route)
+        if oss:
+            tune_oss(body, meta)
+    except (OSError, KeyError, StopIteration, ValueError, TypeError, ArithmeticError, AttributeError):
         return dict(ok=False, cost_microusd=0, status="catalog", unsent=True)
     def upstream():
         req = http.Request(API + "chat/completions", data=json.dumps(body).encode(), headers={
@@ -277,10 +351,6 @@ def run(request):
         except (OSError, ValueError, TypeError, IndexError, KeyError, ArithmeticError):
             return dict(ok=False, status="no_receipt")
     if client == "qwen":
-        try:
-            qwen_command()
-        except ValueError:
-            return dict(ok=False, cost_microusd=0, status="qwen_unavailable", unsent=True)
         return qwen_once(model, prompt, upstream)
     return upstream()
 

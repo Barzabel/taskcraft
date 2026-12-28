@@ -21,6 +21,99 @@ def mock_post(body):
 
 
 class Contract(unittest.TestCase):
+    def test_manager_keeps_the_same_paid_model_and_caps_while_reserving_room_for_json(self):
+        row = dict(CAT, id=wire.PAID, supported_parameters=["response_format", "reasoning"],
+                   reasoning={"mandatory": False, "supported_efforts": ["high", "low", "none"]})
+        with (patch.dict(os.environ, {"OPENROUTER_API_KEY": "sk-or-" + "X" * 24}),
+              patch.object(wire.http, "build_opener") as build):
+            client = build.return_value
+            client.open.side_effect = [BytesIO(json.dumps(data).encode()) for data in
+                                       ({"data": row}, mock_post({"model": wire.PAID}))]
+            wire.run(dict(client="http", model=wire.PAID, text=PROMPT, route="paid", oss=True))
+            self.assertEqual(client.open.call_args_list[0].args[0], wire.API + "model/" + wire.PAID)
+            data = json.loads(client.open.call_args.args[0].data)
+            self.assertEqual(data["max_tokens"], 4096)
+            self.assertEqual(data["response_format"], {"type": "json_object"})
+            self.assertEqual(data["reasoning"], {"effort": "low"})
+            self.assertEqual(data["provider"], wire.payload(wire.PAID, PROMPT, "paid")["provider"])
+            self.assertEqual(data["model"], wire.PAID)
+
+    def test_oss_tunes_only_free_worker_requests_to_advertised_capabilities(self):
+        for caps, expected, tokens in [
+                ({"mandatory": False}, {"enabled": False}, 1536),
+                ({"mandatory": True, "supported_efforts": ["high", "low"]}, {"effort": "low"}, 4096),
+                ({"mandatory": True}, None, 4096),
+                ({}, None, 1536)]:
+            row = dict(CAT, reasoning=caps, supported_parameters=["reasoning", "response_format"])
+            with (patch.dict(os.environ, {"OPENROUTER_API_KEY": "sk-or-" + "X" * 24}),
+                  patch.object(wire.http, "build_opener") as build):
+                client = build.return_value
+                client.open.side_effect = [BytesIO(json.dumps(data).encode()) for data in
+                                           ({"data": row}, mock_post({"model": FREE}))]
+                wire.run(dict(client="http", model=FREE, text=PROMPT, route="free", oss=True))
+                self.assertEqual(client.open.call_args_list[0].args[0], wire.API + "model/" + FREE)
+                data = json.loads(client.open.call_args.args[0].data)
+                self.assertEqual(data.get("reasoning"), expected)
+                self.assertEqual(data["max_tokens"], tokens)
+                self.assertEqual(data["response_format"], {"type": "json_object"})
+                self.assertEqual(data["provider"]["max_price"], {"prompt": 0, "completion": 0, "request": 0})
+
+    def test_oss_model_lookup_rejects_changed_price_or_id_without_inference(self):
+        for row in [dict(CAT, id="vendor/replacement:free"), None,
+                    dict(CAT, pricing={**CAT["pricing"], "completion": "0.01"})]:
+            with (patch.dict(os.environ, {"OPENROUTER_API_KEY": "sk-or-" + "X" * 24}),
+                  patch.object(wire.http, "build_opener") as build):
+                client = build.return_value
+                client.open.return_value = BytesIO(json.dumps({"data": row}).encode())
+                result = wire.run(dict(client="http", model=FREE, text=PROMPT, route="free", oss=True))
+                self.assertEqual(result["status"], "catalog")
+                self.assertTrue(result["unsent"])
+                self.assertEqual(client.open.call_count, 1)
+
+    def test_pool_lists_distinct_free_text_workers_only(self):
+        alt = dict(CAT, id="vendor/one:free", context_length=8000, supported_parameters=["tools"])
+        rows = [alt, alt, CAT, dict(CAT, id="~vendor/one-latest:free"),
+                dict(CAT, id="openrouter/free"), dict(CAT, id="scaledown/toolcall:free"),
+                dict(CAT, id="vendor/metered:free", pricing={**CAT["pricing"], "request": "0.01"}),
+                dict(CAT, id="vendor/no-price:free", pricing={"completion": "0"}),
+                dict(CAT, id="vendor/bad:free", pricing={**CAT["pricing"], "prompt": "?"}),
+                dict(CAT, id="vendor/audio:free", architecture={"output_modalities": ["audio"]}),
+                dict(CAT, id="vendor/no-suffix"), dict(CAT, id="vendor/name:free/unsafe"), {}]
+        models = wire.free_models(rows)
+        self.assertEqual([row["id"] for row in models], [FREE, "vendor/one:free"])
+        self.assertEqual(models[1], {"id": "vendor/one:free", "tools": True, "context": 8000})
+
+    def test_pool_requires_qwen_before_scheduling_a_paid_plan(self):
+        with (patch.dict(os.environ, {"OPENROUTER_API_KEY": "sk-or-" + "X" * 24}),
+              patch.object(wire, "qwen_command", side_effect=ValueError("qwen_unavailable")),
+              patch.object(wire.http, "build_opener") as build):
+            result = wire.run({"action": "oss_pool"})
+            self.assertEqual(result, dict(ok=False, cost_microusd=0, status="qwen_unavailable",
+                                          unsent=True))
+            build.return_value.open.assert_not_called()
+
+    def test_pool_requires_paid_manager_tariff_and_never_echoes_key_data(self):
+        for price, expected in [("0.00000002", True), ("0.1", False)]:
+            paid = dict(CAT, id=wire.PAID, pricing={**CAT["pricing"], "prompt": price})
+            usage = {"label": "hidden", "free_model_daily_requests": {"remaining": 3}}
+            with (patch.dict(os.environ, {"OPENROUTER_API_KEY": "sk-or-" + "X" * 24}),
+                  patch.object(wire, "qwen_command", return_value=["qwen"]),
+                  patch.object(wire.http, "build_opener") as build):
+                client = build.return_value
+                client.open.side_effect = [BytesIO(json.dumps({"data": data}).encode())
+                                           for data in ([CAT, paid], usage)]
+                result = wire.run({"action": "oss_pool"})
+                self.assertEqual(result["ok"], expected)
+                self.assertNotIn("hidden", str(result))
+                if expected:
+                    self.assertEqual(result["remaining"], 3)
+                    self.assertEqual(result["models"][0]["id"], FREE)
+                    self.assertEqual(client.open.call_count, 2)
+                    catalog = client.open.call_args_list[0].args[0]
+                    self.assertEqual(getattr(catalog, "full_url", None), wire.API + "models/user")
+                    self.assertTrue(catalog.has_header("Authorization"))
+                    self.assertEqual(client.open.call_args.args[0].full_url, wire.API + "key")
+
     def rejected(self, headers, code=429, client="http", paid=False):
         response = Message()
         for key, value in headers:

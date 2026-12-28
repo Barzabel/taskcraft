@@ -14,6 +14,8 @@ The tracker and search run locally on plain files. Optional PR checks, chat adap
 
 **[Как выбрать бесплатную модель OpenRouter](docs/free-routes.md)** · Замеры, ограничения и [короткие поручения через API и Qwen Code](docs/assignments.md).
 
+**[Открытые проекты](docs/oss.md)** · Платный менеджер, бесплатные исполнители через Qwen Code и [проверка на пяти PR в трёх проектах](docs/oss-results.md). [Исследование следующих итераций](docs/directions-2026-12.md).
+
 Для нескольких проектов на одной машине есть [общая очередь](docs/station.md), [возврат к задаче](docs/continuation.md), [второе мнение](docs/second-opinion.md) и [общий лимит расходов](docs/accounts.md).
 
 ## Quick start

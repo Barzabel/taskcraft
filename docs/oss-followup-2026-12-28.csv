@@ -1,0 +1,9 @@
+batch,stage,project,pr,item,topic,model,transport,delivered,check,passed,ms,prompt_tokens,output_tokens,micro_usd,echo,packet
+cadclose,selected,CADCraft,4604,1,Отмена и закрытие вкладки,particle-ai/particle-1:free,ok,true,compile,false,8680,661,117,0,true,c7b5dc94c88aaaf0a9d339a303980861e7aa58f2caccbe843be13b17d85b9b4b
+cadclose,selected,CADCraft,4604,1,Отмена и закрытие вкладки,nvidia/nemotron-3.5-super-vl:free,ok,true,compile,false,8746,624,161,0,true,366f35b220e425ea0492f171f35b2e01e986e6ef5d81e2918bc1cedae3580e3a
+figkeys,selected,FigCraft,4245,3,Перенос привязок эффектов,particle-ai/particle-1:free,ok,true,pass,true,10119,827,198,0,true,a23075b33e762a8cc5724c0e121213f9b3dc1d04fd70264888361dea168e3cee
+figkeys,selected,FigCraft,4245,3,Перенос привязок эффектов,nvidia/nemotron-3.5-super-vl:free,ok,true,fail,false,8255,781,100,0,true,733a7e0ed07332613a02569faa6de6401d592e9503aeb707387aba2c1a1c31f3
+cadfix,fixed,CADCraft,4604,1,Отмена и закрытие вкладки,particle-ai/particle-1:free,ok,true,pass,true,11009,737,134,0,true,cd900761f43b25d48a6e0b0ccd21ba71156bf41e5bd5b8aa4b6863fdc853470c
+cadfix,fixed,CADCraft,4604,1,Отмена и закрытие вкладки,nvidia/nemotron-3.5-super-vl:free,ok,true,compile,false,8831,703,137,0,true,6f7a05bafb2abae64a9e2c717b41a2ea31bcaf0e353457eb05e048144be2e440
+figfix,fixed,FigCraft,4245,1,Сохранность данных при удалении,particle-ai/particle-1:free,ok,true,pass,true,8712,765,161,0,true,d51e9c240164454e7224d239eb821084f48bd65818cc2b740a14b0a7e5e74099
+figfix,fixed,FigCraft,4245,1,Сохранность данных при удалении,nvidia/nemotron-3.5-super-vl:free,ok,true,fail,false,10065,729,106,0,true,a442d9ebf44aa6dc5c3a2b3dccad8c1fc78de6bcd8c025de03edc0f2898947bd

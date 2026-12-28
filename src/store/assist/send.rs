@@ -14,7 +14,7 @@ fn unsent(status: &str) -> Value {
     json!({"status":status,"ok":false,"unsent":true,"cost_microusd":0})
 }
 
-fn transport(body: Value) -> Result<Value> {
+pub(super) fn transport(body: Value) -> Result<Value> {
     let Some(key) = std::env::var_os("OPENROUTER_API_KEY").filter(|s| !s.is_empty()) else {
         return Ok(unsent("missing_key"));
     };
@@ -134,7 +134,7 @@ impl Store {
         self.send_with(project, id, req, confirm, client, transport)
     }
 
-    fn send_with(
+    pub(super) fn send_with(
         &self,
         project: &str,
         id: u64,
@@ -193,7 +193,11 @@ impl Store {
             None
         };
         let started = Instant::now();
-        let data = json!({"model":p["model"],"route":p["route"],"text":p["text"],"client":client});
+        let mut data =
+            json!({"model":p["model"],"route":p["route"],"text":p["text"],"client":client});
+        if req.oss {
+            data["oss"] = json!(true);
+        }
         let receipt = submit(data)?;
         let cost = receipt["cost_microusd"].as_u64();
         if let Some(h) = &charge {

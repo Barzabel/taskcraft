@@ -1,0 +1,63 @@
+batch,stage,project,pr,item,topic,model,transport,delivered,check,passed,ms,prompt_tokens,output_tokens,micro_usd,echo,packet
+qwenp,first,Qwen Code,22677,3,Очистка маркеров,google/gemma-4-26b-a4b-it:free,http_429,false,none,false,7418,,,,false,f90130127271a5bbde020f919c3a853cb9db866c5e90ef94109f305c5a7d203e
+qwenp,first,Qwen Code,21623,1,Windows · выход процесса,google/gemma-4-31b-it:free,http_429,false,none,false,7903,,,,false,a6c1f128a77f7f7d41f74a4b2190f8f450417716767be1e873b097cc5f706b0d
+qwenp,first,Qwen Code,21629,2,Повторная регистрация,liquid/lfm-3-1.7b:free,ok,true,fail,false,33740,895,4015,0,true,58c2d23db1e8ac8cb07a378697208e8018e4c2338edecabbadf15a2e29b7fb05
+qwenp,first,Qwen Code,22677,3,Очистка маркеров,nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free,ok,true,compile,false,9626,404,110,0,true,8d190d1cc821dac3320e65cee21be0292921469ddb90ba5dbf9587387b62c107
+qwenp,first,Qwen Code,21623,1,Windows · выход процесса,nvidia/nemotron-3-ultra-550b-a55b:free,http_404,false,none,false,7012,,,,false,0073e1773d7066421506e8dfef45090de3c1bd2c99185ce4ad349cd0335359e9
+qwenp,first,Qwen Code,21623,1,Windows · выход процесса,nvidia/nemotron-3.5-lightning:free,ok,true,fail,false,9008,477,128,0,true,ac484e9fc276b916ff7602b6d53e8c44b097e984e8a2e9d250cc9d0f88fe1e1a
+qwenp,first,Qwen Code,21629,2,Повторная регистрация,nvidia/nemotron-3.5-super-vl:free,ok,true,fail,false,8820,846,80,0,true,24740d804e4f89ac141cf3928947608f3d13573fa9e2c06f019a49df268d14a7
+qwenp,first,Qwen Code,22677,3,Очистка маркеров,particle-ai/particle-1:free,ok,true,pass,true,8459,441,133,0,true,37abf6de3394b76a8f0f0aae61902b79b98fb66ec1eddb48aa1babf0bb29912f
+qwenp,first,Qwen Code,21623,1,Windows · выход процесса,prime-intellect/intellect-4:free,http_429,false,none,false,7471,,,,false,66830476e4d7f874539d4684a35546c162d590b66ba9e6c174845d0a82989935
+qwenp,first,Qwen Code,21623,1,Windows · выход процесса,recursive/flint-v1.1:free,length,false,none,false,95057,447,4096,0,false,65ab81dcb474f224c181ad3b68dc1f8d5cece6b1b103b1debabd6ff7c2a3bc46
+qwenp,first,Qwen Code,21623,1,Windows · выход процесса,z-ai/glm-5.3:free,http_429,false,none,false,8849,,,,false,4cfc08d5cd2e1b1b90e0e355f8b92b6c031731e7e30d19ead12538c7615adb4b
+cadp,first,CADCraft,4604,1,Отмена и закрытие вкладки,google/gemma-4-26b-a4b-it:free,http_429,false,none,false,7067,,,,false,c69db6445f72d5c51a1ad68427e132bd0043ae5d760ef0a71d81ec52dc64cc1f
+cadp,first,CADCraft,4604,2,Продление блокировки,google/gemma-4-31b-it:free,http_429,false,none,false,7305,,,,false,aacd6dfe328fea0c766e350a30fc583951aea9988432483b757097206d59503c
+cadp,first,CADCraft,4604,3,Ошибка ссылки 1314,liquid/lfm-3-1.7b:free,length,false,none,false,30547,434,4096,0,false,ea88d3ddf6a05c4f894a109dac3e495d3fedc2987736425dc714bef302a4c397
+cadp,first,CADCraft,4604,1,Отмена и закрытие вкладки,nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free,ok,true,compile,false,13489,548,202,0,true,696929b9f218a61a4223c3d503361c57da358adec4cdc53693a471ba1fde1914
+cadp,first,CADCraft,4604,2,Продление блокировки,nvidia/nemotron-3-ultra-550b-a55b:free,http_404,false,none,false,6999,,,,false,4da3b44d1e410559eb450a102e2e16a4a09a091f19275001f65595e09b21ad90
+cadp,first,CADCraft,4604,3,Ошибка ссылки 1314,nvidia/nemotron-3.5-lightning:free,ok,true,fail,false,8805,413,131,0,true,e849ff425bf4d52f325f16e707f7a6fe3868b67b6eeeee3a32656e13a4936105
+cadp,first,CADCraft,4604,2,Продление блокировки,nvidia/nemotron-3.5-super-vl:free,ok,true,fail,false,8672,556,73,0,true,0a782cfc57e6a7c9f436be44d54624294587a62bf84d47808b414055336ebb05
+cadp,first,CADCraft,4604,1,Отмена и закрытие вкладки,particle-ai/particle-1:free,ok,true,compile,false,11511,583,142,0,true,772d50975d39365dfd804e13b0ba81d657786f1c3361a113982b7238b44d3bd7
+cadp,first,CADCraft,4604,3,Ошибка ссылки 1314,prime-intellect/intellect-4:free,http_429,false,none,false,7111,,,,false,ddfb73cb1209d64c49fefa5c418f9b3dba59ae3a5f5fb3e47ca9a800671d1425
+cadp,first,CADCraft,4604,2,Продление блокировки,recursive/flint-v1.1:free,ok,true,pass,true,70698,528,2473,0,true,8df3f6c6348182215bdd4432f690b359135531af9acda94f7cb00eedfbd7a96e
+cadp,first,CADCraft,4604,3,Ошибка ссылки 1314,z-ai/glm-5.3:free,http_429,false,none,false,7455,,,,false,e7ec3b4eb62bc4fef71b275ba43aecde866b5392eb147ae2841d5ea1264417fa
+figp,first,FigCraft,4245,1,Сохранность данных при удалении,google/gemma-4-26b-a4b-it:free,http_429,false,none,false,7337,,,,false,dc63e8d9976ee3a276741da304a22aad551d15be898245adffab2531a59d1b86
+figp,first,FigCraft,4245,2,Сброс стиля сегментов,google/gemma-4-31b-it:free,http_429,false,none,false,7395,,,,false,fbcccbb80ac59d4620693c3802647f404d5c0b8b840c78b0ab0acbe123537143
+figp,first,FigCraft,4245,3,Перенос привязок эффектов,liquid/lfm-3-1.7b:free,length,false,none,false,27697,685,4096,0,false,26aab2b7fd991c2645797ff5b7ce5af3baa47d69fd0aedfc9fc22e42a90be035
+figp,first,FigCraft,4245,1,Сохранность данных при удалении,nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free,ok,true,compile,false,12459,602,186,0,true,351683bb7a95ccf157cfccfc8de4fbbdf8db54d8c397be8e4006a477834bace3
+figp,first,FigCraft,4245,2,Сброс стиля сегментов,nvidia/nemotron-3-ultra-550b-a55b:free,http_404,false,none,false,7150,,,,false,0c15628ced7b6bdbeef0e3791dc7b82e521141be8028fcd3be3f9a345cf94753
+figp,first,FigCraft,4245,3,Перенос привязок эффектов,nvidia/nemotron-3.5-lightning:free,ok,true,compile,false,8843,671,111,0,true,d9003bd7995fbbcbb5af56d06c9225348e4c96242f1f1075755b7aea6bc2919c
+figp,first,FigCraft,4245,2,Сброс стиля сегментов,nvidia/nemotron-3.5-super-vl:free,ok,true,pass,true,8341,433,80,0,true,155839cead62d05e3225e3a18d5958ca7483df9bfa9bae0a714782213e441165
+figp,first,FigCraft,4245,1,Сохранность данных при удалении,particle-ai/particle-1:free,ok,true,fail,false,9191,643,116,0,true,a0979a60b1b7aaed2501c1c11b68cfb827706df8556eb660304b40a06d942ffb
+figp,first,FigCraft,4245,3,Перенос привязок эффектов,prime-intellect/intellect-4:free,http_429,false,none,false,7222,,,,false,22d166f850215100515ad028f993a2a7a4959729b646f780614f963fa2b0f06f
+figp,first,FigCraft,4245,2,Сброс стиля сегментов,recursive/flint-v1.1:free,length,false,none,false,87106,396,4096,0,false,c5b53271a61c29f008a632b2acde6482f7d2355494bbf907f528e83014777cfa
+figp,first,FigCraft,4245,3,Перенос привязок эффектов,z-ai/glm-5.3:free,http_429,false,none,false,8032,,,,false,d1fb8e40f28e219e39eba7ebce945ab6cb0ca994d64242141b2a4107d19d5282
+qwenretry,feedback,Qwen Code,21629,2,Повторная регистрация,google/gemma-4-26b-a4b-it:free,http_429,false,none,false,7378,,,,false,4b26e9e182955dc8cd980622d049638b609f0a7ba1be8bab970bced9c71cdb0d
+qwenretry,feedback,Qwen Code,21623,1,Windows · выход процесса,google/gemma-4-31b-it:free,http_429,false,none,false,7319,,,,false,564fe94e5f6b297872a60d1208c30c5b8f94b37757352c3e65b632dcc2018654
+qwenretry,feedback,Qwen Code,21629,2,Повторная регистрация,liquid/lfm-3-1.7b:free,http_429,false,none,false,7319,,,,false,49246a804509f4ef7879c6b6104dada94525459e75ff8b2ec60d1364e297856f
+qwenretry,feedback,Qwen Code,21623,1,Windows · выход процесса,nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free,ok,true,fail,false,9036,562,93,0,true,b20e47870918c2b9f234ab966e8389625fee390d218f46d5b697a584a8b52c08
+qwenretry,feedback,Qwen Code,21629,2,Повторная регистрация,nvidia/nemotron-3-ultra-550b-a55b:free,http_404,false,none,false,7251,,,,false,759373d076f32430aef8a1c1c52cd56bb75efe913264704b2aa69df79d8bb9c1
+qwenretry,feedback,Qwen Code,21629,2,Повторная регистрация,nvidia/nemotron-3.5-lightning:free,ok,true,fail,false,9169,934,158,0,true,8095e90f347908d91599a2d3d87c3365dfc98e244a3beb35932dcd24b0a228e7
+qwenretry,feedback,Qwen Code,21623,1,Windows · выход процесса,nvidia/nemotron-3.5-super-vl:free,ok,true,pass,true,9205,562,111,0,true,b1112709c2a91fe1774568107a1f0cfc17ed0db5d43eb5f303e148f43b5fd37f
+qwenretry,feedback,Qwen Code,21629,2,Повторная регистрация,particle-ai/particle-1:free,ok,true,pass,true,23254,995,147,0,true,a88f0e74c1cf55bf4f5c8e2040f70636bf34cc43643b6743506020f10043374a
+qwenretry,feedback,Qwen Code,21623,1,Windows · выход процесса,prime-intellect/intellect-4:free,http_429,false,none,false,7344,,,,false,3a4d8f216b0c672d197ec30b4aeb17ae3f8af5c2d8e5e2341a0be00191cceae9
+qwenretry,feedback,Qwen Code,21623,1,Windows · выход процесса,recursive/flint-v1.1:free,no_receipt,false,none,false,220171,,,,,0613a58c1818e5a3e0b4eedd5c7875d35af39e092c65fc3b2b7e59471dfb5851
+qwenretry,feedback,Qwen Code,21629,2,Повторная регистрация,z-ai/glm-5.3:free,http_429,false,none,false,7481,,,,false,ff910dd9278d11df26a668bdd8e09a13cee94dffe60ea5646788383e68866094
+cadretry,feedback,CADCraft,4604,1,Отмена и закрытие вкладки,liquid/lfm-3-1.7b:free,ok,true,compile,false,29463,616,3839,0,true,9840882f7cc8f0287029e391e5e6f1dcb57cf40cf855813f48d9f488b5dc5edc
+cadretry,feedback,CADCraft,4604,3,Ошибка ссылки 1314,nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free,ok,true,compile,false,9023,468,139,0,true,274fb4bb98b6478bec163238a8014c0428111df7ccd9be77311859f551fe2914
+cadretry,feedback,CADCraft,4604,1,Отмена и закрытие вкладки,nvidia/nemotron-3-ultra-550b-a55b:free,http_404,false,none,false,7257,,,,false,e981adb57a6679bb415f3fabd8a8ab790f81dee5f9fe18e5bf93e713b8a1a4c9
+cadretry,feedback,CADCraft,4604,3,Ошибка ссылки 1314,nvidia/nemotron-3.5-lightning:free,ok,true,compile,false,8719,468,134,0,true,991361c152fa506843992ce7472b8507869d0984be5b501c3b43297b5951b899
+cadretry,feedback,CADCraft,4604,1,Отмена и закрытие вкладки,nvidia/nemotron-3.5-super-vl:free,ok,true,compile,false,8454,606,92,0,true,3144014073659b0241df216e0b71cdb28d83808660f3377b06b7c84bd4d66f39
+cadretry,feedback,CADCraft,4604,3,Ошибка ссылки 1314,particle-ai/particle-1:free,ok,true,pass,true,11525,495,123,0,true,f19c8ce6757dd338c0ce67f1efb4be39961bf7bf7f1df898183b8224e0f206c4
+cadretry,feedback,CADCraft,4604,1,Отмена и закрытие вкладки,prime-intellect/intellect-4:free,http_429,false,none,false,7148,,,,false,b14303bc33d258ac1934978c3e92ba5f3b4a8b1da5c2faf3ad818fc649ae5631
+cadretry,feedback,CADCraft,4604,1,Отмена и закрытие вкладки,recursive/flint-v1.1:free,length,false,none,false,88746,559,4096,0,false,03b4bc5d15bdab13f21e0990c4172407e36f625eb6c02c86766db7a5e1d69c73
+cadretry,feedback,CADCraft,4604,1,Отмена и закрытие вкладки,z-ai/glm-5.3:free,http_429,false,none,false,8479,,,,false,e73032ad580eeb0291b3ff023d0559ae67890b295b59bc8a978f973d6475639b
+figretry,feedback,FigCraft,4245,1,Сохранность данных при удалении,liquid/lfm-3-1.7b:free,length,false,none,false,35620,672,4096,0,false,088444f24cb706efa3d376084177e1770352ba11f15a39c534f15fadf557e755
+figretry,feedback,FigCraft,4245,3,Перенос привязок эффектов,nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free,ok,true,compile,false,9312,755,138,0,true,8981d9986db05a2eca3eb4e9dea0fee3a30980d58deb0a6ca26bd61d87457284
+figretry,feedback,FigCraft,4245,1,Сохранность данных при удалении,nvidia/nemotron-3-ultra-550b-a55b:free,http_404,false,none,false,7353,,,,false,5c88ec15a4e0c8c42342cacc7a565f3b38135d478be29284c54225ee0eed5c48
+figretry,feedback,FigCraft,4245,1,Сохранность данных при удалении,nvidia/nemotron-3.5-lightning:free,ok,true,fail,false,8255,664,63,0,true,28c90b6b90af5ed944937818a73c5e9497c92ee9e33098546007d44c59e12991
+figretry,feedback,FigCraft,4245,3,Перенос привязок эффектов,nvidia/nemotron-3.5-super-vl:free,ok,true,compile,false,9404,755,108,0,true,cdbd7983009d850b4ce8069f7a6b5ed7f222d8fd6c9b3b37be6402d00a4776ae
+figretry,feedback,FigCraft,4245,1,Сохранность данных при удалении,particle-ai/particle-1:free,ok,true,fail,false,9711,701,135,0,true,c9641e6cdc23318e490d2997754ab7011aad4eb929049106628f14f74189a4b5
+figretry,feedback,FigCraft,4245,3,Перенос привязок эффектов,prime-intellect/intellect-4:free,http_429,false,none,false,7238,,,,false,5446ea69da177fb31c8280356bd6f8b35c35fb04b27a4c84a61380bc79db83e9
+figretry,feedback,FigCraft,4245,3,Перенос привязок эффектов,recursive/flint-v1.1:free,length,false,none,false,90577,684,4096,0,false,10d02097e7adcc962e783002ab9b5e97f0676fc02fb6167d1d8ab151ef9a14f6
+figretry,feedback,FigCraft,4245,1,Сохранность данных при удалении,z-ai/glm-5.3:free,http_429,false,none,false,7653,,,,false,370210484014f8cf89cc5536234453d1daa6fde3ef5318d4ce0644889f3e440a
