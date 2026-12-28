@@ -24,7 +24,12 @@ def until(get, name):
 def probe(exe, root):
     local = root / "local"
     local.mkdir()
-    env = dict(os.environ, TASKCRAFT_LOCAL_DIR=str(local))
+    # The crash test kills the runner before it can drop its temporary MCP
+    # directory. Keep that directory inside the fixture owned by this process.
+    scratch = root / "worker-temp"
+    scratch.mkdir()
+    env = dict(os.environ, TASKCRAFT_LOCAL_DIR=str(local),
+               TEMP=str(scratch), TMP=str(scratch), TMPDIR=str(scratch))
     settings = local / "station.json"
     cfg = root / "models.json"
     cfg.write_text(json.dumps(dict(version=1, providers={"local": {
