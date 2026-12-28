@@ -74,6 +74,17 @@ async page=>{
     await p.locator('#advice-question').fill('Toy boundary');
     assert(!await p.locator('#advice-public').isChecked(),'edited prompt retained public consent');
     await p.locator('#advice-public').check();
+    // Keep real preview generation. Simulate only the moving deadline of a different project's limit.
+    let scope='model';
+    await p.route('**/api/assist',async route=>{
+      const response=await route.fetch(),json=await response.json();
+      if(scope && json.route==='free'){
+        json.cooldown={scope:scope==='both'?'model':scope,source:'retry_after',retry_after_secs:120,
+          retry_at:new Date(Date.now()+120000).toISOString()};
+        if(scope==='both') json.cooldown.free_retry_at=new Date(Date.now()+60000).toISOString();
+      }
+      await route.fulfill({response,json});
+    });
     await p.locator('#advice-go').click();
     await p.locator('.advice-preview').filter({hasText:'Toy snippet'}).waitFor();
     assert((await p.locator('.advice-preview').innerText()).includes('тестовых случаев'),'wrong purpose');
@@ -83,6 +94,32 @@ async page=>{
 
     await p.setViewportSize({width:1360,height:940});
 
+    const notice=p.locator('#advice-body .advice-hint');
+    assert(/Эта модель на паузе до .*\d\d:\d\d:\d\d/.test(await notice.innerText()),'missing local model deadline');
+    const before=await p.evaluate(()=>navigator.clipboard.readText());
+    const refresh=p.getByRole('button',{name:'Проверить паузу'});
+    scope='both';
+    await refresh.click();
+    await p.locator('#advice-note').filter({hasText:'Пауза действует'}).waitFor();
+    assert((await notice.innerText()).includes('Общая пауза до'),'missing shorter free deadline');
+    scope='free';
+    await refresh.click();
+    await notice.filter({hasText:'Все бесплатные модели'}).waitFor();
+    assert(await p.locator('#advice-dialog').evaluate(e=>e.scrollWidth<=e.clientWidth+1),'quota overflow');
+    scope=null;
+    await refresh.click();
+    const copy=p.getByRole('button',{name:'Скопировать запрос',exact:true});
+    await copy.waitFor();
+    assert(await p.evaluate(()=>navigator.clipboard.readText())===before,'refresh wrote clipboard');
+    scope='model';
+    await copy.click();
+    await refresh.waitFor();
+    assert(await p.evaluate(()=>navigator.clipboard.readText())===before,'limit appeared while preview was open');
+    scope=null;
+    await refresh.click();
+    await copy.click();
+    await p.locator('#advice-note').filter({hasText:'Скопировано'}).waitFor();
+    assert((await p.evaluate(()=>navigator.clipboard.readText())).includes('Toy snippet'),'copy after pause');
     await p.locator('#advice-close').click();
     assert(!errors.length,errors.join(','));
     return {results:'OK',widths,errors};

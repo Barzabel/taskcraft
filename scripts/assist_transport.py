@@ -4,6 +4,7 @@ Test with test_assist_transport.py. The operator authorizes an exact packet in
 TaskCraft first. Credentials are environment-only and never handed to Qwen.
 """
 from decimal import Decimal, ROUND_CEILING
+from email.utils import format_datetime, parsedate_to_datetime
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
@@ -209,6 +210,43 @@ def qwen_once(model, prompt, upstream):
                 return outcome
 
 
+def free_limit(headers):
+    """Keep only typed timing hints. Never forward provider messages or raw headers."""
+    def field(name):
+        values = headers.get_all(name, []) if headers else []
+        return values[0].strip() if len(values) == 1 and len(values[0]) <= 64 else ""
+
+    if field("X-Should-Retry").lower() == "false":
+        return {"retryable": False}
+
+    now_ms = (time.time_ns() + 999_999) // 1_000_000
+    after = field("Retry-After")
+    until = None
+    if re.fullmatch(r"[0-9]+", after):
+        until = now_ms + int(after) * 1000
+    elif after.endswith(" GMT"):
+        try:
+            date = parsedate_to_datetime(after)
+            if format_datetime(date, usegmt=True) == after:
+                until = max(now_ms, int(date.timestamp()) * 1000)
+        except (ValueError, TypeError, OverflowError, OSError):
+            pass
+    # OpenRouter's Reset is an absolute Unix time in milliseconds, not seconds.
+    reset = field("X-RateLimit-Reset")
+    reset_ms = int(reset) if re.fullmatch(r"[0-9]+", reset) else 0
+    maximum = 253402300799999  # End of year 9999, representable as RFC 3339.
+    hint = {}
+    if until is not None and until <= maximum:
+        hint.update(source="retry_after", until_ms=until)
+    if now_ms < reset_ms <= maximum:
+        exhausted = field("X-RateLimit-Remaining") == "0"
+        if not hint or (exhausted and reset_ms > hint["until_ms"]):
+            hint.update(source="reset", until_ms=reset_ms)
+        if exhausted:
+            hint["shared"] = True
+    return {"retry": hint} if hint else {}
+
+
 def run(request):
     model, prompt, route, client = (request[k] for k in ("model", "text", "route", "client"))
     if client not in ("http", "qwen"):
@@ -233,7 +271,9 @@ def run(request):
             response = json.loads(raw, parse_float=Decimal)
             return decode(response, model, route)
         except HTTPError as error:
-            return dict(ok=False, status="http_" + str(error.code))
+            with error:
+                hints = free_limit(error.headers) if route == "free" and error.code == 429 else {}
+                return dict(ok=False, status="http_" + str(error.code), **hints)
         except (OSError, ValueError, TypeError, IndexError, KeyError, ArithmeticError):
             return dict(ok=False, status="no_receipt")
     if client == "qwen":

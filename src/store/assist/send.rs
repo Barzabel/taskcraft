@@ -108,14 +108,18 @@ fn transport(body: Value) -> Result<Value> {
     Ok(json!({"ok":false,"status":"no_receipt"}))
 }
 
-fn checked(prompt: &Value, confirm: &str) -> Result<()> {
+fn checked(store: &Store, prompt: &Value, confirm: &str, client: &str) -> Result<Option<Value>> {
     if prompt["route"] == "subscription" {
         return Err(invalid("Подписка требует ручной работы в Qwen Code."));
     }
     if prompt["packet"] != confirm {
         return Err(focus::changed());
     }
-    Ok(())
+    Ok(cooldown::current(store, prompt)?.map(|wait| {
+        json!({"status":"cooldown","ok":false,"unsent":true,"saved":false,"advisory":true,
+            "route":"free","requested":prompt["model"],"purpose":prompt["purpose"],
+            "packet":confirm,"client":client,"cost_microusd":0,"cooldown":wait})
+    }))
 }
 
 impl Store {
@@ -148,14 +152,20 @@ impl Store {
                 "Для отправки нужен исходный запрос prepare и клиент http или qwen.",
             ));
         }
-        checked(&prepare(self, project, id, &req)?, confirm)?;
+        let initial = prepare(self, project, id, &req)?;
+        if let Some(blocked) = checked(self, &initial, confirm, client)? {
+            return Ok(blocked);
+        }
         let dir = self.project_dir(project)?;
         let workdir = self.binding(project)?.map_or(dir, |b| b.root);
         let _permit = self
             .wait_station(project, Some(id), "advice", &workdir, || Ok(()))
             .map_err(|e| StoreError::Workflow(e.to_string()))?;
         let p = prepare(self, project, id, &req)?;
-        checked(&p, confirm)?;
+        // A different project can receive a 429 while we wait for this slot.
+        if let Some(blocked) = checked(self, &p, confirm, client)? {
+            return Ok(blocked);
+        }
         let folder = self
             .local_dir(project)?
             .join("opinions")
@@ -206,6 +216,13 @@ impl Store {
             out["unresolved"] = json!(h.id)
         }
         if receipt["ok"] != true {
+            if !paid && receipt["status"] == "http_429" {
+                if receipt["retryable"] == false {
+                    out["retryable"] = json!(false);
+                } else if let Some(wait) = cooldown::record(self, &p, &receipt["retry"])? {
+                    out["cooldown"] = wait;
+                }
+            }
             return Ok(out);
         }
         let model = receipt["actual"].as_str().unwrap_or_default();
@@ -413,6 +430,155 @@ mod tests {
         db.settle_account(id, 133).unwrap();
         assert_eq!(db.team_budget("p").unwrap()["known_microusd"], 292);
         assert!(simulate(&db, "paid", "no receipt", answer(Some(10))).is_err());
+    }
+
+    #[test]
+    fn cooldown_free_stops_both_clients_without_changing_the_packet_or_budget() {
+        let (_temp, db) = setup();
+        let first = db.assist("p", 1, task("free", "first")).unwrap();
+        let result = simulate(
+            &db,
+            "free",
+            "first",
+            json!({
+                "ok":false,"status":"http_429","retry":{
+                    "source":"retry_after","until_ms":chrono::Utc::now().timestamp_millis()+90000
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(result["status"], "http_429");
+        assert!(result["cost_microusd"].is_null());
+        assert_eq!(result["cooldown"]["scope"], "model");
+        assert_eq!(result["cooldown"]["source"], "retry_after");
+        assert!((1..=90).contains(&result["cooldown"]["retry_after_secs"].as_u64().unwrap()));
+        let preview = db.assist("p", 1, task("free", "first")).unwrap();
+        assert_eq!(first["packet"], preview["packet"]);
+        assert_eq!(
+            preview["cooldown"]["retry_at"],
+            result["cooldown"]["retry_at"]
+        );
+        for client in ["http", "qwen"] {
+            let request = task("free", "other question");
+            let p = prepare(&db, "p", 1, &request).unwrap();
+            let blocked = db
+                .send_with(
+                    "p",
+                    1,
+                    request,
+                    p["packet"].as_str().unwrap(),
+                    client,
+                    |_| panic!("sent while throttled"),
+                )
+                .unwrap();
+            assert_eq!(blocked["status"], "cooldown");
+            assert_eq!(blocked["unsent"], true);
+            assert_eq!(blocked["saved"], false);
+            assert_eq!(blocked["ok"], false);
+            assert_eq!(blocked["cost_microusd"], 0);
+            assert_eq!(
+                blocked["cooldown"]["retry_at"],
+                preview["cooldown"]["retry_at"]
+            );
+        }
+        assert!(
+            db.send_with("p", 1, task("free", "first"), "stale", "http", |_| panic!(
+                "submitted a stale packet"
+            ))
+            .is_err()
+        );
+        let mut other = task("free", "other");
+        other.model = Some(FREE_REVIEW.into());
+        let alt = db.assist("p", 1, other).unwrap();
+        assert!(alt.get("cooldown").is_none());
+        assert_eq!(db.team_budget("p").unwrap()["known_microusd"], 0);
+        assert_eq!(
+            db.account_status().unwrap()["accounts"]["shared"]["remaining_microusd"],
+            200000
+        );
+    }
+
+    #[test]
+    fn cooldown_shared_reset_only_affects_free_routes() {
+        let (_temp, db) = setup();
+        let result = simulate(&db, "free", "a", json!({
+            "ok":false,"status":"http_429","retry":{
+                "source":"reset","shared":true,"until_ms":chrono::Utc::now().timestamp_millis()+120000
+            }
+        })).unwrap();
+        assert_eq!(result["cooldown"]["scope"], "free");
+        for model in [FREE_REVIEW, "openrouter/free"] {
+            let mut r = task("free", "b");
+            r.model = Some(model.into());
+            let packet = prepare(&db, "p", 1, &r).unwrap();
+            let out = db
+                .send_with(
+                    "p",
+                    1,
+                    r,
+                    packet["packet"].as_str().unwrap(),
+                    "qwen",
+                    |_| panic!("bypassed shared pause"),
+                )
+                .unwrap();
+            assert_eq!(out["cooldown"]["scope"], "free");
+        }
+        for route in ["subscription", "paid"] {
+            assert!(
+                db.assist("p", 1, task(route, "next"))
+                    .unwrap()
+                    .get("cooldown")
+                    .is_none()
+            );
+        }
+        assert_eq!(
+            simulate(&db, "paid", "separate", answer(Some(7))).unwrap()["saved"],
+            true
+        );
+    }
+
+    #[test]
+    fn cooldown_paid_429_preserves_unresolved_cost_and_does_not_pause_free() {
+        let (_temp, db) = setup();
+        let response = simulate(
+            &db,
+            "paid",
+            "unpriced",
+            json!({"status":"http_429","ok":false}),
+        )
+        .unwrap();
+        assert!(response["unresolved"].is_string());
+        assert!(response.get("cooldown").is_none());
+        assert!(simulate(&db, "paid", "again", answer(Some(5))).is_err());
+        assert_eq!(
+            simulate(&db, "free", "still open", unsent("missing_key")).unwrap()["status"],
+            "missing_key"
+        );
+    }
+
+    #[test]
+    fn cooldown_does_not_turn_a_request_rejection_into_a_timer() {
+        let (_temp, db) = setup();
+        let r = simulate(
+            &db,
+            "free",
+            "too big",
+            json!({
+                "status":"http_429","ok":false,"retryable":false
+            }),
+        )
+        .unwrap();
+        assert_eq!(r["retryable"], false);
+        assert!(r.get("cooldown").is_none());
+        let r = simulate(
+            &db,
+            "free",
+            "smaller",
+            json!({"ok":false,"status":"http_429"}),
+        )
+        .unwrap();
+        assert_eq!(r["cooldown"]["source"], "backoff");
+        assert_eq!(r["cooldown"]["scope"], "model");
     }
 
     #[test]

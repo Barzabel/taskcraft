@@ -109,8 +109,31 @@ window.TaskCraftAdvice = function ({$, h, postJson, projectFocus, fmtDateTime}) 
         const packet = await request({...item, action:'prepare'});
         if (!active() || JSON.stringify(stamp()) !== JSON.stringify(item)) return;
         const text = h('pre', {class:'advice-preview', text:packet.text, tabindex:0});
-        const copy = h('button', {class:'btn btn-quiet', type:'button', text:'Скопировать запрос'});
-        const back = h('button', {class:'link-action', type:'button', text:'Изменить вопрос'});
+        const notice = h('p',{class:'advice-hint','aria-live':'polite'});
+        const copy = h('button', {class:'btn btn-quiet', type:'button'});
+        const back = h('button', {class:'link-action', type:'button'});
+        let paused = false;
+        function deadline(iso) {
+          const until = new Date(Math.ceil(Date.parse(iso) / 1000) * 1000);
+          return fmtDateTime(until) + ':' + String(until.getSeconds()).padStart(2,'0');
+        }
+        function availability(wait) {
+          paused = !!wait;
+          copy.textContent = paused ? 'Проверить паузу' : 'Скопировать запрос';
+          back.textContent = paused ? 'Изменить выбор' : 'Изменить вопрос';
+          if (paused) {
+            const time = deadline(wait.retry_at);
+            notice.textContent = wait.scope === 'free' ?
+              'Все бесплатные модели на паузе до ' + time + '.' :
+              'Эта модель на паузе до ' + time + '. ' + (wait.free_retry_at ?
+                'Общая пауза до ' + deadline(wait.free_retry_at) + '.' : 'Можно выбрать другую.');
+          } else {
+            notice.textContent = packet.manual ?
+              'Вставьте текст вручную в отдельный сеанс Qwen Code по подписке.' :
+              'Проверьте получателя и текст. Вызов модели выполняется отдельно.';
+          }
+        }
+        availability(packet.cooldown);
         back.onclick = form;
         const reply = h('textarea', {class:'input', rows:4, id:'advice-reply', maxlength:7600,
           placeholder:'{"verdict":"unknown","evidence":"…","check":"…"}', required:true});
@@ -121,6 +144,12 @@ window.TaskCraftAdvice = function ({$, h, postJson, projectFocus, fmtDateTime}) 
             const fresh = await request({...item, action:'prepare'});
             if (!active() || !copy.isConnected) return;
             if (fresh.packet !== packet.packet) {message.textContent = 'Снимок устарел. Подготовьте новый запрос.'; return;}
+            if (paused || fresh.cooldown) {
+              availability(fresh.cooldown);
+              message.textContent = paused ? 'Пауза действует. Запрос не скопирован.' :
+                'Пауза закончилась. Можно скопировать запрос.';
+              return;
+            }
             try {
               await navigator.clipboard.writeText(packet.text);
               if (active()) message.textContent = 'Скопировано. Откройте отдельный сеанс без истории обсуждения.';
@@ -130,9 +159,7 @@ window.TaskCraftAdvice = function ({$, h, postJson, projectFocus, fmtDateTime}) 
           } catch (e) {failed(e);}
           finally {if (active()) busy = button.disabled = false;}
         };
-        body.replaceChildren(h('strong',{text:packet.model}),h('p',{class:'advice-hint',text:packet.manual ?
-          'Вставьте текст вручную в отдельный сеанс Qwen Code по подписке.' :
-          'Проверьте получателя и текст. Вызов модели выполняется отдельно.'}), text,
+        body.replaceChildren(h('strong',{text:packet.model}), notice, text,
           h('div',{class:'advice-buttons'}, copy,back), h('label',{},'Ответ модели в формате JSON',reply));
         body.scrollTop = 0;
         message.textContent = 'Ответ будет сохранён локально. Статус и приёмка останутся прежними.';

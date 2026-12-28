@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use std::fs;
 use std::path::Path;
 
+mod cooldown;
 mod send;
 
 pub(crate) const DEFAULT_FREE: &str = "nvidia/nemotron-3.5-super-vl:free";
@@ -235,7 +236,12 @@ impl Store {
         actual: Option<&str>,
     ) -> Result<Value> {
         if req.action == "prepare" && req.reply.is_none() && req.packet.is_none() {
-            return prepare(self, project, id, &req);
+            let mut packet = prepare(self, project, id, &req)?;
+            // Timing is local metadata, never part of the confirmed text or its hash.
+            if let Some(wait) = cooldown::current(self, &packet)? {
+                packet["cooldown"] = wait;
+            }
+            return Ok(packet);
         }
         let folder = self
             .local_dir(project)?
