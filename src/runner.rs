@@ -1099,15 +1099,22 @@ impl Run<'_> {
     }
 }
 
+#[derive(Default)]
+struct Admission {
+    journal: Option<Journal>,
+    charge: Option<crate::store::accounts::Hold>,
+}
+
 fn run_attempt(
     run: &Run<'_>,
     session_id: &str,
     task: &Receipt,
     model: &ResolvedModel,
     attempt_index: usize,
-    journal: &mut Option<Journal>,
+    admission: &mut Admission,
     authority_lost: &AtomicBool,
 ) -> anyhow::Result<AttemptOutcome> {
+    let journal = &mut admission.journal;
     let Run {
         store,
         data_dir,
@@ -1218,14 +1225,27 @@ fn run_attempt(
     } else {
         None
     };
-    store.reserve_call(
+    admission.charge = store.reserve_account(
+        &opts.project,
+        task.id,
+        Some(task.attempt),
+        &event_id,
+        &model.base_url,
+        opts.reserve_microusd,
+    )?;
+    if let Err(error) = store.reserve_call(
         &opts.project,
         worker.clone(),
         task.id,
         event_id.clone(),
         opts.reserve_microusd,
         slot.as_ref().map(|slot| (&slot.call, opts.ticket.as_ref())),
-    )?;
+    ) {
+        if let Some(h) = admission.charge.take() {
+            store.cancel_account(&h)?;
+        }
+        return Err(error.into());
+    }
     *journal = slot;
     if let Some(slot) = journal {
         slot.admitted();
@@ -1790,16 +1810,37 @@ fn process_task(
         let started = Instant::now();
         // Hold the OS lock through settlement AND delivery. A successful
         // provider call is not proof that the task result was saved.
-        let mut journal = None;
-        let outcome = match run_attempt(
+        let mut admission = Admission::default();
+        let result = run_attempt(
             run,
             session_id,
             task,
             model,
             index,
-            &mut journal,
+            &mut admission,
             &authority_lost,
-        ) {
+        );
+        let Admission {
+            mut journal,
+            charge,
+        } = admission;
+        if let Some(hold) = charge.as_ref()
+            && let Ok(outcome) = &result
+        {
+            match outcome {
+                AttemptOutcome::Failure { started: false, .. } => store.cancel_account(hold)?,
+                AttemptOutcome::Success { usage, .. }
+                | AttemptOutcome::ProtocolError { usage, .. }
+                | AttemptOutcome::Rejected { usage, .. }
+                | AttemptOutcome::Interrupted { usage, .. }
+                | AttemptOutcome::Failure { usage, .. } => {
+                    let cost =
+                        usage_event(index, &model.alias, usage.as_ref(), 0, false).cost_microusd;
+                    store.finish_account(hold, cost)?;
+                }
+            }
+        }
+        let outcome = match result {
             Ok(AttemptOutcome::Success { usage, .. })
                 if opts.board_run.as_ref().is_some_and(|run| run.cancelled())
                     || opts
@@ -2469,6 +2510,7 @@ fn run_inner(
     if opts.dry_run {
         return print_dry_run(&opts, &plan, data_dir);
     }
+    store.check_payment_routes(&plan, opts.reserve_microusd)?;
     opts.client.check_sandbox(&opts.workdir)?;
     // Do not assume that a new launch uses the same flags as the lost one.
     // Check even before registering, replacing an attempt or looking for keys.

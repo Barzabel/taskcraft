@@ -189,6 +189,13 @@ enum BudgetCmd {
 
 #[derive(Subcommand)]
 enum AgentCmd {
+    /// Show local spending across data roots or reconcile a pending receipt.
+    Accounts {
+        #[arg(long, requires = "cost_microusd")]
+        settle: Option<String>,
+        #[arg(long, requires = "settle")]
+        cost_microusd: Option<u64>,
+    },
     /// Prepare, save or list independent advice. Read one JSON request from stdin.
     Assist { project: String, id: u64 },
     /// Prepare a local continuation for a specific card. Never changes the task.
@@ -1629,7 +1636,8 @@ fn resolve_command_project(
             AgentCmd::Dispatch { .. }
             | AgentCmd::Station { .. }
             | AgentCmd::Brief { .. }
-            | AgentCmd::Assist { .. } => {
+            | AgentCmd::Assist { .. }
+            | AgentCmd::Accounts { .. } => {
                 return resolve_catalog_root(data_dir, data_dir_explicit, cwd);
             }
             AgentCmd::Team { project, .. }
@@ -2920,6 +2928,17 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
                 )? {
                     print_agent(&agent);
                 }
+            }
+            AgentCmd::Accounts {
+                settle,
+                cost_microusd,
+            } => {
+                let view = if let Some(token) = settle {
+                    store.settle_account(&token, cost_microusd.expect("clap requires cost"))?
+                } else {
+                    store.account_status()?
+                };
+                println!("{}", serde_json::to_string_pretty(&view)?);
             }
             AgentCmd::Assist { project, id } => {
                 use std::io::Read;

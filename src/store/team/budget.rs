@@ -11,6 +11,9 @@ pub(crate) struct ProviderReceipt {
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub(crate) struct Budget {
+    // Independent advice can be requested without claiming a task.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    advice: BTreeMap<String, AdvicePrice>,
     limit_microusd: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     holds: Vec<Hold>,
@@ -178,9 +181,19 @@ struct Hold {
     max_microusd: u64,
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+struct AdvicePrice {
+    task: u64,
+    max_microusd: u64,
+    cost_microusd: Option<u64>,
+}
+
 impl Budget {
     pub(crate) fn is_empty(&self) -> bool {
-        self.limit_microusd.is_none() && self.holds.is_empty() && self.cancelled.is_empty()
+        self.limit_microusd.is_none()
+            && self.holds.is_empty()
+            && self.cancelled.is_empty()
+            && self.advice.is_empty()
     }
 
     pub(super) fn reservations(&self) -> impl Iterator<Item = (u64, bool, u64, &str)> {
@@ -290,6 +303,18 @@ impl Totals {
             totals.unknown += c.unknown;
         }
         totals.pending = pending.len();
+        for (id, price) in &data.work.budget.advice {
+            if let Some(cost) = price.cost_microusd {
+                totals.known = totals.known.saturating_add(cost);
+                totals.priced += 1;
+            } else {
+                totals.reserved = totals.reserved.saturating_add(price.max_microusd);
+                totals.pending += 1;
+                if details {
+                    totals.unresolved.push(json!({"id":price.task,"event_id":id,"state":"advice_pending","max_microusd":price.max_microusd}));
+                }
+            }
+        }
         if details {
             for (call, max) in pending {
                 totals.unresolved.push(json!({
@@ -396,6 +421,107 @@ pub(super) fn settle(
 }
 
 impl Store {
+    pub(crate) fn reserve_advice(
+        &self,
+        project: &str,
+        task: u64,
+        id: &str,
+        max: u64,
+    ) -> Result<()> {
+        let dir = self.project_dir(project)?;
+        let _lock = acquire_lock(&dir)?;
+        let mut data = self.load_tasks(&dir, project)?;
+        if !data
+            .tasks
+            .iter()
+            .any(|t| t.id == task && t.status != Status::Deleted)
+            || data.work.budget.advice.contains_key(id)
+            || data.work.budget.advice.len() >= 16384
+        {
+            return Err(conflict("invalid or duplicate advice reservation"));
+        }
+        check_ceiling(&data, Some(max))?;
+        data.work.budget.advice.insert(
+            id.into(),
+            AdvicePrice {
+                task,
+                max_microusd: max,
+                cost_microusd: None,
+            },
+        );
+        project_work::save(&dir, &mut data)?;
+        Ok(())
+    }
+
+    pub(crate) fn advice_price(&self, project: &str, id: &str, cost: u64) -> Result<()> {
+        let dir = self.project_dir(project)?;
+        let _lock = acquire_lock(&dir)?;
+        let mut data = self.load_tasks(&dir, project)?;
+        let Some(row) = data.work.budget.advice.get_mut(id) else {
+            if cost == 0 {
+                return Ok(());
+            }
+            return Err(conflict("missing advice reservation"));
+        };
+        if cost > stats::MAX_USAGE || row.cost_microusd.is_some_and(|n| n != cost) {
+            return Err(conflict("conflicting receipt"));
+        }
+        if row.cost_microusd.is_none() {
+            row.cost_microusd = Some(cost);
+            project_work::save(&dir, &mut data)?;
+        }
+        Ok(())
+    }
+
+    // The operator may have settled this event in the project already.
+    // Accept zero without a project record only in the crash window before
+    // reserve_call, or after a confirmed cancellation.
+    pub(crate) fn settle_runner_price(
+        &self,
+        project: &str,
+        id: u64,
+        attempt: u64,
+        event_id: &str,
+        cost_microusd: u64,
+    ) -> Result<()> {
+        if cost_microusd == 0 {
+            let dir = self.project_dir(project)?;
+            let _lock = acquire_lock(&dir)?;
+            let data = self.load_tasks(&dir, project)?;
+            let a = data
+                .work
+                .assignments
+                .get(&id)
+                .and_then(|h| h.iter().find(|a| a.number == attempt))
+                .ok_or_else(|| conflict("budget attempt not found"))?;
+            let call = Call {
+                id,
+                attempt,
+                verified: false,
+                event_id: event_id.into(),
+            };
+            if a.runner_call.is_none()
+                && !data.work.budget.pending(&call)
+                && !a.usage.iter().any(|u| u.event_id == event_id)
+            {
+                return Ok(());
+            }
+        }
+        self.reconcile_budget(
+            project,
+            id,
+            attempt,
+            false,
+            event_id,
+            Some(ProviderReceipt {
+                cost_microusd,
+                tokens: None,
+                requests: None,
+            }),
+        )?;
+        Ok(())
+    }
+
     pub fn team_budget(&self, project: &str) -> Result<Value> {
         let data = self.load_tasks(&self.project_dir(project)?, project)?;
         Ok(report(&data, true))
@@ -739,6 +865,20 @@ mod tests {
             cost_microusd,
             tokens: Some((input, output)),
         })
+    }
+
+    #[test]
+    fn account_advice_hold_and_settlement_are_idempotent() {
+        let (_root, s) = setup(Some(50));
+        s.reserve_advice("p", 1, "a", 40).unwrap();
+        assert!(s.reserve_advice("p", 2, "b", 11).is_err());
+        assert_eq!(s.team_budget("p").unwrap()["reserved_microusd"], 40);
+        s.advice_price("p", "a", 21).unwrap();
+        s.advice_price("p", "a", 21).unwrap();
+        assert!(s.advice_price("p", "a", 22).is_err());
+        assert_eq!(s.team_budget("p").unwrap()["known_microusd"], 21);
+        assert_eq!(s.team_budget("p").unwrap()["remaining_microusd"], 29);
+        s.reserve_advice("p", 2, "b", 29).unwrap();
     }
 
     #[test]
