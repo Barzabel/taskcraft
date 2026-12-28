@@ -189,6 +189,14 @@ enum BudgetCmd {
 
 #[derive(Subcommand)]
 enum AgentCmd {
+    /// Prepare a local continuation for a specific card. Never changes the task.
+    Brief {
+        project: String,
+        id: u64,
+        /// Refuse a stale task, attempt or checkout.
+        #[arg(long)]
+        expect: Option<String>,
+    },
     /// Inspect host capacity and the shared queue. Pause only prevents new launches.
     Station {
         #[arg(long, conflicts_with = "resume")]
@@ -1616,7 +1624,7 @@ fn resolve_command_project(
             },
         },
         Command::Agent { cmd } => match cmd {
-            AgentCmd::Dispatch { .. } | AgentCmd::Station { .. } => {
+            AgentCmd::Dispatch { .. } | AgentCmd::Station { .. } | AgentCmd::Brief { .. } => {
                 return resolve_catalog_root(data_dir, data_dir_explicit, cwd);
             }
             AgentCmd::Team { project, .. }
@@ -2907,6 +2915,14 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
                 )? {
                     print_agent(&agent);
                 }
+            }
+            AgentCmd::Brief {
+                project,
+                id,
+                expect,
+            } => {
+                let packet = store.brief(&project, id, expect.as_deref())?;
+                println!("{}", serde_json::to_string_pretty(&packet)?);
             }
             AgentCmd::Station {
                 pause,

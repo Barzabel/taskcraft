@@ -43,6 +43,8 @@ pub struct Build {
     pub artifacts: Vec<Artifact>,
 }
 
+mod checkpoint;
+
 fn error(message: &str) -> StoreError {
     StoreError::Workflow(message.to_owned())
 }

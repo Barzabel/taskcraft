@@ -29,6 +29,8 @@ pub struct ProjectSummary {
     pub open_count: usize,
     pub blocked_count: usize,
     pub inbox_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    focus: Option<focus::Focus>,
     pub latest_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tasks: Option<Vec<TaskRow>>,
@@ -316,6 +318,10 @@ impl Store {
     }
 
     pub fn workspace_overview(&self, with_tasks: bool) -> Result<Overview> {
+        self.workspace_catalog(with_tasks, false)
+    }
+
+    pub(crate) fn workspace_catalog(&self, with_tasks: bool, with_focus: bool) -> Result<Overview> {
         // A bad preference must not hide independent project files. Only this
         // read model degrades. Writes and implicit selection still fail closed.
         let (primary, settings_error) = match self.settings_bytes() {
@@ -349,6 +355,7 @@ impl Store {
                     task_count: 0,
                     blocked_count: 0,
                     inbox_count: 0,
+                    focus: None,
                     latest_at: None,
                     tasks: with_tasks.then(Vec::new),
                 };
@@ -358,6 +365,9 @@ impl Store {
                 {
                     summary.unavailable = false;
                     summary.inbox_count = data.work.inbox_count(&data.tasks);
+                    if with_focus {
+                        summary.focus = focus::next(&data);
+                    }
                     let mut sites = std::collections::HashMap::new();
                     for task in data.tasks {
                         if task.status == Status::Deleted {

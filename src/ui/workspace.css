@@ -122,6 +122,27 @@ button.btn { font-size: 13px; font-weight: 500; min-height: 34px; }
 .change-primary { justify-self: end; }
 .project-history summary { cursor: pointer; margin: 16px 0 0; padding: 12px; font-weight: 500; }
 .project-history .rail-count { padding-left: 8px; }
+#station-panel { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center;
+  gap:8px 16px; padding:12px 0 16px; margin-bottom:12px; border-bottom:1px solid var(--border); }
+#station-panel[hidden] { display:none; }
+#station-panel > div { min-width:0; overflow-wrap:anywhere; }
+#station-stats, #station-jobs { margin:4px 0 0; color:var(--text-2); font-size:13px; }
+#station-jobs { padding-left:18px; max-height:120px; overflow:auto; }
+#continue-title { overflow-wrap:anywhere; min-width:0; }
+.project-line:has(.focus-line) { row-gap:4px; }
+.focus-line { display:flex; align-items:center; gap:12px; min-width:0; grid-column:1/-1; }
+.project-next { display:flex; gap:10px; align-items:baseline; min-width:0; text-align:left; padding:5px 0; }
+.next-label { color:var(--text-2); font-weight:500; font-size:12px; flex:none; }
+.project-next[data-kind=decision] .next-label { color:var(--accent); }
+.project-next:is([data-kind=blocked],[data-kind=dependency]) .next-label { color:var(--err); }
+.next-subject { overflow:hidden; white-space:nowrap; text-overflow:ellipsis; font-size:13px; }
+.project-next:hover .next-subject { color:var(--accent); text-decoration:underline; }
+.continue-task { flex:none; margin-left:auto; padding:6px 0; }
+@media (max-width:620px) {
+  .project-next { flex-direction:column; gap:2px; }
+  .next-subject { max-width:100%; }
+  .focus-line { margin-top:4px; }
+}
 
 /* Compact project header. Empty queues never displace a real task. */
 .attention.is-quiet { display: none; }

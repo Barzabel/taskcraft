@@ -264,7 +264,7 @@ impl Permit {
     }
 }
 impl Store {
-    fn station_scope(&self) -> String {
+    pub(super) fn station_scope(&self) -> String {
         let path = self
             .root
             .canonicalize()

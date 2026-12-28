@@ -266,6 +266,7 @@ fn json_response(status: u16, body: &[u8]) -> Vec<u8> {
         409 => "Conflict",
         413 => "Content Too Large",
         415 => "Unsupported Media Type",
+        503 => "Service Unavailable",
         _ => "Internal Server Error",
     };
     let mut head = format!(
@@ -438,6 +439,8 @@ struct ProjectEditPayload {
 }
 
 enum WriteRoute<'a> {
+    Station,
+    Brief,
     // Read-only POST for five separately focused, potentially long Unicode queries.
     Context,
     Processes,
@@ -465,6 +468,12 @@ enum WriteRoute<'a> {
 
 /// Human write routes (§11, §5.3, #2); anything else is not a write route.
 fn write_route_for(path: &str) -> Option<WriteRoute<'_>> {
+    if path == "/api/station" {
+        return Some(WriteRoute::Station);
+    }
+    if path == "/api/brief" {
+        return Some(WriteRoute::Brief);
+    }
     if path == "/api/context" {
         return Some(WriteRoute::Context);
     }
@@ -1051,6 +1060,33 @@ fn handle_manager(req: &Request, store: &Store, board: Option<&Board>, id: &str)
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StationRequest {
+    paused: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BriefRequest {
+    project: String,
+    id: u64,
+    expect: Option<String>,
+}
+
+fn station_response(store: &Store, paused: Option<bool>) -> Vec<u8> {
+    let status = std::env::current_dir()
+        .map_err(anyhow::Error::from)
+        .and_then(|path| store.station_status(&path, paused));
+    match status {
+        Ok(v) => process_json(Ok(v)),
+        Err(_) => json_response(
+            503,
+            &error_body("Очередь недоступна. Проверьте station.json и права на локальный каталог."),
+        ),
+    }
+}
+
 fn route_with_manager(req: &Request, store: &Store, manager: Option<&Board>) -> Vec<u8> {
     if req.method == "POST"
         && let Some(wr) = write_route_for(&req.path)
@@ -1060,6 +1096,14 @@ fn route_with_manager(req: &Request, store: &Store, manager: Option<&Board>) -> 
             return denied;
         }
         return match wr {
+            WriteRoute::Station => match serde_json::from_slice::<StationRequest>(&req.body) {
+                Ok(s) => station_response(store, Some(s.paused)),
+                Err(_) => json_response(400, &error_body("Укажите состояние паузы.")),
+            },
+            WriteRoute::Brief => match serde_json::from_slice::<BriefRequest>(&req.body) {
+                Ok(q) => process_json(store.brief(&q.project, q.id, q.expect.as_deref())),
+                Err(_) => json_response(400, &error_body("Укажите проект и задачу.")),
+            },
             WriteRoute::Context => match serde_json::from_slice(&req.body) {
                 Ok(query) => {
                     process_json(store.collect_context(query).map(|v| serde_json::json!(v)))
@@ -1240,6 +1284,9 @@ fn route_with_manager(req: &Request, store: &Store, manager: Option<&Board>) -> 
     if req.path == "/workspace.js" {
         return js_response(include_bytes!("ui/workspace.js"));
     }
+    if req.path == "/focus.js" {
+        return js_response(include_bytes!("ui/focus.js"));
+    }
     if req.path == "/personal.js" {
         return js_response(include_bytes!("ui/personal.js"));
     }
@@ -1270,9 +1317,11 @@ fn route_with_manager(req: &Request, store: &Store, manager: Option<&Board>) -> 
     match req.path.as_str() {
         "/" | "/index.html" => html_response(INDEX_HTML.as_bytes(), manager.is_some()),
         "/favicon.ico" => no_content_response(),
+        "/api/station" => station_response(store, None),
         "/api/workspace" => {
             let with_tasks = query_param(&req.query, "tasks").as_deref() == Some("1");
-            match store.workspace_overview(with_tasks) {
+            let with_focus = query_param(&req.query, "focus").as_deref() == Some("1");
+            match store.workspace_catalog(with_tasks, with_focus) {
                 Ok(v) => json_response(200, &serde_json::to_vec(&v).expect("serialize workspace")),
                 Err(e) => json_response(error_status(&e), &error_body(&e.to_string())),
             }

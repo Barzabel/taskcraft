@@ -678,6 +678,15 @@ textarea.input.comment-input { min-height: 72px; }
     </header>
     <section id="workspace-view" aria-label="Обзор работы" hidden>
       <div id="primary-strip" hidden></div>
+      <section id="station-panel" hidden aria-label="Общая очередь запусков на компьютере">
+        <div>
+          <strong id="station-title">Проверяю очередь…</strong>
+          <p id="station-stats"></p>
+          <ul id="station-jobs" hidden></ul>
+        </div>
+        <button type="button" class="btn btn-quiet" id="station-toggle" disabled
+          title="Действует на новые запуски всех проектов этого компьютера. Активная работа продолжится.">Пауза</button>
+      </section>
       <div class="ws-tools">
         <div class="choice" id="workspace-scope" role="group" aria-label="Показать задачи">
           <button type="button" data-scope="open" aria-pressed="true">Открытые</button>
@@ -1096,6 +1105,18 @@ textarea.input.comment-input { min-height: 72px; }
     <div class="form-footer"><button type="submit" class="btn btn-primary" id="primary-save">Сохранить</button><button type="button" class="btn btn-quiet" id="primary-cancel">Отмена</button></div>
   </form>
 </dialog>
+<dialog class="brief" id="continue-dialog" aria-labelledby="continue-title">
+  <header class="brief-head">
+    <h2 id="continue-title">Продолжение для Codex</h2>
+    <button class="btn btn-quiet" type="button" id="continue-close">Закрыть</button>
+  </header>
+  <div class="brief-text" id="continue-body" tabindex="0"></div>
+  <footer class="brief-foot">
+    <span id="continue-note" role="status"></span>
+    <button type="button" class="btn btn-primary" id="continue-copy" disabled>Скопировать</button>
+  </footer>
+</dialog>
+<script src="/focus.js"></script>
 <script src="/workspace.js"></script>
 <script src="/personal.js"></script>
 <script src="/jira.js"></script>
@@ -2027,7 +2048,9 @@ textarea.input.comment-input { min-height: 72px; }
     const includeTasks = state.view === 'workspace' || (reselect && (!params.has('project') || params.get('view') === 'workspace'));
     let body;
     try {
-      body = await getJson('/api/workspace' + (includeTasks ? '?tasks=1' : ''));
+      const focus = state.view === 'projects' || (reselect && params.get('view') === 'projects');
+      const fields = [includeTasks ? 'tasks=1' : '', focus ? 'focus=1' : ''].filter(Boolean).join('&');
+      body = await getJson('/api/workspace' + (fields ? '?' + fields : ''));
     } catch (e) {
       if (sequence !== projectsRequestSequence) return;
       state.catalogError = true;
@@ -3896,7 +3919,9 @@ textarea.input.comment-input { min-height: 72px; }
     }
   });
   const personal = window.TaskCraftPersonal({ $, h, state, postJson, refreshTasks, schedule, selectStage, waitingFor, openDrawer });
+  const projectFocus = window.TaskCraftFocus({ $, h, state, getJson, postJson });
   const workspace = window.TaskCraftWorkspace({
+    projectFocus,
     $, h, state, statusLabel, statusDot, priorityInfo, fmtDateTime, postJson, openDrawer,
     renderState, loadProjects, chooseProject, openProjectCreate, openForm, updateAddress,
     showView(view) {

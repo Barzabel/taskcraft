@@ -1,6 +1,7 @@
 'use strict';
 // The workspace is a view over the individual projects. A task key always includes its project.
 window.TaskCraftWorkspace = function ({
+  projectFocus,
   $, h, state, statusLabel, statusDot, priorityInfo, fmtDateTime, postJson, openDrawer,
   renderState, loadProjects, showView, selectTask, chooseProject, focusProject, openProjectCreate, updateAddress,
 }) {
@@ -196,7 +197,7 @@ window.TaskCraftWorkspace = function ({
       h('span', { class: 'project-count' }, meta,
         p.inbox_count ? span('Ждут решения ' + p.inbox_count, 'inbox-note') : null,
         p.blocked_count ? span('Заблокировано ' + p.blocked_count, 'blocked-note') : null),
-      track, h('time', { title: fmtDateTime(stamp), text: shortDate(stamp) }), set);
+      track, h('time', { title: fmtDateTime(stamp), text: shortDate(stamp) }), set, projectFocus.line(p, selectTask));
   }
   function showProjects(list, info) {
     const q = clean($('workspace-filter').value);
@@ -206,6 +207,7 @@ window.TaskCraftWorkspace = function ({
     info.textContent = q ? 'Найдено проектов ' + filtered.length : 'С открытыми задачами ' + filtered.filter(p => p.open_count).length + ' из ' + list.length;
     // The chosen board may have disappeared while the catalog was open.
     if (!q && old.length && !active.some(p => !p.unavailable)) return filtered.map(projectLine);
+    active.sort((a,b) => projectFocus.order(a) - projectFocus.order(b));
     const nodes = active.map(projectLine);
     if (old.length) {
       const details = h('details', { class: 'project-history', open: showHistory || !!q },
@@ -445,6 +447,7 @@ window.TaskCraftWorkspace = function ({
     $('inbox-nav').setAttribute('aria-label', inboxCount ? 'Входящие, ожидают решения ' + inboxCount : 'Входящие');
     $('inbox-nav').classList.toggle('has-actions', inboxCount > 0);
     $('selector-btn').classList.toggle('is-primary', selected()?.name === state.project);
+    projectFocus.refresh();
     if (all) draw();
     boardLayout();
   }
