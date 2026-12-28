@@ -199,6 +199,10 @@ impl Config {
 }
 
 impl Profile {
+    pub(crate) fn finishes_task(&self) -> bool {
+        self.handoff_to.is_none() && self.verify_output.is_none()
+    }
+
     pub(crate) fn check_client(&self) -> anyhow::Result<()> {
         let plan = ModelConfig::load(&self.model_config)?.plan(&self.role)?;
         check_credentials(&plan)?;

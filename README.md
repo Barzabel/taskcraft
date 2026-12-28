@@ -642,7 +642,7 @@ Config path: `--model-config <path>` (global flag), then env `TASKCRAFT_MODELS`,
 
 ### Dispatch from a manager
 
-For a [confirmed run from the board](docs/board-manager.md), provide a trusted local policy with `ui --manager-config /path/to/board.json`. Open the configured parent, choose **Запустить менеджера** and check the roles and client access before confirming. The board runs the approved workers one at a time, then asks a read-only Codex manager for a summary. Human acceptance stays separate. Without this option the board has no manager launch controls.
+For a [confirmed run from the board](docs/board-manager.md), provide a trusted local policy with `ui --manager-config /path/to/board.json`. Open the configured parent, choose **Запустить менеджера** and check the roles and client access before confirming. Only ready steps run by default. To include a dependent step, check it under **После выполнения**. It starts only after all approved inputs have been delivered and rechecked. The board runs the approved workers one at a time, then asks a read-only Codex manager for a summary. Human acceptance stays separate. Without this option the board has no manager launch controls.
 
 To [start a manager from the CLI](docs/agent-dispatch.md#запустить-менеджера-или-исполнителя-из-taskcraft), prepare a `coordination` parent and eligible direct children. Set `parent` in the operator profile, start the dispatch worker, then use `agent run` with `--role manager`, the matching `--agent-id`, `--task` and `--dispatch-config`. Ordinary dispatch takes unclaimed `pending` work. Cards with an active verification workflow follow `task workflow`.
 

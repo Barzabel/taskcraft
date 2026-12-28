@@ -80,15 +80,22 @@ def prepare(exe, root):
         admin.call_tool("task_create", dict(P, subject="Проверить тег <img> в письме", parent=1))
         admin.call_tool("task_create", dict(P, subject="Вне допуска", parent=1, work_type="development"))
 
+    return prepare_profiles(root, range(2, 10))
+
+
+def prepare_profiles(root, ids, *, design=False):
     dispatch = setup(root, [])
     original = json.loads(dispatch.read_bytes())["profiles"]["codex-app-server"]
     profiles = {}
-    for key, role in (("analysis", "analyst"), ("dev", "developer"), ("qa", "tester")):
+    roles = {"analysis": "analyst", "dev": "developer", "qa": "tester"}
+    if design:
+        roles["design"] = "designer"
+    for key, role in roles.items():
         (root / key).mkdir()
         (root / key / "mode").write_text("ok")
         profiles[key] = dict(original, role=role, workdir=key)
     dispatch.write_text(json.dumps(dict(version=1, project=PROJECT, parent=1, manager="boss",
-                                       tasks=list(range(2, 10)), profiles=profiles)))
+                                       tasks=list(ids), profiles=profiles)))
     (root / "mode").write_text("ok")
     config = root / "board.json"
     config.write_text(json.dumps(dict(version=1, dispatch_config=dispatch.name, model_config="models.json",
@@ -201,17 +208,23 @@ def verify_outcome(exe, root, port, mode, location="analysis"):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--exe", type=Path, default=Path(DEFAULT_EXE))
-    parser.add_argument("--board", action="store_true")
+    boards = parser.add_mutually_exclusive_group()
+    boards.add_argument("--board", action="store_true")
+    boards.add_argument("--chain-board", action="store_true")
     args = parser.parse_args()
     exe = args.exe.resolve(strict=True)
     with workspace() as root:
         config = prepare(exe, root)
         with local_board(exe, root, manager_config=config) as port:
-            if args.board:
-                # The second confirmed run only has QA. Keep it open for Stop.
-                (root / "mode").write_text("board-demo")
-                (root / "qa" / "mode").write_text("hang")
-                print(f"http://127.0.0.1:{port}/?probe=board-manager", flush=True)
+            if args.board or args.chain_board:
+                if args.board:
+                    # The second confirmed run only has QA. Keep it open for Stop.
+                    (root / "mode").write_text("board-demo")
+                    (root / "qa" / "mode").write_text("hang")
+                else:
+                    (root / "mode").write_text("chain-demo")
+                name = "board-manager" if args.board else "manager-chain"
+                print(f"http://127.0.0.1:{port}/?probe={name}", flush=True)
                 input("Press Enter after running the browser probe. ")
                 return
             verify_api(exe, root, port)

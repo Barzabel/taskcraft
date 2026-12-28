@@ -1471,6 +1471,17 @@ fn eligible_without_role(
     require_owner: bool,
     now_ts: &str,
 ) -> bool {
+    eligible_except_role_and_dependencies(data, task, agent, require_owner, now_ts)
+        && blockers_done(&data.tasks, task)
+}
+
+fn eligible_except_role_and_dependencies(
+    data: &TasksFile,
+    task: &Task,
+    agent: &str,
+    require_owner: bool,
+    now_ts: &str,
+) -> bool {
     let claim_free = match &task.claimed_by {
         None => true,
         Some(_) => lease_expired(task, now_ts),
@@ -1480,7 +1491,6 @@ fn eligible_without_role(
         && !team::has_runner_call(data, task.id)
         && (task.status == Status::Pending
             || (task.status == Status::InProgress && task.claimed_by.is_some()))
-        && blockers_done(&data.tasks, task)
         && (!require_owner || task.owner.is_none() || task.owner.as_deref() == Some(agent))
 }
 

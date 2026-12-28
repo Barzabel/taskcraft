@@ -76,7 +76,7 @@ fn board_setup() -> (tempfile::TempDir, Store, Config) {
 #[test]
 fn board_manager_routes_only_eligible_direct_children() {
     let (dir, store, mut config) = board_setup();
-    let plan = store.board_plan(&config, None).unwrap();
+    let plan = store.board_plan(&config, None, &BTreeMap::new()).unwrap();
     assert!(plan.ready());
     assert_eq!(
         plan.steps.iter().map(|r| r.id).collect::<Vec<_>>(),
@@ -86,13 +86,18 @@ fn board_manager_routes_only_eligible_direct_children() {
     assert!(plan.steps[1].reason.unwrap().contains("зависимости"));
     assert!(plan.steps[2].reason.unwrap().contains("профиля"));
     config.tasks = vec![3];
-    assert!(!store.board_plan(&config, None).unwrap().ready());
+    assert!(
+        !store
+            .board_plan(&config, None, &BTreeMap::new())
+            .unwrap()
+            .ready()
+    );
     let path = dir.path().join("dispatch.json");
     let mut policy: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     policy["profiles"]["another"] = policy["profiles"]["dev"].clone();
     fs::write(&path, policy.to_string()).unwrap();
     let config = Config::load(&path).unwrap();
-    let ambiguous = store.board_plan(&config, None).unwrap();
+    let ambiguous = store.board_plan(&config, None, &BTreeMap::new()).unwrap();
     assert!(!ambiguous.ready());
     assert!(ambiguous.steps[0].reason.unwrap().contains("несколько"));
     let project = store.project_dir("p").unwrap();
@@ -102,22 +107,37 @@ fn board_manager_routes_only_eligible_direct_children() {
         data.tasks[1].owner = Some("dev".into());
         project_work::save(&project, &mut data).unwrap();
     }
-    let owned = store.board_plan(&config, None).unwrap();
+    let owned = store.board_plan(&config, None, &BTreeMap::new()).unwrap();
     assert!(owned.ready());
     assert_eq!(owned.steps[0].profile.as_deref(), Some("dev"));
     assert_ne!(owned, plan);
     store.set_team_budget("p", Some(9)).unwrap();
-    assert!(!store.board_plan(&config, Some(1)).unwrap().ready());
+    assert!(
+        !store
+            .board_plan(&config, Some(1), &BTreeMap::new())
+            .unwrap()
+            .ready()
+    );
     store.set_team_budget("p", Some(11)).unwrap();
-    assert!(!store.board_plan(&config, None).unwrap().ready());
-    assert!(store.board_plan(&config, Some(1)).unwrap().ready());
+    assert!(
+        !store
+            .board_plan(&config, None, &BTreeMap::new())
+            .unwrap()
+            .ready()
+    );
+    assert!(
+        store
+            .board_plan(&config, Some(1), &BTreeMap::new())
+            .unwrap()
+            .ready()
+    );
 }
 
 #[test]
 fn board_manager_rechecks_both_generations_and_never_uses_an_unapproved_ticket() {
     for changed in [None, Some(0), Some(1)] {
         let (_dir, store, config) = board_setup();
-        let plan = store.board_plan(&config, None).unwrap();
+        let plan = store.board_plan(&config, None, &BTreeMap::new()).unwrap();
         let reg = store
             .agent_register(
                 "p",
@@ -149,10 +169,10 @@ fn board_manager_rechecks_both_generations_and_never_uses_an_unapproved_ticket()
         }
         receipt.unwrap().unwrap();
         let manager = store.bind_dispatch(config, None).unwrap();
-        let start = || store.start_board_job(&manager, &plan, &plan.steps[0], "abc");
+        let start = || store.start_board_job(&manager, &plan, &plan.steps[0], "abc", None);
         assert!(
             store
-                .start_board_job(&manager, &plan, &plan.steps[1], "abc")
+                .start_board_job(&manager, &plan, &plan.steps[1], "abc", None)
                 .is_err()
         );
         if changed == Some(1) {
@@ -169,6 +189,241 @@ fn board_manager_rechecks_both_generations_and_never_uses_an_unapproved_ticket()
             );
             assert!(start().is_err());
             assert!(pickup(&store, &job).unwrap().is_some());
+        }
+    }
+}
+
+#[test]
+fn board_manager_requires_explicit_roles_and_a_closed_selection() {
+    let (_dir, s, mut config) = board_setup();
+    s.task_create_with_parent(
+        "p",
+        "general",
+        "",
+        Some("pending"),
+        None,
+        None,
+        Some(vec![4]),
+        Some("general"),
+        Some(1),
+    )
+    .unwrap();
+    config.tasks.push(6);
+    let default = s.board_plan(&config, None, &BTreeMap::new()).unwrap();
+    assert!(default.steps[3].profile.is_none());
+    assert_eq!(
+        json!(default.steps[3])["role_options"],
+        json!(["development"])
+    );
+    for (id, kind) in [
+        (2, WorkType::Development),
+        (6, WorkType::Testing),
+        (3, WorkType::Development),
+    ] {
+        assert!(
+            s.board_plan(&config, None, &BTreeMap::from([(id, kind)]))
+                .is_err()
+        );
+    }
+    let mut plan = s
+        .board_plan(&config, None, &BTreeMap::from([(6, WorkType::Development)]))
+        .unwrap();
+    assert_eq!(plan.order, [0, 1, 3]);
+    for ids in [&[6][..], &[2], &[4, 4], &[4, 5], &[3]] {
+        assert!(!plan.select(ids));
+    }
+    assert!(plan.select(&[6, 4]));
+    assert!(plan.same_selection(&[4, 6]));
+    assert!(!plan.same_selection(&[4, 4]));
+    assert!(!plan.same_selection(&[6]));
+    assert_eq!(
+        s.task_get("p", 6).unwrap().task.work_type,
+        WorkType::General
+    );
+    assert!(s.jobs("p").unwrap().is_empty());
+}
+
+fn board_chain() -> (tempfile::TempDir, Store, Manager, BoardPlan) {
+    let (dir, s, mut config) = board_setup();
+    s.set_team_budget("p", Some(20)).unwrap();
+    s.task_create_with_parent(
+        "p",
+        "last",
+        "",
+        Some("pending"),
+        None,
+        None,
+        Some(vec![4]),
+        Some("development"),
+        Some(1),
+    )
+    .unwrap();
+    config.tasks.push(6);
+    let mut plan = s.board_plan(&config, Some(1), &BTreeMap::new()).unwrap();
+    assert!(plan.select(&[4, 6]));
+    let reg = s
+        .agent_register(
+            "p",
+            "boss",
+            Some("session"),
+            vec!["manager".into()],
+            vec![],
+            None,
+        )
+        .unwrap();
+    s.remember_local("p", &reg).unwrap();
+    let take = serde_json::from_value(json!({"operation":"take","id":1})).unwrap();
+    s.agent_work("p", "boss", "session", take).unwrap().unwrap();
+    let manager = s.bind_dispatch(config, None).unwrap();
+    (dir, s, manager, plan)
+}
+
+fn deliver_step(s: &Store, ticket: &Ticket) {
+    let attempt = pickup(s, ticket).unwrap().unwrap().attempt;
+    let skip = HashSet::new();
+    let mut filter = plan::PickupFilter::new(&skip, None);
+    filter.ticket = Some(ticket);
+    let done = WorkAction::Finish {
+        id: ticket.task_id,
+        attempt,
+        result: "saved".into(),
+    };
+    s.work_filtered(
+        "p",
+        "dev",
+        "worker",
+        done,
+        &mut filter,
+        Capture::Delivery(None, None),
+    )
+    .unwrap()
+    .unwrap();
+    s.agent_deregister("p", "dev", "worker").unwrap();
+}
+
+fn edit_first(s: &Store, change: impl FnOnce(&mut Task)) {
+    let project = s.project_dir("p").unwrap();
+    let _lock = acquire_lock(&project).unwrap();
+    let mut data = s.load_tasks(&project, "p").unwrap();
+    change(&mut data.tasks[1]);
+    project_work::save(&project, &mut data).unwrap();
+}
+
+#[test]
+fn board_manager_accepts_only_the_recorded_delivery_from_this_run() {
+    for change in ["edited", "reopened", "deleted", "budget", "none"] {
+        let (_dir, s, m, plan) = board_chain();
+        let start = |i: usize, run: &str| s.start_board_job(&m, &plan, &plan.steps[i], run, None);
+        assert!(
+            s.start_board_job(&m, &plan, &plan.steps[0], "r", Some(Instant::now()))
+                .is_err()
+        );
+        assert!(start(1, "r").is_err());
+        let first = start(0, "r").unwrap();
+        deliver_step(&s, &first);
+        if change == "edited" {
+            edit_first(&s, |t| t.result.push('!'));
+        }
+        assert_eq!(
+            s.finish_dispatch(&first, None).unwrap()["state"],
+            "completed"
+        );
+        assert!(start(1, "other").is_err());
+        if change == "reopened" {
+            edit_first(&s, |t| t.status = Status::Pending);
+            edit_first(&s, |t| t.status = Status::Completed);
+        } else if change == "deleted" {
+            edit_first(&s, |t| t.status = Status::Deleted);
+        } else if change == "budget" {
+            s.set_team_budget("p", Some(9)).unwrap();
+        }
+        if change != "none" {
+            assert!(start(1, "r").is_err());
+            assert_eq!(s.jobs("p").unwrap().len(), 1);
+            continue;
+        }
+        let second = start(1, "r").unwrap();
+        assert!(start(1, "r").is_err());
+        deliver_step(&s, &second);
+        s.finish_dispatch(&second, None).unwrap();
+        let history = s.board_history(&m.config).unwrap().unwrap();
+        assert_eq!(
+            history,
+            json!([{"id":2,"state":"completed"},{"id":4,"state":"completed"}])
+        );
+        edit_first(&s, |t| t.result.push('!'));
+        assert!(start(3, "r").is_err(), "transitive revision changed");
+    }
+}
+
+#[test]
+fn board_manager_excludes_cycles_external_waits_deleted_inputs_and_handoffs() {
+    let (dir, s, config) = board_setup();
+    for dep in [3, 4] {
+        edit_first(&s, |t| t.blocked_by = vec![dep]);
+        let mut plan = s.board_plan(&config, None, &BTreeMap::new()).unwrap();
+        assert!(plan.order.is_empty());
+        assert!(!plan.select(&[2, 4]));
+    }
+    edit_first(&s, |t| t.blocked_by.clear());
+    let path = dir.path().join("dispatch.json");
+    let mut policy: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    policy["profiles"]["dev"]["handoff_to"] = "testing".into();
+    fs::write(&path, policy.to_string()).unwrap();
+    let handoff = Config::load(&path).unwrap();
+    let mut plan = s.board_plan(&handoff, None, &BTreeMap::new()).unwrap();
+    assert_eq!(plan.order, [0]);
+    assert!(!plan.select(&[4]));
+    edit_first(&s, |t| t.status = Status::Deleted);
+    assert!(
+        !s.board_plan(&config, None, &BTreeMap::new())
+            .unwrap()
+            .ready()
+    );
+}
+
+#[test]
+fn board_manager_checks_dependencies_again_at_claim_and_at_budget_hold() {
+    for before_pickup in [true, false] {
+        let (_dir, s, m, plan) = board_chain();
+        let start = |i: usize| {
+            s.start_board_job(&m, &plan, &plan.steps[i], "r", None)
+                .unwrap()
+        };
+        let first = start(0);
+        deliver_step(&s, &first);
+        s.finish_dispatch(&first, None).unwrap();
+        let next = start(1);
+        if before_pickup {
+            edit_first(&s, |t| t.status = Status::Deleted);
+            assert!(pickup(&s, &next).is_err());
+        } else {
+            let attempt = pickup(&s, &next).unwrap().unwrap().attempt;
+            edit_first(&s, |t| t.result.push('!'));
+            let worker = Worker {
+                agent: "dev".into(),
+                session: "worker".into(),
+                attempt,
+            };
+            let slot =
+                journal::Journal::create(&s, "p", 4, &worker, "runner-2".into(), "m").unwrap();
+            assert!(
+                s.reserve_call(
+                    "p",
+                    worker,
+                    4,
+                    "runner-2".into(),
+                    Some(10),
+                    Some((&slot.call, Some(&next)))
+                )
+                .is_err()
+            );
+        }
+        let data = s.load_tasks(&s.project_dir("p").unwrap(), "p").unwrap();
+        assert!(!has_runner_call(&data, 4));
+        assert!(data.work.budget.reservations().next().is_none());
+        if before_pickup {
+            assert!(!data.work.assignments.contains_key(&4));
         }
     }
 }
@@ -261,7 +516,7 @@ fn pickup(store: &Store, ticket: &Ticket) -> Result<Option<Receipt>> {
     let skip = HashSet::new();
     let mut filter = plan::PickupFilter::new(&skip, None).for_runner(&reg);
     filter.ticket = Some(ticket);
-    let take = serde_json::from_value(json!({"operation":"take","id":2})).unwrap();
+    let take = serde_json::from_value(json!({"operation":"take","id":ticket.task_id})).unwrap();
     store.work_filtered("p", "dev", "worker", take, &mut filter, Capture::Current)
 }
 

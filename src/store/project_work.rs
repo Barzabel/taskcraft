@@ -35,6 +35,11 @@ pub(super) struct ProjectWork {
 }
 
 impl ProjectWork {
+    // A reopen followed by completion can occur within the same timestamp.
+    pub(super) fn stage_count(&self, id: u64) -> usize {
+        self.timeline.get(&id).map_or(0, Vec::len)
+    }
+
     /// Never volunteer a previously worked, reviewed or approved card.
     pub(super) fn fresh_for_offer(&self, id: u64) -> bool {
         self.timeline.get(&id).is_none_or(|history| {

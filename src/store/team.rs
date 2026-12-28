@@ -1324,6 +1324,11 @@ impl Store {
             None
         };
         project_work::save(&dir, &mut data)?;
+        // Bind a board continuation to the exact saved result before another
+        // writer can edit it, including edits within this timestamp.
+        if let Some(ticket) = filter.ticket {
+            ticket.delivered(&data, &data.tasks[idx]);
+        }
         drop(lock);
         if let Some(next) = next {
             self.journal_append(project, &recurring_journal_entry(repeat, id, next), None)?;

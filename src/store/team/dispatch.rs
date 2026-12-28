@@ -25,9 +25,18 @@ pub(crate) struct Ticket {
     pub config: Arc<Config>,
     pub task_id: u64,
     pub profile: String,
+    board: Option<Arc<board::Permit>>,
 }
 
 impl Ticket {
+    pub(super) fn delivered(&self, data: &TasksFile, card: &Task) {
+        if self.task_id == card.id
+            && let Some(permit) = &self.board
+        {
+            permit.record(data, card);
+        }
+    }
+
     pub fn check_plan(&self, plan: &crate::models::ResolvedPlan) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.config.profiles[&self.profile].plan_hash == crate::dispatch::plan_hash(plan),
@@ -83,6 +92,10 @@ struct Job {
     task_hash: String,
     expected_attempt: u64,
     worker_generation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    board_run: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    board_result: Option<String>,
     queued_at: String,
     updated_at: String,
     state: State,
@@ -199,6 +212,20 @@ fn eligible<'a>(
     profile: &Profile,
     id: u64,
 ) -> Result<&'a Task> {
+    let task = eligible_except_dependencies(config, data, profile, id)?;
+    if !blockers_done(&data.tasks, task) {
+        return Err(conflict("dispatch needs completed dependencies"));
+    }
+    Ok(task)
+}
+
+// Only the preview may consider a pending card before its inputs are ready.
+fn eligible_except_dependencies<'a>(
+    config: &Config,
+    data: &'a TasksFile,
+    profile: &Profile,
+    id: u64,
+) -> Result<&'a Task> {
     if (!config.tasks.is_empty() && !config.tasks.contains(&id))
         || config
             .parent
@@ -212,7 +239,7 @@ fn eligible<'a>(
         || task.status != Status::Pending
         || task.claimed_by.is_some()
         || !allowed_claimant_roles(task.work_type).contains(&profile.role.as_str())
-        || !eligible_without_role(data, task, &profile.agent_id, true, &now())
+        || !eligible_except_role_and_dependencies(data, task, &profile.agent_id, true, &now())
         || limit_reached(data, id, profile.max_handoffs)
     {
         return Err(conflict(
@@ -409,6 +436,8 @@ impl Manager {
             task_hash: fingerprint(data, card),
             expected_attempt: next_attempt(data, id),
             worker_generation: None,
+            board_run: None,
+            board_result: None,
             state: State::Queued,
             queued_at: now(),
             updated_at: now(),
@@ -567,6 +596,7 @@ impl Store {
                 config: config.clone(),
                 task_id: job.task_id,
                 profile: job.profile.clone(),
+                board: None,
             });
             break;
         }
@@ -602,6 +632,9 @@ impl Store {
             })
             .ok_or_else(|| conflict("dispatch unavailable or cancelled"))?;
         self.validate_job(job, &ticket.config, data, agents)?;
+        if let Some(permit) = &ticket.board {
+            permit.check(data, card.id, false)?;
+        }
         job.worker_generation.clone_from(&reg.registration_id);
         job.updated_at = now();
         self.save_jobs(&data.project, &jobs)
@@ -617,6 +650,9 @@ impl Store {
         task: &Task,
         worker: &Worker,
     ) -> Result<()> {
+        if let Some(permit) = &ticket.board {
+            permit.check(data, task.id, true)?;
+        }
         let jobs = self.jobs(&ticket.config.project)?;
         let job = jobs
             .iter()
@@ -665,7 +701,11 @@ impl Store {
             .iter_mut()
             .find(|j| j.id == ticket.id)
             .ok_or_else(|| conflict("lost dispatch"))?;
-        job.settle(&self.load_tasks(&dir, project)?, issue);
+        let data = self.load_tasks(&dir, project)?;
+        job.settle(&data, issue);
+        if let Some(permit) = &ticket.board {
+            job.board_result = permit.receipt(&data, job);
+        }
         let result = job.view();
         self.save_jobs(project, &jobs)?;
         Ok(result)

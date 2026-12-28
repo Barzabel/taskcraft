@@ -4,10 +4,11 @@ use crate::dispatch::{self, Config};
 use crate::models::{ModelConfig, ResolvedPlan};
 use crate::runner::{self, Client, ClientOptions, RunOptions};
 use crate::store::team::dispatch::{BoardPlan, Manager};
-use crate::store::{RunnerScope, Store};
+use crate::store::{RunnerScope, Store, WorkType};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -29,6 +30,7 @@ struct Settings {
     model_config: PathBuf,
     codex_bin: Option<PathBuf>,
     timeout_secs: Option<u64>,
+    chain_timeout_secs: Option<u32>,
     reserve_microusd: Option<u64>,
 }
 
@@ -45,6 +47,10 @@ impl Settings {
         let base = path.parent().context("missing board config directory")?;
         let mut s: Self = serde_json::from_slice(&std::fs::read(path)?)?;
         ensure!(s.version == 1, "expected board manager version 1");
+        ensure!(
+            s.chain_timeout_secs != Some(0),
+            "invalid chain_timeout_secs"
+        );
         s.dispatch_config = base.join(s.dispatch_config);
         s.model_config = base.join(s.model_config);
         s.workdir = base.join(s.workdir);
@@ -62,6 +68,10 @@ impl Settings {
             );
         }
         Ok(s)
+    }
+
+    fn chain_timeout(&self) -> Duration {
+        Duration::from_secs(self.chain_timeout_secs.unwrap_or(1800).into())
     }
 
     fn client(&self) -> ClientOptions {
@@ -115,16 +125,33 @@ impl Policy {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RoleChoice {
+    id: u64,
+    work_type: WorkType,
+}
+
+#[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Action {
-    Preview {},
-    Start { token: String },
-    Stop { run_id: String },
+    Preview {
+        #[serde(default)]
+        roles: Vec<RoleChoice>,
+    },
+    Start {
+        token: String,
+        #[serde(default)]
+        deferred: Vec<u64>,
+    },
+    Stop {
+        run_id: String,
+    },
 }
 
 pub(crate) struct Board {
     policy: Arc<Policy>,
     session: Mutex<Session>,
+    previous: Option<Value>,
 }
 
 #[derive(Default)]
@@ -147,7 +174,9 @@ impl Board {
         let plan = ModelConfig::load(&settings.model_config)?.plan("manager")?;
         settings.client().validate("manager", &plan)?;
         settings.client().check_binaries(None)?;
+        let previous = Store::new(data_dir.to_owned()).board_history(&config)?;
         Ok(Arc::new(Self {
+            previous,
             policy: Arc::new(Policy {
                 path,
                 data_dir: data_dir.to_owned(),
@@ -166,11 +195,17 @@ impl Board {
     pub fn status(&self) -> Value {
         let config = &self.policy.config;
         let session = self.session.lock().unwrap();
-        json!({
+        let mut status = json!({
             "parent": config.parent,
             "agent_id": config.manager,
             "run": session.latest.as_ref().map(|run| run.status()),
-        })
+        });
+        if session.latest.is_none()
+            && let Some(previous) = &self.previous
+        {
+            status["previous"] = previous.clone();
+        }
+        status
     }
 
     pub fn handle(&self, store: &Store, project: &str, parent: u64, action: Action) -> Reply {
@@ -191,11 +226,15 @@ impl Board {
             run.stop(store);
             return Ok(run.status());
         }
-        if let Action::Start { token } = &action
+        if let Action::Start { token, deferred } = &action
             && let Some(run) = &session.latest
             && &run.token == token
         {
-            return Ok(run.status());
+            return run
+                .plan
+                .same_selection(deferred)
+                .then(|| run.status())
+                .ok_or(STALE);
         }
         if session
             .thread
@@ -209,30 +248,53 @@ impl Board {
         }
         let settings = &self.policy.settings;
         self.policy.current().map_err(|_| POLICY)?;
-        let plan = store
-            .board_plan(config, settings.reserve_microusd)
+        let roles = match &action {
+            Action::Preview { roles } => {
+                let mut selected = BTreeMap::new();
+                for choice in roles {
+                    if selected.insert(choice.id, choice.work_type).is_some() {
+                        return Err((409, "Выберите одну роль для каждой задачи."));
+                    }
+                }
+                selected
+            }
+            Action::Start { token, .. } => {
+                let (key, created, approved) = session.preview.as_ref().ok_or(STALE)?;
+                if key != token || created.elapsed() >= TTL {
+                    return Err(STALE);
+                }
+                approved.roles.clone()
+            }
+            Action::Stop { .. } => unreachable!(),
+        };
+        let mut plan = store
+            .board_plan(config, settings.reserve_microusd, &roles)
             .map_err(|_| (409, "Проверьте родительскую задачу и журнал поручений."))?;
         match action {
-            Action::Preview {} => {
+            Action::Preview { .. } => {
                 let token = plan.ready().then(|| Uuid::new_v4().to_string());
                 let response = json!({
                     "token": token,
                     "plan": plan,
                     "manager": config.manager,
                     "reserve_microusd": settings.reserve_microusd,
+                    "chain_timeout_secs": settings.chain_timeout().as_secs(),
                     "profiles": config.profiles_view(),
                 });
                 session.preview = token.map(|token| (token, Instant::now(), plan));
                 Ok(response)
             }
-            Action::Start { token } => {
+            Action::Start { token, deferred } => {
                 let Some((key, created, approved)) = &session.preview else {
                     return Err(STALE);
                 };
                 if &token != key || created.elapsed() >= TTL || approved != &plan {
                     return Err(STALE);
                 }
-                self.policy.check_clients(approved).map_err(|_| {
+                if !plan.select(&deferred) {
+                    return Err((409, "Проверьте выбранные шаги и включите их зависимости."));
+                }
+                self.policy.check_clients(&plan).map_err(|_| {
                     (
                         409,
                         "Проверьте программы и переменные окружения моделей перед запуском.",
@@ -284,6 +346,7 @@ pub(crate) struct Execution {
     token: String,
     policy: Arc<Policy>,
     pub plan: BoardPlan,
+    deadline: Option<Instant>,
     cancelled: AtomicBool,
     progress: Mutex<Progress>,
 }
@@ -305,14 +368,21 @@ struct Progress {
 
 impl Execution {
     fn new(policy: Arc<Policy>, token: String, plan: BoardPlan) -> Self {
+        let deadline = plan
+            .steps
+            .iter()
+            .any(|r| r.profile.is_some() && !r.after.is_empty())
+            .then(|| Instant::now() + policy.settings.chain_timeout());
         let states = plan
             .steps
             .iter()
             .map(|r| {
-                if r.profile.is_some() {
+                if r.profile.is_none() {
+                    "skipped"
+                } else if r.after.is_empty() {
                     "waiting"
                 } else {
-                    "skipped"
+                    "waiting_dependencies"
                 }
                 .into()
             })
@@ -320,6 +390,7 @@ impl Execution {
         Self {
             id: Uuid::new_v4().to_string(),
             token,
+            deadline,
             policy,
             plan,
             cancelled: AtomicBool::new(false),
@@ -339,7 +410,7 @@ impl Execution {
     fn status(&self) -> Value {
         let progress = self.progress();
         let steps: Vec<_> = self.plan.steps.iter().zip(&progress.states).map(|(r, state)| {
-            json!({"id": r.id, "profile": r.profile, "state": state, "reason": r.reason})
+            json!({"id": r.id, "profile": r.profile, "state": state, "reason": r.reason, "after": r.after})
         }).collect();
         json!({"run_id":self.id, "phase":progress.phase, "steps":steps, "summary":progress.summary})
     }
@@ -374,7 +445,7 @@ impl Execution {
         let mut progress = self.progress();
         progress.current = None;
         for state in &mut progress.states {
-            if state == "waiting" {
+            if matches!(state.as_str(), "waiting" | "waiting_dependencies") {
                 *state = "not_started".into();
             } else if state == "running" {
                 *state = "needs_review".into();
@@ -459,19 +530,33 @@ impl Execution {
             attempt,
         )?;
         let manager = store.bind_dispatch(config, Some(&scope))?;
-        for (index, row) in self.plan.steps.iter().enumerate() {
+        let mut completed = HashSet::new();
+        for &index in &self.plan.order {
+            let row = &self.plan.steps[index];
             if row.profile.is_none() {
                 continue;
             }
             ensure!(!self.cancelled(), "manager stopped");
-            self.policy.manager_plan()?;
-            let ticket = match store.start_board_job(&manager, &self.plan, row, &self.id) {
-                Ok(ticket) => ticket,
-                Err(_) => {
-                    self.progress().states[index] = "unavailable".into();
-                    continue;
-                }
-            };
+            if row.after.iter().any(|id| !completed.contains(id)) {
+                self.progress().states[index] = "upstream_failed".into();
+                continue;
+            }
+            if self.deadline.is_some_and(|end| Instant::now() >= end) {
+                self.progress().states[index] = "expired".into();
+                continue;
+            }
+            if let Err(error) = self.policy.current() {
+                self.progress().states[index] = "policy_changed".into();
+                return Err(error);
+            }
+            let ticket =
+                match store.start_board_job(&manager, &self.plan, row, &self.id, self.deadline) {
+                    Ok(ticket) => ticket,
+                    Err(_) => {
+                        self.progress().states[index] = "unavailable".into();
+                        continue;
+                    }
+                };
             {
                 let mut progress = self.progress();
                 progress.current = Some((manager.clone(), ticket.id.clone()));
@@ -496,6 +581,9 @@ impl Execution {
             let mut progress = self.progress();
             progress.current = None;
             progress.states[index] = outcome["state"].as_str().unwrap_or("failed").into();
+            if progress.states[index] == "completed" {
+                completed.insert(row.id);
+            }
         }
         self.policy.current()?;
         let mut progress = self.progress();
@@ -575,12 +663,24 @@ mod tests {
         fs::write(&profiles, policy.to_string()).unwrap();
         let board = Board::load(&path, root).unwrap();
         let preview = || {
-            board.handle(&store, "p", 1, Action::Preview {}).unwrap()["token"]
+            board
+                .handle(&store, "p", 1, Action::Preview { roles: vec![] })
+                .unwrap()["token"]
                 .as_str()
                 .unwrap()
                 .to_owned()
         };
-        let start = |token| board.handle(&store, "p", 1, Action::Start { token });
+        let start = |token| {
+            board.handle(
+                &store,
+                "p",
+                1,
+                Action::Start {
+                    token,
+                    deferred: vec![],
+                },
+            )
+        };
         let token = preview();
         board.session.lock().unwrap().preview.as_mut().unwrap().1 -= TTL;
         assert_eq!(start(token).unwrap_err(), STALE);

@@ -1623,7 +1623,19 @@ fn deliver_report(
             result: cap_text_bytes(result, crate::store::MAX_TASK_TEXT_BYTES),
         }
     };
-    let write = |action, capture| store.runner_work(&opts.project, registration, action, capture);
+    let write = |action, capture| {
+        let skip = HashSet::new();
+        let mut filter = PickupFilter::new(&skip, None).for_runner(registration);
+        filter.ticket = opts.ticket.as_ref();
+        store.work_filtered(
+            &opts.project,
+            &registration.agent_id,
+            &registration.session_id,
+            action,
+            &mut filter,
+            capture,
+        )
+    };
     let nonce = journal.as_ref().map(|j| j.call.nonce.as_str());
     if let Err(error) = write(
         action,

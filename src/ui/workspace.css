@@ -361,9 +361,24 @@ dialog::backdrop { background: #19243747; }
 .manager-panel { background: var(--bg); padding: 10px 12px; border-radius: 8px; overflow-wrap: anywhere; }
 .manager-panel .family-summary { color: var(--text); font-weight: 500; }
 .manager-panel p { margin: 6px 0 0; font-size: 13px; white-space: pre-wrap; }
+#manager-form { display: flex; flex-direction: column; max-height: calc(90dvh - 2px); }
+#manager-form > :not(#manager-rows) { flex: none; }
+#manager-rows { min-height: min(112px, 20dvh); }
+#manager-rows .line-id { grid-area: auto; }
+@media (max-width: 480px) {
+  #manager-destination { margin-bottom: 10px; }
+  #manager-rows { margin-block: 8px; }
+  #manager-form .form-footer { margin-top: 10px; padding-top: 10px; }
+}
 #manager-rows[hidden] { display: none; }
 #manager-rows li[data-skip] { color: var(--text-2); }
 #manager-rows li[data-skip] strong { font-weight: 500; }
+#manager-rows h3 { grid-column: 1 / -1; margin: 0 0 4px; font-size: 13px; font-weight: 600; color: var(--text-2); }
+#manager-rows .form-check, .manager-role { margin: 6px 0 0; font-size: 13px; color: var(--text); }
+#manager-rows .form-check { align-items: center; min-height: 28px; cursor: pointer; }
+#manager-rows .form-check:has(:disabled) { color: var(--text-3); cursor: default; }
+.manager-role { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 10px; }
+.manager-role select.input { width: auto; max-width: 100%; font-size: inherit; }
 #manager-rows .manager-access, .manager-issue { color: var(--warn); }
 #manager-note { line-height: 1.5; overflow-wrap: anywhere; }
 .jira-header, .jira-destination, .jira-source div { display: flex; align-items: center; justify-content: space-between; gap: 12px; }

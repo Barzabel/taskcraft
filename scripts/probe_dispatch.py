@@ -26,6 +26,11 @@ def fixture():
     if mode == "board-demo":
         report = json.dumps(dict(outcome="done", checks=[], risks=[],
                                  summary="Два отчёта сохранены. Проверьте расчёт перед приёмкой."))
+    if mode == "chain-demo":
+        report = json.dumps(dict(outcome="done", checks=[], risks=[],
+                                 summary="Три отчёта сохранены. Сверьте результат перед приёмкой."))
+    if mode == "chain":
+        report = json.dumps(dict(outcome="done", checks=[], risks=[], summary="saved by " + Path.cwd().name))
     if mode == "broken":
         report = "not a report"
     assert not os.getenv("TASKCRAFT_FIXTURE_SECRET")
