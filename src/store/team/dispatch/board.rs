@@ -226,8 +226,12 @@ pub(super) struct Permit {
 }
 
 impl Permit {
+    pub(super) fn expired(&self) -> bool {
+        self.deadline.is_some_and(|end| Instant::now() >= end)
+    }
+
     pub(super) fn check(&self, data: &TasksFile, id: u64, claimed: bool) -> Result<()> {
-        if self.deadline.is_some_and(|end| Instant::now() >= end)
+        if self.expired()
             || self.stages + usize::from(claimed) != data.work.stage_count(id)
             || self.parent_hash != fingerprint(data, task(data, self.parent)?)
         {

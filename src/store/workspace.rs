@@ -212,6 +212,12 @@ impl Store {
     // In particular a portable tasks.json can never request access to a checkout.
     pub(super) fn local_dir(&self, project: &str) -> Result<PathBuf> {
         let path = self.project_dir(project)?.canonicalize()?;
+        Ok(self
+            .local_root()?
+            .join(crate::sha256::hex(path.as_os_str().as_encoded_bytes())))
+    }
+
+    pub(super) fn local_root(&self) -> Result<PathBuf> {
         #[cfg(not(test))]
         let local = std::env::var_os("TASKCRAFT_LOCAL_DIR")
             .map(PathBuf::from)
@@ -225,7 +231,7 @@ impl Store {
             })?;
         #[cfg(test)]
         let local = self.root.join(".local");
-        Ok(local.join(crate::sha256::hex(path.as_os_str().as_encoded_bytes())))
+        Ok(local)
     }
 
     pub(crate) fn binding(&self, project: &str) -> Result<Option<Binding>> {
@@ -334,6 +340,12 @@ impl Store {
             return Err(error(
                 "a build needs a command and at least one configured artifact",
             ));
+        }
+        let _permit = self
+            .wait_station(project, None, "build", &binding.root, || Ok(()))
+            .map_err(|e| error(&format!("station: {e}")))?;
+        if self.binding(project)?.as_ref() != Some(&binding) {
+            return Err(error("checkout changed while waiting for the station"));
         }
         let before = binding.snapshot()?;
         if before.dirty {

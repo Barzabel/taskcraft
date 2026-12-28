@@ -29,6 +29,7 @@ pub mod pr_watch;
 pub mod project_work;
 mod review_packet;
 pub use review_packet::ReviewPacket;
+pub(crate) mod station;
 pub mod team;
 mod workflow;
 pub mod workspace;

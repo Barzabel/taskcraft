@@ -14,6 +14,7 @@ const FILE: &str = "dispatch.json";
 pub(crate) const MXC_BLOCKER: &str = "Codex MXC check failed before pickup. Check Windows sandbox support or use a read-only profile for a proposed patch. No model was started.";
 
 pub(crate) enum Issue {
+    Station,
     Blocked,
     Protocol(&'static str),
     Mxc,
@@ -151,6 +152,10 @@ impl Job {
                 )
             }
             _ if cancelling => self.set(State::Cancelled, None),
+            None if matches!(issue, Some(Issue::Station)) => self.set(
+                State::Blocked,
+                Some("station admission failed before pickup; check agent station"),
+            ),
             None if matches!(issue, Some(Issue::Mxc)) => {
                 self.set(State::Blocked, Some(MXC_BLOCKER))
             }
@@ -671,6 +676,15 @@ impl Store {
             return Err(conflict("dispatch task or manager changed before launch"));
         }
         Ok(())
+    }
+
+    pub(crate) fn dispatch_wait_ended(&self, ticket: &Ticket) -> bool {
+        ticket.board.as_ref().is_some_and(|p| p.expired())
+            || self.jobs(&ticket.config.project).is_ok_and(|jobs| {
+                !jobs
+                    .iter()
+                    .any(|j| j.id == ticket.id && j.state == State::Running)
+            })
     }
 
     /// #107: only an authoritative journal read can prove cancellation.

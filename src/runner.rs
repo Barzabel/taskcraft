@@ -1747,6 +1747,32 @@ fn process_task(
         release(reason.into())?;
         return Ok(());
     }
+    // Board coordination is local. Its children need the same execution slot,
+    // so only enter the station for the final model call after dispatch.
+    let _summary_permit = if let Some(board) = &opts.board_run {
+        match store.wait_station(
+            &opts.project,
+            Some(task_id),
+            "summary",
+            &opts.workdir,
+            || {
+                anyhow::ensure!(
+                    !board.cancelled() && !authority_lost.load(Ordering::Relaxed),
+                    "manager stopped"
+                );
+                Ok(())
+            },
+        ) {
+            Ok(permit) => Some(permit),
+            Err(error) => {
+                release("Manager summary stopped before launch".into())?;
+                let _ = store.unregister_runner(&opts.project, registration);
+                return Err(error);
+            }
+        }
+    } else {
+        None
+    };
     let mut attempts: Vec<AttemptRecord> = Vec::new();
     let max_attempts = plan.max_attempts.min(plan.chain.len());
     for index in 0..max_attempts {
@@ -2118,6 +2144,45 @@ fn run_loop(
             }
             registered = Instant::now();
         }
+        // Wait without holding a task, a budget reservation or a project
+        // lock. Keep the runner registration alive across other projects.
+        let permit = if opts.board_run.is_none() {
+            let result = store.wait_station(
+                &opts.project,
+                opts.task_id,
+                &opts.role,
+                &opts.workdir,
+                || {
+                    anyhow::ensure!(
+                        !opts
+                            .ticket
+                            .as_ref()
+                            .is_some_and(|t| store.dispatch_wait_ended(t)),
+                        "dispatch stopped or expired while waiting"
+                    );
+                    anyhow::ensure!(
+                        !plan.is_some_and(
+                            |p| start.elapsed() >= Duration::from_secs(p.deadline_secs)
+                        ),
+                        "plan deadline reached before completion"
+                    );
+                    if registered.elapsed() >= Duration::from_secs(opts.registration_ttl) / 3 {
+                        store.runner_heartbeat(&opts.project, registration, waiting.as_ref())?;
+                        registered = Instant::now();
+                    }
+                    Ok(())
+                },
+            );
+            Some(
+                result
+                    .inspect_err(|_| {
+                        let _ = store.unregister_runner(&opts.project, registration);
+                    })
+                    .map_err(StationError)?,
+            )
+        } else {
+            None
+        };
         let action = WorkAction::Take {
             id: opts.task_id,
             any_owner: !opts.require_owner,
@@ -2146,6 +2211,7 @@ fn run_loop(
                 let _ = store.unregister_runner(&opts.project, registration);
             })?
         else {
+            drop(permit);
             if let Some(plan) = plan {
                 let state = filter.state;
                 if !matches!(
@@ -2185,6 +2251,12 @@ fn run_loop(
             std::thread::sleep(opts.poll_interval);
             continue;
         };
+        if opts.task_id.is_none()
+            && let Some(slot) = &permit
+        {
+            // A status display failure must not strand the acquired task.
+            let _ = slot.identify(claimed.id);
+        }
         waiting = None;
         trace.emit(
             "task_taken",
@@ -2276,6 +2348,15 @@ pub(crate) fn run_board(store: Store, data_dir: &Path, opts: RunOptions) -> anyh
     Ok(())
 }
 
+#[derive(Debug)]
+struct StationError(anyhow::Error);
+impl std::fmt::Display for StationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "station: {}", self.0)
+    }
+}
+impl std::error::Error for StationError {}
+
 pub(crate) fn run_dispatch(
     store: Store,
     data_dir: &Path,
@@ -2292,6 +2373,8 @@ pub(crate) fn run_dispatch(
         .is_err_and(|e| e.is::<clients::MxcCheckFailed>())
     {
         Some(Issue::Mxc)
+    } else if result.as_ref().is_err_and(|e| e.is::<StationError>()) {
+        Some(Issue::Station)
     } else if totals.blocked > 0 {
         Some(Issue::Blocked)
     } else {
@@ -2478,6 +2561,13 @@ fn run_registered(run: &Run<'_>, totals: &mut RunTotals) -> anyhow::Result<()> {
         // scheduling options before resume invalidates the previous attempt.
         crate::store::validate_lease_ttl(opts.lease_ttl)?;
         crate::store::validate_registration_ttl(Some(opts.registration_ttl))?;
+        let _permit = store.wait_station(
+            &opts.project,
+            opts.task_id,
+            &opts.role,
+            &opts.workdir,
+            || Ok(()),
+        )?;
         let task = store.resume_attempt(
             &opts.project,
             &opts.agent_id,

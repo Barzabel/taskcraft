@@ -189,6 +189,16 @@ enum BudgetCmd {
 
 #[derive(Subcommand)]
 enum AgentCmd {
+    /// Inspect host capacity and the shared queue. Pause only prevents new launches.
+    Station {
+        #[arg(long, conflicts_with = "resume")]
+        pause: bool,
+        #[arg(long)]
+        resume: bool,
+        /// Assess the disk containing this checkout (default: current directory).
+        #[arg(long)]
+        workdir: Option<PathBuf>,
+    },
     /// Read personal work, inbox and team summary without acknowledging or renewing.
     Sync {
         project: Option<String>,
@@ -1606,7 +1616,7 @@ fn resolve_command_project(
             },
         },
         Command::Agent { cmd } => match cmd {
-            AgentCmd::Dispatch { .. } => {
+            AgentCmd::Dispatch { .. } | AgentCmd::Station { .. } => {
                 return resolve_catalog_root(data_dir, data_dir_explicit, cwd);
             }
             AgentCmd::Team { project, .. }
@@ -2403,6 +2413,14 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
                 if worker.session == "@local" {
                     worker.session = store.local_registration(project, &worker.agent)?.session_id;
                 }
+                let binding = store.binding(project)?;
+                let _permit = store.wait_station(
+                    project,
+                    Some(id),
+                    "check",
+                    binding.as_ref().map_or(cwd.as_path(), |b| b.root.as_path()),
+                    || Ok(()),
+                )?;
                 let candidate = store.check_candidate(project, id, &worker, &revision)?;
                 let started = std::time::Instant::now();
                 let (observed, exit_code) = run_check_command(&command, candidate.root())?;
@@ -2889,6 +2907,15 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
                 )? {
                     print_agent(&agent);
                 }
+            }
+            AgentCmd::Station {
+                pause,
+                resume,
+                workdir,
+            } => {
+                let paused = (pause || resume).then_some(pause);
+                let status = store.station_status(workdir.as_deref().unwrap_or(&cwd), paused)?;
+                println!("{}", serde_json::to_string_pretty(&status)?);
             }
             AgentCmd::Dispatch {
                 config,
