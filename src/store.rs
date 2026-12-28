@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::import::ImportItem;
 
+pub(crate) mod assist;
 mod exchange;
 mod focus;
 pub use exchange::Exchange;

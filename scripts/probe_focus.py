@@ -32,7 +32,7 @@ def probe(exe, root, board=False):
     cli("task", "create", "Dashboard", "Review proposal", "--status", "review")
     with local_board(exe, root) as port:
         if board:
-            print(f"http://127.0.0.1:{port}/?view=projects", flush=True)
+            print(f"http://127.0.0.1:{port}/?view=projects&probe=focus-6", flush=True)
             input("Press Enter after viewing the board. ")
             return
         assert get(port, "/api/station")["jobs"] == []

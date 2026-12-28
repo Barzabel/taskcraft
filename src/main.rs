@@ -189,6 +189,8 @@ enum BudgetCmd {
 
 #[derive(Subcommand)]
 enum AgentCmd {
+    /// Prepare, save or list independent advice. Read one JSON request from stdin.
+    Assist { project: String, id: u64 },
     /// Prepare a local continuation for a specific card. Never changes the task.
     Brief {
         project: String,
@@ -1624,7 +1626,10 @@ fn resolve_command_project(
             },
         },
         Command::Agent { cmd } => match cmd {
-            AgentCmd::Dispatch { .. } | AgentCmd::Station { .. } | AgentCmd::Brief { .. } => {
+            AgentCmd::Dispatch { .. }
+            | AgentCmd::Station { .. }
+            | AgentCmd::Brief { .. }
+            | AgentCmd::Assist { .. } => {
                 return resolve_catalog_root(data_dir, data_dir_explicit, cwd);
             }
             AgentCmd::Team { project, .. }
@@ -2915,6 +2920,20 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
                 )? {
                     print_agent(&agent);
                 }
+            }
+            AgentCmd::Assist { project, id } => {
+                use std::io::Read;
+                let mut bytes = Vec::new();
+                std::io::stdin()
+                    .lock()
+                    .take(65537)
+                    .read_to_end(&mut bytes)?;
+                anyhow::ensure!(bytes.len() <= 65536, "assistant request too large");
+                let req = serde_json::from_slice(&bytes)?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&store.assist(&project, id, req)?)?
+                );
             }
             AgentCmd::Brief {
                 project,

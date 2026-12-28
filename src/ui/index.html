@@ -1116,7 +1116,19 @@ textarea.input.comment-input { min-height: 72px; }
     <button type="button" class="btn btn-primary" id="continue-copy" disabled>Скопировать</button>
   </footer>
 </dialog>
+<dialog class="brief source-dialog" id="advice-dialog" aria-labelledby="advice-title">
+  <header class="brief-head">
+    <h2 id="advice-title">Второе мнение</h2>
+    <button class="btn btn-quiet" type="button" id="advice-close">Закрыть</button>
+  </header>
+  <div id="advice-body" class="source-body"></div>
+  <footer class="brief-foot">
+    <span id="advice-note" role="status"></span>
+    <button type="button" class="btn btn-primary" id="advice-go">Подготовить</button>
+  </footer>
+</dialog>
 <script src="/focus.js"></script>
+<script src="/advice.js"></script>
 <script src="/workspace.js"></script>
 <script src="/personal.js"></script>
 <script src="/jira.js"></script>
@@ -3327,6 +3339,7 @@ textarea.input.comment-input { min-height: 72px; }
       team.reports(t),
       prWatchField(t),
       knowledge.tools(t),
+      advice.tools(state.project, t.id),
       h('button', { type:'button', class:'btn btn-quiet', 'data-process-task':t.id, text:'Решения, материалы и подзадачи' }),
       commentsField(t),
       h('dl', { class: 'drawer-time' },
@@ -3920,6 +3933,7 @@ textarea.input.comment-input { min-height: 72px; }
   });
   const personal = window.TaskCraftPersonal({ $, h, state, postJson, refreshTasks, schedule, selectStage, waitingFor, openDrawer });
   const projectFocus = window.TaskCraftFocus({ $, h, state, getJson, postJson });
+  const advice = window.TaskCraftAdvice({ $, h, postJson, projectFocus, fmtDateTime });
   const workspace = window.TaskCraftWorkspace({
     projectFocus,
     $, h, state, statusLabel, statusDot, priorityInfo, fmtDateTime, postJson, openDrawer,

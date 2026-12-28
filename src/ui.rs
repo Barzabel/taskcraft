@@ -439,6 +439,7 @@ struct ProjectEditPayload {
 }
 
 enum WriteRoute<'a> {
+    Assist,
     Station,
     Brief,
     // Read-only POST for five separately focused, potentially long Unicode queries.
@@ -468,6 +469,9 @@ enum WriteRoute<'a> {
 
 /// Human write routes (§11, §5.3, #2); anything else is not a write route.
 fn write_route_for(path: &str) -> Option<WriteRoute<'_>> {
+    if path == "/api/assist" {
+        return Some(WriteRoute::Assist);
+    }
     if path == "/api/station" {
         return Some(WriteRoute::Station);
     }
@@ -1096,6 +1100,19 @@ fn route_with_manager(req: &Request, store: &Store, manager: Option<&Board>) -> 
             return denied;
         }
         return match wr {
+            WriteRoute::Assist => {
+                #[derive(Deserialize)]
+                struct Input {
+                    project: String,
+                    id: u64,
+                    #[serde(flatten)]
+                    request: crate::store::assist::Request,
+                }
+                match serde_json::from_slice::<Input>(&req.body) {
+                    Ok(q) => process_json(store.assist(&q.project, q.id, q.request)),
+                    Err(_) => json_response(400, &error_body("Проверьте поля запроса и ответа.")),
+                }
+            }
             WriteRoute::Station => match serde_json::from_slice::<StationRequest>(&req.body) {
                 Ok(s) => station_response(store, Some(s.paused)),
                 Err(_) => json_response(400, &error_body("Укажите состояние паузы.")),
@@ -1286,6 +1303,9 @@ fn route_with_manager(req: &Request, store: &Store, manager: Option<&Board>) -> 
     }
     if req.path == "/focus.js" {
         return js_response(include_bytes!("ui/focus.js"));
+    }
+    if req.path == "/advice.js" {
+        return js_response(include_bytes!("ui/advice.js"));
     }
     if req.path == "/personal.js" {
         return js_response(include_bytes!("ui/personal.js"));
