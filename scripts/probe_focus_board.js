@@ -50,14 +50,35 @@ async page=>{
     await p.locator('#advice-go').click();
     await p.locator('.advice-list').filter({hasText:'n=0'}).waitFor();
     await p.locator('#advice-route').selectOption('free');
+    const routeLabel=await p.locator('#advice-route').evaluate(e=>{
+      const s=getComputedStyle(e), canvas=document.createElement('canvas'), ctx=canvas.getContext('2d');
+      ctx.font=s.fontSize+' '+s.fontFamily;
+      return {text:Math.max(...Array.from(e.options,o=>ctx.measureText(o.textContent).width)), room:e.clientWidth-parseFloat(s.paddingLeft)-parseFloat(s.paddingRight)-18};
+    });
+    assert(routeLabel.text<=routeLabel.room,'route label clipped: '+JSON.stringify(routeLabel));
+    assert(!(await p.locator('#advice-note').innerText()).includes('сохранено'),'previous feedback after route change');
+    const selectedModel=()=>p.locator('#advice-model').inputValue();
+    assert((await selectedModel()).includes('nano-omni'),'default review model');
+    await p.locator('#advice-purpose').selectOption('tests');
+    assert((await selectedModel()).includes('super-vl'),'default test model');
+    await p.locator('#advice-model').selectOption('nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free');
+    await p.locator('#advice-purpose').selectOption('proposal');
+    assert((await selectedModel()).includes('nano-omni'),'overwrote a manual model choice');
+    await p.locator('#advice-purpose').selectOption('tests');
     assert(await p.locator('#advice-excerpt').inputValue()==='','free route retained private input');
     await p.locator('#advice-question').fill('Toy question');
     await p.locator('#advice-excerpt').fill('Toy snippet');
     await p.locator('#advice-go').click();
     await p.locator('#advice-note').filter({hasText:'публичность'}).waitFor();
     await p.locator('#advice-public').check();
+    await p.locator('#advice-question').fill('Toy boundary');
+    assert(!await p.locator('#advice-public').isChecked(),'edited prompt retained public consent');
+    await p.locator('#advice-public').check();
     await p.locator('#advice-go').click();
     await p.locator('.advice-preview').filter({hasText:'Toy snippet'}).waitFor();
+    assert((await p.locator('.advice-preview').innerText()).includes('тестовых случаев'),'wrong purpose');
+    assert((await p.locator('#advice-body').innerText()).includes('nano-omni'),'wrong model');
+    assert(await p.locator('#advice-dialog').evaluate(e=>e.scrollWidth<=e.clientWidth+1),'long model overflow');
     assert(!(await p.locator('.advice-preview').innerText()).includes('Review proposal'),'private fields leaked');
 
     await p.setViewportSize({width:1360,height:940});

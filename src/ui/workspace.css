@@ -132,7 +132,9 @@ button.btn { font-size: 13px; font-weight: 500; min-height: 34px; }
 #advice-title { overflow-wrap:anywhere; min-width:0; }
 #advice-dialog { width:min(660px,94vw); }
 #advice-dialog .advice-confirm { display:flex; gap:8px; align-items:baseline; }
-#advice-dialog .advice-confirm[hidden] { display:none; }
+#advice-dialog [hidden] { display:none; }
+#advice-dialog select { width:100%; min-width:0; max-width:100%; }
+#advice-dialog strong { overflow-wrap:anywhere; }
 #advice-dialog summary { cursor:pointer; color:var(--accent); }
 #advice-dialog .input { min-width:0; max-width:100%; }
 .advice-buttons { display:flex; flex-wrap:wrap; gap:8px; align-items:center; }

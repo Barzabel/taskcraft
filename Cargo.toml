@@ -17,6 +17,7 @@ rmcp = { version = "3.12.0", features = ["server", "transport-io", "macros"] }
 schemars = "1.2.3"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
+tempfile = "3.27.0"
 tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "io-std", "net", "io-util", "signal", "time", "process"] }
 url = "2.5"
 uuid = { version = "1.29.3", features = ["v4"] }
@@ -26,6 +27,3 @@ windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Secur
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
-
-[dev-dependencies]
-tempfile = "3.27.0"

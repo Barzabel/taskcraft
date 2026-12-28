@@ -453,6 +453,21 @@ impl Store {
         Ok(())
     }
 
+    pub(crate) fn cancel_advice(&self, project: &str, id: &str) -> Result<()> {
+        let dir = self.project_dir(project)?;
+        let _lock = acquire_lock(&dir)?;
+        let mut data = self.load_tasks(&dir, project)?;
+        let book = &mut data.work.budget.advice;
+        if !book.get(id).is_some_and(|row| row.cost_microusd.is_none()) {
+            return Err(conflict(
+                "cannot cancel a missing or settled advice reservation",
+            ));
+        }
+        book.remove(id);
+        project_work::save(&dir, &mut data)?;
+        Ok(())
+    }
+
     pub(crate) fn advice_price(&self, project: &str, id: &str, cost: u64) -> Result<()> {
         let dir = self.project_dir(project)?;
         let _lock = acquire_lock(&dir)?;

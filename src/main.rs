@@ -198,6 +198,15 @@ enum AgentCmd {
     },
     /// Prepare, save or list independent advice. Read one JSON request from stdin.
     Assist { project: String, id: u64 },
+    /// Send only the exact packet previewed with agent assist. Reads the same JSON on stdin.
+    Send {
+        project: String,
+        id: u64,
+        #[arg(long)]
+        confirm: String,
+        #[arg(long, default_value = "http", value_parser=["http","qwen"])]
+        client: String,
+    },
     /// Prepare a local continuation for a specific card. Never changes the task.
     Brief {
         project: String,
@@ -1637,6 +1646,7 @@ fn resolve_command_project(
             | AgentCmd::Station { .. }
             | AgentCmd::Brief { .. }
             | AgentCmd::Assist { .. }
+            | AgentCmd::Send { .. }
             | AgentCmd::Accounts { .. } => {
                 return resolve_catalog_root(data_dir, data_dir_explicit, cwd);
             }
@@ -1798,6 +1808,17 @@ fn model_check(path: &Path, config: &models::ModelConfig, probe: bool) -> anyhow
         config.models.len()
     );
     Ok(())
+}
+
+fn read_assist_request() -> anyhow::Result<store::assist::Request> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    std::io::stdin()
+        .lock()
+        .take(65537)
+        .read_to_end(&mut bytes)?;
+    anyhow::ensure!(bytes.len() <= 65536, "assistant request too large");
+    Ok(serde_json::from_slice(&bytes)?)
 }
 
 async fn run(cli: Cli) -> anyhow::Result<()> {
@@ -2941,18 +2962,18 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
                 println!("{}", serde_json::to_string_pretty(&view)?);
             }
             AgentCmd::Assist { project, id } => {
-                use std::io::Read;
-                let mut bytes = Vec::new();
-                std::io::stdin()
-                    .lock()
-                    .take(65537)
-                    .read_to_end(&mut bytes)?;
-                anyhow::ensure!(bytes.len() <= 65536, "assistant request too large");
-                let req = serde_json::from_slice(&bytes)?;
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&store.assist(&project, id, req)?)?
-                );
+                let v = store.assist(&project, id, read_assist_request()?)?;
+                println!("{}", serde_json::to_string_pretty(&v)?);
+            }
+            AgentCmd::Send {
+                project,
+                id,
+                confirm,
+                client,
+            } => {
+                let v =
+                    store.send_advice(&project, id, read_assist_request()?, &confirm, &client)?;
+                println!("{}", serde_json::to_string_pretty(&v)?);
             }
             AgentCmd::Brief {
                 project,
