@@ -1,0 +1,24 @@
+{
+  "version": 1,
+  "project": "lab",
+  "parent": 10,
+  "manager": "codex-manager",
+  "profiles": {
+    "analysis": {
+      "role": "analyst",
+      "client": "codex",
+      "sandbox": "read-only",
+      "workdir": "checkout",
+      "model_config": "models.json",
+      "timeout_secs": 300
+    },
+    "patch": {
+      "role": "developer",
+      "client": "codex",
+      "sandbox": "read-only",
+      "workdir": "checkout",
+      "model_config": "models.json",
+      "timeout_secs": 300
+    }
+  }
+}

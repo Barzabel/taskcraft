@@ -5,6 +5,8 @@ use super::*;
 use crate::dispatch::{Config, Profile, identifier};
 use std::sync::Arc;
 
+mod board;
+pub(crate) use board::BoardPlan;
 #[cfg(test)]
 mod tests;
 
@@ -370,36 +372,52 @@ impl Store {
             }
             return Ok(job.view());
         }
-        let p = config
-            .profiles
-            .get(profile)
-            .ok_or_else(|| conflict("unknown dispatch profile"))?;
-        let card = eligible(config, &data, p, id)?;
-        if jobs.iter().any(|j| j.task_id == id && j.state.active()) {
-            return Err(conflict("task already has an active dispatch"));
-        }
-        let job = Job {
-            id: uuid::Uuid::new_v4().to_string(),
-            authority: manager.authority.clone(),
-            request_id: key.into(),
-            task_id: id,
-            profile: profile.into(),
-            agent: p.agent_id.clone(),
-            policy_hash: config.fingerprint.clone(),
-            task_hash: fingerprint(&data, card),
-            expected_attempt: next_attempt(&data, id),
-            worker_generation: None,
-            state: State::Queued,
-            queued_at: now(),
-            updated_at: now(),
-            reason: None,
-        };
+        let job = manager.new_job(&data, &jobs, id, profile, key)?;
         let response = job.view();
         jobs.push(job);
         self.save_jobs(project, &jobs)?;
         Ok(response)
     }
+}
 
+impl Manager {
+    fn new_job(
+        &self,
+        data: &TasksFile,
+        jobs: &[Job],
+        id: u64,
+        profile: &str,
+        key: &str,
+    ) -> Result<Job> {
+        let config = &self.config;
+        let p = config
+            .profiles
+            .get(profile)
+            .ok_or_else(|| conflict("unknown dispatch profile"))?;
+        let card = eligible(config, data, p, id)?;
+        if jobs.iter().any(|j| j.task_id == id && j.state.active()) {
+            return Err(conflict("task already has an active dispatch"));
+        }
+        Ok(Job {
+            id: uuid::Uuid::new_v4().to_string(),
+            authority: self.authority.clone(),
+            request_id: key.into(),
+            task_id: id,
+            profile: profile.into(),
+            agent: p.agent_id.clone(),
+            policy_hash: config.fingerprint.clone(),
+            task_hash: fingerprint(data, card),
+            expected_attempt: next_attempt(data, id),
+            worker_generation: None,
+            state: State::Queued,
+            queued_at: now(),
+            updated_at: now(),
+            reason: None,
+        })
+    }
+}
+
+impl Store {
     pub(crate) fn dispatch_status(
         &self,
         manager: &Manager,

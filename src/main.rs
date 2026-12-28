@@ -1,6 +1,7 @@
 //! taskcraft-cli: human CLI + `mcp` subcommand (stdio MCP server) + `ui` (board; human writes via UI).
 //! CLI surface per docs/storage-and-tools-spec.md §3, ui per §4.
 
+mod board_manager;
 mod dispatch;
 mod export;
 mod import;
@@ -83,6 +84,9 @@ enum Command {
         /// TCP port to listen on
         #[arg(long)]
         port: Option<u16>,
+        /// Enable confirmed runs for one parent using a trusted local manager policy.
+        #[arg(long)]
+        manager_config: Option<PathBuf>,
     },
     /// Manage projects.
     Project {
@@ -1815,7 +1819,16 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
                 .transpose()?;
             mcp::serve_stdio(store, scope, manager).await?
         }
-        Command::Ui { port } => ui::serve(store, port.unwrap_or(ui::DEFAULT_PORT)).await?,
+        Command::Ui {
+            port,
+            manager_config,
+        } => {
+            let manager = manager_config
+                .as_deref()
+                .map(|path| board_manager::Board::load(path, &data_dir))
+                .transpose()?;
+            ui::serve(store, port.unwrap_or(ui::DEFAULT_PORT), manager).await?;
+        }
         Command::Model { cmd } => match cmd {
             ModelCmd::List { json } => {
                 let (path, config) = load_model_config(model_config.as_deref())?;
@@ -2934,6 +2947,7 @@ async fn run_with_cwd(mut cli: Cli, cwd: &Path) -> anyhow::Result<()> {
                     client,
                     dispatch_config,
                     ticket: None,
+                    board_run: None,
                     approval_mode,
                     strict_report,
                     stream_recovery,

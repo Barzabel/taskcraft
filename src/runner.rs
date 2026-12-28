@@ -72,6 +72,7 @@ pub struct RunOptions {
     pub client: ClientOptions,
     pub dispatch_config: Option<PathBuf>,
     pub ticket: Option<crate::store::team::dispatch::Ticket>,
+    pub board_run: Option<Arc<crate::board_manager::Execution>>,
     pub approval_mode: ApprovalMode,
     pub workdir: PathBuf,
     pub once: bool,
@@ -415,6 +416,9 @@ fn build_prompt(
             "For a plan, use task_plan_review with {{\"project\":{},\"parent\":{id}}} to find blocked children and saved checks. Inspect primary evidence before reporting completion. Human acceptance is a separate decision.\n",
             serde_json::json!(project)
         ));
+    }
+    if opts.board_run.is_some() {
+        prompt.push_str("The board already dispatched the approved workers. Read task_plan_review now. Summarize the stored outcomes, evidence, remaining blockers and next human decision. Do not start workers or run shell commands. A successful summary is not acceptance of the plan.\n");
     }
     if opts.dispatch_config.is_some() {
         prompt.push_str("Use agent_dispatch_status to discover authorized profiles. Delegate only prepared children through agent_dispatch with a stable request_id. Check agent_dispatch_status(dispatch_id, wait_secs=20) and task results before finishing. If the worker is offline, report the queued request and blocker. Never run other agents from the shell.\n");
@@ -1180,6 +1184,7 @@ fn run_attempt(
     let timeout = opts.client.limit(plan)?;
     let cancelled = || {
         authority_lost.load(Ordering::Relaxed)
+            || opts.board_run.as_ref().is_some_and(|run| run.cancelled())
             || opts
                 .ticket
                 .as_ref()
@@ -1719,6 +1724,17 @@ fn process_task(
             )
             .map(|_| totals.released += 1)
     };
+    if let Some(board) = &opts.board_run
+        && board.dispatch(store, task.attempt).is_err()
+    {
+        let reason = if board.cancelled() {
+            "Board manager stopped by operator"
+        } else {
+            "Manager dispatch interrupted. Check the policy and dispatch journal."
+        };
+        release(reason.into())?;
+        return Ok(());
+    }
     let mut attempts: Vec<AttemptRecord> = Vec::new();
     let max_attempts = plan.max_attempts.min(plan.chain.len());
     for index in 0..max_attempts {
@@ -1747,10 +1763,11 @@ fn process_task(
             &authority_lost,
         ) {
             Ok(AttemptOutcome::Success { usage, .. })
-                if opts
-                    .ticket
-                    .as_ref()
-                    .is_some_and(|ticket| store.dispatch_cancelled(ticket, task.attempt)) =>
+                if opts.board_run.as_ref().is_some_and(|run| run.cancelled())
+                    || opts
+                        .ticket
+                        .as_ref()
+                        .is_some_and(|ticket| store.dispatch_cancelled(ticket, task.attempt)) =>
             {
                 if let Some(slot) = &mut journal {
                     slot.snapshot(crate::store::team::journal::Evidence::Reject)?;
@@ -1929,6 +1946,9 @@ fn process_task(
                 let result = format_result(&report, model, &attempts);
                 heartbeat.stop();
                 deliver_report(run, registration, task, &result, journal.as_mut())?;
+                if let Some(board) = &opts.board_run {
+                    board.delivered(&report.summary);
+                }
                 let (event, verb) = if opts.handoff_to.is_some() || opts.verify_output.is_some() {
                     totals.handed_off += 1;
                     ("task_handed_off", "handed off")
@@ -2098,6 +2118,7 @@ fn run_loop(
         let mut filter =
             PickupFilter::new(&skipped, plan.map(|p| (p, start))).for_runner(registration);
         filter.ticket = opts.ticket.as_ref();
+        filter.board = opts.board_run.as_ref().map(|run| &run.plan);
         let Some(claimed) = store
             .work_filtered(
                 &opts.project,
@@ -2236,6 +2257,13 @@ pub fn run(store: Store, data_dir: &Path, opts: RunOptions) -> anyhow::Result<()
     run_inner(store, data_dir, opts, &mut RunTotals::default())
 }
 
+pub(crate) fn run_board(store: Store, data_dir: &Path, opts: RunOptions) -> anyhow::Result<()> {
+    let mut totals = RunTotals::default();
+    run_inner(store, data_dir, opts, &mut totals)?;
+    anyhow::ensure!(totals.handed_off == 1, "manager summary not delivered");
+    Ok(())
+}
+
 pub(crate) fn run_dispatch(
     store: Store,
     data_dir: &Path,
@@ -2339,6 +2367,9 @@ fn run_inner(
     opts.client.validate(&opts.role, &plan)?;
     if let Some(ticket) = &opts.ticket {
         ticket.check_plan(&plan)?;
+    }
+    if let Some(board) = &opts.board_run {
+        board.check_plan(&plan)?;
     }
     if opts.dry_run {
         return print_dry_run(&opts, &plan, data_dir);
@@ -2708,6 +2739,7 @@ print(json.dumps([{"type": "result", "subtype": "success", "is_error": False,
             client: ClientOptions::default(),
             dispatch_config: None,
             ticket: None,
+            board_run: None,
             approval_mode: ApprovalMode::Yolo,
             workdir: dir.to_path_buf(),
             once: true,

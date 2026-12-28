@@ -27,9 +27,11 @@
 //!   404/500 -> {"error": "<text>"}; anything but GET/POST-on-write-routes -> 405.
 
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 
+use crate::board_manager::Board;
 use crate::store::{Store, StoreError, TaskView};
 
 pub const DEFAULT_PORT: u16 = 7878;
@@ -65,7 +67,7 @@ struct ProjectWithCount {
 }
 
 /// Run the board server until Ctrl+C. Prints the URL on start.
-pub async fn serve(store: Store, port: u16) -> anyhow::Result<()> {
+pub async fn serve(store: Store, port: u16, manager: Option<Arc<Board>>) -> anyhow::Result<()> {
     let listener = TcpListener::bind(("127.0.0.1", port)).await?;
     let monitor = tokio::spawn(crate::store::pr_watch::monitor(store.clone()));
     let processes = tokio::spawn(crate::store::project_work::scheduler(store.clone()));
@@ -76,14 +78,18 @@ pub async fn serve(store: Store, port: u16) -> anyhow::Result<()> {
             _ = tokio::signal::ctrl_c() => {
                 monitor.abort();
                 processes.abort();
+                if let Some(board) = manager {
+                    tokio::task::spawn_blocking(move || board.shutdown(&store)).await?;
+                }
                 eprintln!("taskcraft ui: stopped");
                 return Ok(());
             }
             accepted = listener.accept() => {
                 let (stream, _) = accepted?;
                 let store = store.clone();
+                let manager = manager.clone();
                 tokio::spawn(async move {
-                    if let Err(e) = handle_conn(stream, store, port).await {
+                    if let Err(e) = handle_conn(stream, store, port, manager).await {
                         eprintln!("taskcraft ui: connection error: {e}");
                     }
                 });
@@ -276,10 +282,15 @@ fn json_response(status: u16, body: &[u8]) -> Vec<u8> {
     out
 }
 
-fn html_response(body: &[u8]) -> Vec<u8> {
+fn html_response(body: &[u8], manager_enabled: bool) -> Vec<u8> {
+    let framing = if manager_enabled {
+        "Content-Security-Policy: frame-ancestors 'none'\r\nX-Frame-Options: DENY\r\n"
+    } else {
+        ""
+    };
     let head = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n\
-         Content-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+         {framing}Content-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
         body.len()
     );
     let mut out = head.into_bytes();
@@ -437,6 +448,7 @@ enum WriteRoute<'a> {
     Primary,
     Jira,
     Plan(&'a str),
+    Manager(&'a str),
     Personal(&'a str),
     ProjectEdit,
     Workflow(&'a str),
@@ -485,6 +497,7 @@ fn write_route_for(path: &str) -> Option<WriteRoute<'_>> {
             "sources" => Some(WriteRoute::Sources(id)),
             "workflow" => Some(WriteRoute::Workflow(id)),
             "plan" => Some(WriteRoute::Plan(id)),
+            "manager" => Some(WriteRoute::Manager(id)),
             "transfer" => Some(WriteRoute::Transfer(id)),
             "personal" => Some(WriteRoute::Personal(id)),
             "accept" => Some(WriteRoute::Accept(id)),
@@ -1005,7 +1018,40 @@ fn tasks_payload(store: &Store, project: &str) -> Result<Vec<u8>, (u16, String)>
     Ok(serde_json::to_vec(&body).expect("serialize tasks"))
 }
 
+#[cfg(test)]
 fn route(req: &Request, store: &Store) -> Vec<u8> {
+    route_with_manager(req, store, None)
+}
+
+fn handle_manager(req: &Request, store: &Store, board: Option<&Board>, id: &str) -> Vec<u8> {
+    let Some(board) = board else {
+        return json_response(404, &error_body("Менеджер не настроен."));
+    };
+    // Stronger than the legacy write routes. Require a single exact local
+    // origin and reject ambiguous requests before looking at any action.
+    let once = |key| req.headers.iter().filter(|(k, _)| k == key).count() == 1;
+    if !once("host")
+        || !once("origin")
+        || !once("content-type")
+        || header_value(req, "origin").unwrap_or("")
+            != format!("http://{}", header_value(req, "host").unwrap_or(""))
+    {
+        return json_response(403, &error_body("Откройте доску по её локальному адресу."));
+    }
+    let (Some(project), Ok(id), Ok(action)) = (
+        query_param(&req.query, "project"),
+        id.parse(),
+        serde_json::from_slice(&req.body),
+    ) else {
+        return json_response(400, &error_body("Проверьте параметры запроса."));
+    };
+    match board.handle(store, &project, id, action) {
+        Ok(body) => process_json(Ok(body)),
+        Err((status, error)) => json_response(status, &error_body(error)),
+    }
+}
+
+fn route_with_manager(req: &Request, store: &Store, manager: Option<&Board>) -> Vec<u8> {
     if req.method == "POST"
         && let Some(wr) = write_route_for(&req.path)
     {
@@ -1041,6 +1087,7 @@ fn route(req: &Request, store: &Store) -> Vec<u8> {
                 )
             }
             WriteRoute::ProjectEdit => handle_project_edit(req, store),
+            WriteRoute::Manager(id) => handle_manager(req, store, manager, id),
             WriteRoute::Plan(id) => {
                 let Some(project) = query_param(&req.query, "project") else {
                     return json_response(400, &error_body("Укажите проект."));
@@ -1202,6 +1249,9 @@ fn route(req: &Request, store: &Store) -> Vec<u8> {
     if req.path == "/plan.js" {
         return js_response(include_bytes!("ui/plan.js"));
     }
+    if req.path == "/manager.js" {
+        return js_response(include_bytes!("ui/manager.js"));
+    }
     if req.path == "/workspace.css" {
         return asset_response("text/css", include_bytes!("ui/workspace.css"));
     }
@@ -1218,7 +1268,7 @@ fn route(req: &Request, store: &Store) -> Vec<u8> {
         return handle_attachment(req, store);
     }
     match req.path.as_str() {
-        "/" | "/index.html" => html_response(INDEX_HTML.as_bytes()),
+        "/" | "/index.html" => html_response(INDEX_HTML.as_bytes(), manager.is_some()),
         "/favicon.ico" => no_content_response(),
         "/api/workspace" => {
             let with_tasks = query_param(&req.query, "tasks").as_deref() == Some("1");
@@ -1235,7 +1285,12 @@ fn route(req: &Request, store: &Store) -> Vec<u8> {
         "/api/tasks" => match query_param(&req.query, "project") {
             None => json_response(400, &error_body("missing query parameter: project")),
             Some(project) if query_param(&req.query, "attention").as_deref() == Some("1") => {
-                process_json(store.board_snapshot(&project))
+                process_json(store.board_snapshot(&project).map(|mut body| {
+                    if let Some(board) = manager.filter(|b| b.project() == project) {
+                        body["manager"] = board.status();
+                    }
+                    body
+                }))
             }
             Some(project) => match tasks_payload(store, &project) {
                 Ok(body) => json_response(200, &body),
@@ -1390,16 +1445,22 @@ fn asset_response(content_type: &str, body: &[u8]) -> Vec<u8> {
     response
 }
 
-async fn handle_conn(stream: TcpStream, store: Store, port: u16) -> anyhow::Result<()> {
+async fn handle_conn(
+    stream: TcpStream,
+    store: Store,
+    port: u16,
+    manager: Option<Arc<Board>>,
+) -> anyhow::Result<()> {
     let (rd, mut wr) = stream.into_split();
     let mut reader = BufReader::new(rd);
     let req =
         tokio::time::timeout(READ_TIMEOUT, read_request(&mut reader, &mut wr, port)).await??;
     // #96: route() runs synchronous store calls that take the project lock with
     // a blocking busy-wait. Keep them off the tokio worker threads.
-    let response = tokio::task::spawn_blocking(move || route(&req, &store))
-        .await
-        .map_err(|e| anyhow::anyhow!("UI route worker: {e}"))?;
+    let response =
+        tokio::task::spawn_blocking(move || route_with_manager(&req, &store, manager.as_deref()))
+            .await
+            .map_err(|e| anyhow::anyhow!("UI route worker: {e}"))?;
     wr.write_all(&response).await?;
     wr.flush().await?;
     Ok(())
@@ -2102,7 +2163,11 @@ mod tests {
         assert!(s.starts_with("HTTP/1.1 200 OK"));
         assert!(s.contains("Content-Type: application/json; charset=utf-8"));
         assert!(s.contains("Content-Length: 2"));
-        let s = String::from_utf8(html_response(b"<p>x</p>")).unwrap();
+        let s = String::from_utf8(html_response(b"<p>x</p>", false)).unwrap();
+        assert!(!s.contains("frame-ancestors"));
+        let guarded = String::from_utf8(html_response(b"<p>x</p>", true)).unwrap();
+        assert!(guarded.contains("Content-Security-Policy: frame-ancestors 'none'\r\n"));
+        assert!(guarded.contains("X-Frame-Options: DENY\r\n"));
         assert!(s.contains("Content-Type: text/html; charset=utf-8"));
     }
 
@@ -3717,7 +3782,7 @@ mod tests {
             while let Ok((stream, _)) = listener.accept().await {
                 let store = server_store.clone();
                 tokio::spawn(async move {
-                    let _ = handle_conn(stream, store, port).await;
+                    let _ = handle_conn(stream, store, port, None).await;
                 });
             }
         });

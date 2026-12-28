@@ -1107,6 +1107,9 @@ impl Store {
                     return Ok(None);
                 }
                 let id = t.id;
+                if let Some(plan) = filter.board {
+                    plan.check_parent(&data, t)?;
+                }
                 if let Some(ticket) = filter.ticket {
                     self.admit_dispatch(ticket, &data, &agents, reg, t)?;
                 }

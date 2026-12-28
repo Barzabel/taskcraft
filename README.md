@@ -34,7 +34,7 @@ You can also start `ui` on an empty data root. The first screen offers **Соз�
 
 ## Turn a plan into subtasks
 
-On an existing task, choose **Подзадачи → Из плана**. Paste a Markdown list and review the proposed cards before saving. Indent a line like `After: 1, 2` to wait for earlier items. The default is backlog. To queue development with independent testing, opt in and give each item an indented `Expected: value` line. The board does not start agents.
+On an existing task, choose **Подзадачи → Из плана**. Paste a Markdown list and review the proposed cards before saving. Indent a line like `After: 1, 2` to wait for earlier items. The default is backlog. To queue development with independent testing, opt in and give each item an indented `Expected: value` line. Saving a plan never starts an agent.
 
 The CLI and the full MCP profile share this preview. See the [walkthrough](docs/workspace.md#подзадачи-из-плана), [example skill](examples/skills/taskcraft-plan/SKILL.md), [design research](docs/plan-research.md) and [experiment](docs/plan-experiment.md).
 
@@ -642,7 +642,9 @@ Config path: `--model-config <path>` (global flag), then env `TASKCRAFT_MODELS`,
 
 ### Dispatch from a manager
 
-To [start a manager from the CLI](docs/agent-dispatch.md#запустить-менеджера-или-исполнителя-из-taskcraft), prepare a `coordination` parent and eligible direct children. Set `parent` in the operator profile, start the dispatch worker, then use `agent run` with `--role manager`, the matching `--agent-id`, `--task` and `--dispatch-config`. The board only prepares cards. Ordinary dispatch takes unclaimed `pending` work. Cards with an active verification workflow follow `task workflow`.
+For a [confirmed run from the board](docs/board-manager.md), provide a trusted local policy with `ui --manager-config /path/to/board.json`. Open the configured parent, choose **Запустить менеджера** and check the roles and client access before confirming. The board runs the approved workers one at a time, then asks a read-only Codex manager for a summary. Human acceptance stays separate. Without this option the board has no manager launch controls.
+
+To [start a manager from the CLI](docs/agent-dispatch.md#запустить-менеджера-или-исполнителя-из-taskcraft), prepare a `coordination` parent and eligible direct children. Set `parent` in the operator profile, start the dispatch worker, then use `agent run` with `--role manager`, the matching `--agent-id`, `--task` and `--dispatch-config`. Ordinary dispatch takes unclaimed `pending` work. Cards with an active verification workflow follow `task workflow`.
 
 An existing Codex session can request work through a dedicated Taskcraft MCP server. The operator supplies a local [profile file](examples/dispatch/manager.json) and [model registry](examples/dispatch/models.json). Set the project, allowed task IDs, provider, credentials and checkout before starting the worker. The example grants write access to its Codex developer.
 

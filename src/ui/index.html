@@ -1019,6 +1019,24 @@ textarea.input.comment-input { min-height: 72px; }
     </div>
   </form>
 </dialog>
+<dialog id="manager-dialog" aria-labelledby="manager-title" aria-describedby="manager-destination manager-summary">
+  <form id="manager-form">
+    <header class="jira-header">
+      <h2 id="manager-title">Проверьте назначения</h2>
+      <button type="button" class="btn btn-quiet" id="manager-close">Закрыть</button>
+    </header>
+    <p id="manager-destination"></p>
+    <p id="manager-summary" role="status"></p>
+    <p class="plan-note manager-issue" id="manager-access" hidden></p>
+    <ol id="manager-rows" tabindex="0" aria-label="Назначения и причины пропуска" hidden></ol>
+    <p class="plan-note" id="manager-note"></p>
+    <p class="form-error" id="manager-error" role="alert" hidden></p>
+    <div class="form-footer">
+      <button type="submit" class="btn btn-primary" id="manager-confirm" hidden>Запустить</button>
+      <button type="button" class="btn btn-quiet" id="manager-reload" hidden>Проверить ещё раз</button>
+    </div>
+  </form>
+</dialog>
 <dialog id="jira-dialog" aria-labelledby="jira-title">
   <form id="jira-form">
     <header class="jira-header">
@@ -1082,6 +1100,7 @@ textarea.input.comment-input { min-height: 72px; }
 <script src="/personal.js"></script>
 <script src="/jira.js"></script>
 <script src="/plan.js"></script>
+<script src="/manager.js"></script>
 <script src="/project-work.js"></script>
 <script src="/sources.js"></script>
 <script src="/knowledge.js"></script>
@@ -1728,6 +1747,7 @@ textarea.input.comment-input { min-height: 72px; }
   }
 
   function resetBoard(keepProjectDraft = false) {
+    state.manager = null;
     knowledge.reset();
     team.reset();
     workspace.resetBoard();
@@ -2191,6 +2211,7 @@ textarea.input.comment-input { min-height: 72px; }
         return optimistic ? { ...t, status: optimistic.status, plan_review: undefined } : t;
       }) : tasks;
       const withFlash = state.loaded;
+      state.manager = body?.manager || null;
       state.processAttention = body?.attention ?? { questions: [], materials: [] };
       state.readError = null;
       state.netError = false;
@@ -2238,7 +2259,7 @@ textarea.input.comment-input { min-height: 72px; }
   function schedule(ms) {
     clearTimeout(pollTimer);
     if (inflight && ms === 0) { pollSoon = true; return; }
-    pollTimer = setTimeout(tick, ms === undefined ? POLL_MS : ms);
+    pollTimer = setTimeout(tick, ms ?? (manager.active() ? 1200 : POLL_MS));
   }
 
   async function tick() {
@@ -3157,7 +3178,7 @@ textarea.input.comment-input { min-height: 72px; }
   });
   function familySnapshot(t) {
     const parent = state.byId.get(t.parent);
-    return JSON.stringify([parent && [parent.subject, parent.status, statusLabel(parent)],
+    return JSON.stringify([manager.forTask(t), parent && [parent.subject, parent.status, statusLabel(parent)],
       state.tasks.filter(x => x.parent === t.id).map(x =>
         [x.id, x.subject, x.status, statusLabel(x), x.work_type, x.human_accepted, x.plan_review])]);
   }
@@ -3198,7 +3219,8 @@ textarea.input.comment-input { min-height: 72px; }
           'data-attention': child && task.plan_review?.needs_attention },
         h('span', { class: 'dot ' + statusDot(task), title: statusLabel(task), 'aria-hidden': 'true' }),
         h('span', { class: 'line-id', text: '#' + task.id }),
-        h('span', { class: 'family-copy' }, task.subject, child ? childDetail(task) : null));
+        h('span', { class: 'family-copy' }, task.subject, child ? childDetail(task) : null,
+          child ? manager.detail(t, task.id) : null));
       link.onclick = () => openDrawer(task.id);
       return link;
     };
@@ -3226,7 +3248,7 @@ textarea.input.comment-input { min-height: 72px; }
       parent ? h('div', {}, h('span', { class: 'field-label', text: 'Часть задачи' }), related(parent)) : null,
       h('div', { class: 'family-title' }, h('span', { text: 'Подзадачи' }), total,
         h('div', { class: 'family-actions' }, make, fromPlan)),
-      summary, rows);
+      summary, manager.panel(t), rows);
   }
   function refreshFamily(t) {
     const old = el.drawerBody.querySelector('.task-family');
@@ -3389,6 +3411,7 @@ textarea.input.comment-input { min-height: 72px; }
     // Polling re-render destroys the focused node inside drawerBody; without this,
     // focus falls to <body> and the drawer-scoped Escape/focus-trap handler dies.
     // Disabling a focused submit button can already have moved focus to the document.
+    const managerFocused = document.activeElement?.id === 'manager-action';
     const focusInBody = el.drawerBody.contains(document.activeElement) || document.activeElement === document.body;
     // Clear pending transfer state if the task now has owner (transfer succeeded)
     if (pendingTransferForStatus === id) {
@@ -3418,6 +3441,7 @@ textarea.input.comment-input { min-height: 72px; }
     }
     markOpen(id);
     if (writing && currentInput) currentInput.focus({ preventScroll:true });
+    else if (managerFocused && $('manager-action')) $('manager-action').focus({ preventScroll:true });
     else if (summary) summary.focus({ preventScroll:true });
     else if (focusInBody) el.drawerClose.focus();
   }
@@ -3905,6 +3929,10 @@ textarea.input.comment-input { min-height: 72px; }
       renderState();
       refreshTasks();
     }
+  });
+  const manager = window.TaskCraftManager({
+    $, h, state, postJson, refreshTasks, schedule, refreshFamily, workTypes: knowledge.types,
+    current: (project, id) => state.project === project && !el.drawerRoot.hidden && drawerStack.at(-1) === id,
   });
   const openPlan = window.TaskCraftPlan({
     $, h, state, postJson, priorityInfo, refreshTasks, schedule, openDrawer,

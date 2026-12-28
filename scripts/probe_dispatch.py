@@ -23,6 +23,9 @@ def fixture():
     mode = Path("mode").read_text()
     report = json.dumps(dict(outcome="blocked" if mode == "blocked" else "done",
                              summary="result from fixture", checks=["verified"], risks=[]))
+    if mode == "board-demo":
+        report = json.dumps(dict(outcome="done", checks=[], risks=[],
+                                 summary="Два отчёта сохранены. Проверьте расчёт перед приёмкой."))
     if mode == "broken":
         report = "not a report"
     assert not os.getenv("TASKCRAFT_FIXTURE_SECRET")
@@ -79,6 +82,12 @@ def fixture():
             if mode == "hang":
                 Path("inflight").touch()
                 continue
+            if mode == "gate":
+                Path("inflight").touch()
+                deadline = time.monotonic() + 10
+                while not Path("continue").exists() and time.monotonic() < deadline:
+                    time.sleep(.04)
+                assert Path("continue").exists()
             send(method="item/completed", params=dict(threadId="other", turnId="turn",
                  item=dict(type="agentMessage", text="ignore")))
             send(method="item/completed", params=dict(threadId="t", turnId="turn",

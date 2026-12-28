@@ -1,0 +1,7 @@
+{
+  "version": 1,
+  "dispatch_config": "board-profiles.json",
+  "model_config": "models.json",
+  "workdir": "checkout",
+  "timeout_secs": 300
+}

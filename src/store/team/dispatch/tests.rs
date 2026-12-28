@@ -63,6 +63,116 @@ fn setup(parent: bool) -> (tempfile::TempDir, Store, Manager) {
     (dir, store, manager)
 }
 
+fn board_setup() -> (tempfile::TempDir, Store, Config) {
+    let (dir, store, _) = setup(false);
+    let path = dir.path().join("dispatch.json");
+    let mut policy: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    policy["parent"] = 1.into();
+    fs::write(&path, policy.to_string()).unwrap();
+    let config = Config::load(&path).unwrap();
+    (dir, store, config)
+}
+
+#[test]
+fn board_manager_routes_only_eligible_direct_children() {
+    let (dir, store, mut config) = board_setup();
+    let plan = store.board_plan(&config, None).unwrap();
+    assert!(plan.ready());
+    assert_eq!(
+        plan.steps.iter().map(|r| r.id).collect::<Vec<_>>(),
+        [2, 4, 5]
+    );
+    assert_eq!(plan.steps[0].profile.as_deref(), Some("dev"));
+    assert!(plan.steps[1].reason.unwrap().contains("зависимости"));
+    assert!(plan.steps[2].reason.unwrap().contains("профиля"));
+    config.tasks = vec![3];
+    assert!(!store.board_plan(&config, None).unwrap().ready());
+    let path = dir.path().join("dispatch.json");
+    let mut policy: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    policy["profiles"]["another"] = policy["profiles"]["dev"].clone();
+    fs::write(&path, policy.to_string()).unwrap();
+    let config = Config::load(&path).unwrap();
+    let ambiguous = store.board_plan(&config, None).unwrap();
+    assert!(!ambiguous.ready());
+    assert!(ambiguous.steps[0].reason.unwrap().contains("несколько"));
+    let project = store.project_dir("p").unwrap();
+    {
+        let _lock = acquire_lock(&project).unwrap();
+        let mut data = store.load_tasks(&project, "p").unwrap();
+        data.tasks[1].owner = Some("dev".into());
+        project_work::save(&project, &mut data).unwrap();
+    }
+    let owned = store.board_plan(&config, None).unwrap();
+    assert!(owned.ready());
+    assert_eq!(owned.steps[0].profile.as_deref(), Some("dev"));
+    assert_ne!(owned, plan);
+    store.set_team_budget("p", Some(9)).unwrap();
+    assert!(!store.board_plan(&config, Some(1)).unwrap().ready());
+    store.set_team_budget("p", Some(11)).unwrap();
+    assert!(!store.board_plan(&config, None).unwrap().ready());
+    assert!(store.board_plan(&config, Some(1)).unwrap().ready());
+}
+
+#[test]
+fn board_manager_rechecks_both_generations_and_never_uses_an_unapproved_ticket() {
+    for changed in [None, Some(0), Some(1)] {
+        let (_dir, store, config) = board_setup();
+        let plan = store.board_plan(&config, None).unwrap();
+        let reg = store
+            .agent_register(
+                "p",
+                "boss",
+                Some("session"),
+                vec!["manager".into()],
+                vec![],
+                None,
+            )
+            .unwrap();
+        store.remember_local("p", &reg).unwrap();
+        let project = store.project_dir("p").unwrap();
+        if let Some(idx) = changed {
+            let _lock = acquire_lock(&project).unwrap();
+            let mut data = store.load_tasks(&project, "p").unwrap();
+            data.tasks[idx].description.push_str("same timestamp");
+            project_work::save(&project, &mut data).unwrap();
+        }
+        let skip = HashSet::new();
+        let mut filter = plan::PickupFilter::new(&skip, None).for_runner(&reg);
+        filter.board = Some(&plan);
+        let take = serde_json::from_value(json!({"operation":"take","id":1})).unwrap();
+        let receipt =
+            store.work_filtered("p", "boss", "session", take, &mut filter, Capture::Current);
+        if changed == Some(0) {
+            assert!(receipt.is_err());
+            assert_eq!(store.task_get("p", 1).unwrap().task.status, Status::Pending);
+            continue;
+        }
+        receipt.unwrap().unwrap();
+        let manager = store.bind_dispatch(config, None).unwrap();
+        let start = || store.start_board_job(&manager, &plan, &plan.steps[0], "abc");
+        assert!(
+            store
+                .start_board_job(&manager, &plan, &plan.steps[1], "abc")
+                .is_err()
+        );
+        if changed == Some(1) {
+            assert!(start().is_err());
+            assert!(store.jobs("p").unwrap().is_empty());
+        } else {
+            let job = start().unwrap();
+            assert_eq!(job.task_id, 2);
+            assert!(
+                store
+                    .next_dispatch(manager.config.clone())
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(start().is_err());
+            assert!(pickup(&store, &job).unwrap().is_some());
+        }
+    }
+}
+
 #[test]
 fn concurrent_idempotent_intents_and_cancellation() {
     let (_dir, s, m) = setup(false);

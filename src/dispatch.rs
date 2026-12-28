@@ -78,6 +78,18 @@ pub(crate) fn plan_hash(plan: &ResolvedPlan) -> String {
     crate::sha256::hex(&serde_json::to_vec(plan).expect("serializable model plan"))
 }
 
+pub(crate) fn check_credentials(plan: &ResolvedPlan) -> anyhow::Result<()> {
+    for model in plan.chain.iter().take(plan.max_attempts) {
+        if let Some(key) = &model.api_key_env {
+            ensure!(
+                std::env::var(key).is_ok_and(|v| !v.is_empty()),
+                "missing provider environment variable '{key}'"
+            );
+        }
+    }
+    Ok(())
+}
+
 impl Config {
     pub fn load(path: &Path) -> anyhow::Result<Self> {
         let path = std::path::absolute(path)?;
@@ -187,6 +199,12 @@ impl Config {
 }
 
 impl Profile {
+    pub(crate) fn check_client(&self) -> anyhow::Result<()> {
+        let plan = ModelConfig::load(&self.model_config)?.plan(&self.role)?;
+        check_credentials(&plan)?;
+        self.options().check_binaries(self.qwen_bin.as_deref())
+    }
+
     fn options(&self) -> ClientOptions {
         ClientOptions {
             client: self.client,
@@ -210,6 +228,7 @@ impl Profile {
             client: self.options(),
             dispatch_config: None,
             ticket: Some(ticket),
+            board_run: None,
             approval_mode: runner::ApprovalMode::Auto,
             workdir: self.workdir.clone(),
             once: true,
@@ -235,6 +254,33 @@ impl Profile {
     }
 }
 
+/// Both dispatch entry points use the same policy checks and journal settlement.
+pub(crate) fn execute_ticket(
+    store: &Store,
+    data_dir: &Path,
+    path: &Path,
+    ticket: &Ticket,
+) -> anyhow::Result<(Value, anyhow::Result<()>)> {
+    let config = &ticket.config;
+    let profile = &config.profiles[&ticket.profile];
+    let (result, issue) = match Config::load(path).and_then(|current| {
+        ensure!(
+            current.fingerprint == config.fingerprint,
+            "dispatch policy changed, restart the worker and manager"
+        );
+        profile
+            .options()
+            .check_binaries(profile.qwen_bin.as_deref())
+    }) {
+        Ok(()) => {
+            runner::run_dispatch(store.clone(), data_dir, profile.run_options(ticket.clone()))
+        }
+        Err(error) => (Err(error), None),
+    };
+    let outcome = store.finish_dispatch(ticket, issue)?;
+    Ok((outcome, result))
+}
+
 pub(crate) fn serve(
     store: Store,
     data_dir: &Path,
@@ -248,18 +294,7 @@ pub(crate) fn serve(
     if status || check {
         if check {
             for (name, profile) in &config.profiles {
-                let plan = ModelConfig::load(&profile.model_config)?.plan(&profile.role)?;
-                for model in plan.chain.iter().take(plan.max_attempts) {
-                    if let Some(key) = &model.api_key_env {
-                        ensure!(
-                            std::env::var(key).is_ok_and(|v| !v.is_empty()),
-                            "missing provider environment variable '{key}'"
-                        );
-                    }
-                }
-                profile
-                    .options()
-                    .check_binaries(profile.qwen_bin.as_deref())?;
+                profile.check_client()?;
                 profile
                     .options()
                     .check_sandbox(&profile.workdir)
@@ -274,24 +309,7 @@ pub(crate) fn serve(
     eprintln!("dispatch worker ready for {}", config.project);
     loop {
         if let Some(ticket) = store.next_dispatch(config.clone())? {
-            let profile = &config.profiles[&ticket.profile];
-            let (result, issue) = match Config::load(path).and_then(|current| {
-                ensure!(
-                    current.fingerprint == config.fingerprint,
-                    "dispatch policy changed, restart the worker and manager"
-                );
-                profile
-                    .options()
-                    .check_binaries(profile.qwen_bin.as_deref())
-            }) {
-                Ok(()) => runner::run_dispatch(
-                    store.clone(),
-                    data_dir,
-                    profile.run_options(ticket.clone()),
-                ),
-                Err(error) => (Err(error), None),
-            };
-            let outcome = store.finish_dispatch(&ticket, issue)?;
+            let (outcome, result) = execute_ticket(&store, data_dir, path, &ticket)?;
             println!("{outcome}");
             if let Err(error) = result {
                 if once {
