@@ -16,6 +16,7 @@ mod send;
 pub(crate) const DEFAULT_FREE: &str = "nvidia/nemotron-3.5-super-vl:free";
 const FREE_REVIEW: &str = "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free";
 pub(crate) const DEFAULT_PAID: &str = "deepseek/deepseek-v4.1-flash-1214";
+const PAID_NANO: &str = "mistralai/mistral-5-nano";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -26,6 +27,8 @@ pub(crate) struct Request {
     question: Option<String>,
     excerpt: Option<String>,
     model: Option<String>,
+    reasoning_effort: Option<String>,
+    max_tokens: Option<u16>,
     #[serde(default)]
     public: bool,
     #[serde(skip)]
@@ -52,6 +55,10 @@ struct Opinion {
     model: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     actual: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reasoning_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_tokens: Option<u16>,
     attempt: Option<u64>,
     at: String,
     reply: Reply,
@@ -158,7 +165,24 @@ fn prepare_snapshot(
         ("free", Some(m)) if valid_free(m) => m,
         ("paid", None) => DEFAULT_PAID,
         ("paid", Some(DEFAULT_PAID)) => DEFAULT_PAID,
+        ("paid", Some(PAID_NANO)) if !req.oss => PAID_NANO,
         _ => return Err(invalid("Неизвестный маршрут или модель.")),
+    };
+    let limit = match (req.reasoning_effort.as_deref(), req.max_tokens) {
+        (None, None) if model != PAID_NANO => None,
+        (effort, cap)
+            if route == "paid"
+                && !req.oss
+                && (effort == Some("low") || (model == PAID_NANO && effort.is_none()))
+                && matches!(cap, None | Some(1536 | 3072)) =>
+        {
+            Some(cap.unwrap_or(1536))
+        }
+        _ => {
+            return Err(invalid(
+                "Для платного поручения допустимы режим low и лимит 1536 или 3072.",
+            ));
+        }
     };
     if (route == "free" || req.oss) != req.public {
         return Err(invalid(
@@ -233,14 +257,21 @@ fn prepare_snapshot(
         return Err(invalid("Сократите запрос до 12 000 байт."));
     }
     let stamp = snap["stamp"].as_str().ok_or_else(focus::changed)?;
-    let packet =
-        hex(&serde_json::to_vec(&(stamp, route, model, purpose, &text))
-            .expect("serializable packet"));
-    Ok(
-        json!({"stamp":stamp,"packet":packet,"attempt":snap["attempt"],"route":route,"model":model,
+    // Preserve existing confirmations and history when no inference options are set.
+    let key = (stamp, route, model, purpose, &text);
+    let bytes = match limit {
+        None => serde_json::to_vec(&key),
+        Some(cap) => serde_json::to_vec(&(key, "low", cap)),
+    };
+    let packet = hex(&bytes.expect("serializable packet"));
+    let mut view = json!({"stamp":stamp,"packet":packet,"attempt":snap["attempt"],"route":route,"model":model,
         "purpose":purpose,"text":text,"manual":route=="subscription","advisory":true,
-        "max_microusd":if route=="paid"{send::MAX_PAID}else{0}}),
-    )
+        "max_microusd":if route=="paid"{send::MAX_PAID}else{0}});
+    if let Some(cap) = limit {
+        view["reasoning_effort"] = json!("low");
+        view["max_tokens"] = json!(cap);
+    }
+    Ok(view)
 }
 
 impl Store {
@@ -342,6 +373,8 @@ impl Store {
             purpose: prompt["purpose"].as_str().unwrap().into(),
             model: prompt["model"].as_str().unwrap().into(),
             actual: actual.map(str::to_owned),
+            reasoning_effort: prompt["reasoning_effort"].as_str().map(str::to_owned),
+            max_tokens: prompt["max_tokens"].as_u64().map(|n| n as u16),
             at: now(),
             reply: reply.clone(),
         });

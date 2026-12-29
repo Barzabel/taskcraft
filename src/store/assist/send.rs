@@ -198,6 +198,10 @@ impl Store {
         if req.oss {
             data["oss"] = json!(true);
         }
+        if p.get("reasoning_effort").is_some() {
+            data["reasoning_effort"] = p["reasoning_effort"].clone();
+            data["max_tokens"] = p["max_tokens"].clone();
+        }
         let receipt = submit(data)?;
         let cost = receipt["cost_microusd"].as_u64();
         if let Some(h) = &charge {
@@ -214,6 +218,10 @@ impl Store {
             "actual":receipt["actual"],"cost_microusd":cost,"input_tokens":receipt["input_tokens"],
             "output_tokens":receipt["output_tokens"],"qwen_exit":receipt["qwen_exit"],"qwen_echo":receipt["qwen_echo"],
             "elapsed_ms":started.elapsed().as_millis(),"advisory":true});
+        if p.get("reasoning_effort").is_some() {
+            out["reasoning_effort"] = p["reasoning_effort"].clone();
+            out["max_tokens"] = p["max_tokens"].clone();
+        }
         if cost.is_none()
             && let Some(h) = charge
         {
@@ -232,7 +240,7 @@ impl Store {
         let model = receipt["actual"].as_str().unwrap_or_default();
         let requested = p["model"].as_str().unwrap_or_default();
         let valid = if paid {
-            cost.is_some() && model == DEFAULT_PAID
+            cost.is_some() && model == requested && matches!(model, DEFAULT_PAID | PAID_NANO)
         } else {
             cost == Some(0)
                 && valid_free(model)
@@ -323,6 +331,124 @@ mod tests {
                 Ok(reply)
             },
         )
+    }
+
+    fn low_request(model: &str, cap: u16) -> Request {
+        serde_json::from_value(json!({"action":"prepare","route":"paid","purpose":"tests",
+            "model":model,"reasoning_effort":"low","max_tokens":cap,
+            "question":"bounds","excerpt":"allow(n) = n > 0"}))
+        .unwrap()
+    }
+
+    #[test]
+    fn paid_low_binds_effort_limit_and_model_before_spending() {
+        let (_temp, db) = setup();
+        let other = "mistralai/mistral-5-nano";
+        let legacy = prepare(&db, "p", 1, &task("paid", "bounds")).unwrap();
+        assert!(legacy.get("reasoning_effort").is_none());
+        let view = prepare(&db, "p", 1, &low_request(DEFAULT_PAID, 1536)).unwrap();
+        assert_eq!(view["text"], legacy["text"]);
+        assert_ne!(view["packet"], legacy["packet"]);
+        for request in [
+            task("paid", "bounds"),
+            low_request(DEFAULT_PAID, 3072),
+            low_request(other, 1536),
+        ] {
+            let result = db.send_with(
+                "p",
+                1,
+                request,
+                view["packet"].as_str().unwrap(),
+                "http",
+                |_| panic!("mismatched confirmation reached the provider"),
+            );
+            assert!(result.is_err());
+        }
+        let status = &db.account_status().unwrap()["accounts"]["shared"];
+        assert_eq!(status["known_microusd"], 0);
+        assert_eq!(status["reserved_microusd"], 0);
+        for (model, limit) in [
+            ("unlisted/model", 1536),
+            (DEFAULT_PAID, 9999),
+            ("vendor/free:free", 1536),
+        ] {
+            assert!(prepare(&db, "p", 1, &low_request(model, limit)).is_err());
+        }
+        for route in ["free", "subscription"] {
+            let mut r = low_request(DEFAULT_PAID, 1536);
+            r.model = None;
+            r.route = Some(route.into());
+            r.public = route == "free";
+            assert!(prepare(&db, "p", 1, &r).is_err());
+        }
+    }
+
+    #[test]
+    fn paid_low_preview_defaults_are_explicit_and_oss_stays_separate() {
+        let (_temp, db) = setup();
+        let mut r = task("paid", "bounds");
+        r.model = Some(PAID_NANO.into());
+        let shown = prepare(&db, "p", 1, &r).unwrap();
+        assert_eq!(shown["reasoning_effort"], "low");
+        assert_eq!(shown["max_tokens"], 1536);
+        let same = prepare(&db, "p", 1, &low_request(PAID_NANO, 1536)).unwrap();
+        assert_eq!(shown["packet"], same["packet"]);
+        r.reasoning_effort = Some("high".into());
+        assert!(prepare(&db, "p", 1, &r).is_err());
+        let mut r = task("paid", "bounds");
+        r.max_tokens = Some(3072);
+        assert!(prepare(&db, "p", 1, &r).is_err());
+        r.reasoning_effort = Some("low".into());
+        r.public = true;
+        r.oss = true;
+        assert!(prepare(&db, "p", 1, &r).is_err());
+    }
+
+    #[test]
+    fn paid_low_checks_exact_receipt_and_saves_options() {
+        let (_temp, db) = setup();
+        let model = "mistralai/mistral-5-nano";
+        let req = low_request(model, 1536);
+        let view = prepare(&db, "p", 1, &req).unwrap();
+        assert_eq!(view["model"], model);
+        assert_eq!(view["reasoning_effort"], "low");
+        assert_eq!(view["max_tokens"], 1536);
+        let packet = view["packet"].as_str().unwrap();
+        let mismatch = db
+            .send_with("p", 1, req, packet, "http", |_| Ok(answer(Some(11))))
+            .unwrap();
+        assert_eq!(mismatch["status"], "invalid_receipt");
+        assert_eq!(mismatch["saved"], false);
+        let replay = db.send_with("p", 1, low_request(model, 1536), packet, "http", |_| {
+            panic!("a billed response cannot be replayed")
+        });
+        assert!(replay.is_err());
+        let next = low_request(model, 3072);
+        let preview = prepare(&db, "p", 1, &next).unwrap();
+        let confirmed = preview["packet"].as_str().unwrap();
+        assert_ne!(confirmed, packet);
+        let ok = db
+            .send_with("p", 1, next, confirmed, "http", |body| {
+                assert_eq!(body["model"], model);
+                assert_eq!(body["reasoning_effort"], "low");
+                assert_eq!(body["max_tokens"], 3072);
+                let mut reply = answer(Some(19));
+                reply["actual"] = json!(model);
+                Ok(reply)
+            })
+            .unwrap();
+        assert_eq!(ok["saved"], true);
+        let history = serde_json::from_value(json!({"action":"history"})).unwrap();
+        let saved = db.assist("p", 1, history).unwrap();
+        let op = &saved["items"][0];
+        assert_eq!(op["actual"], model);
+        assert_eq!(op["max_tokens"], 3072);
+        assert_eq!(op["reasoning_effort"], "low");
+        assert_eq!(db.team_budget("p").unwrap()["known_microusd"], 30);
+        assert_eq!(
+            db.account_status().unwrap()["accounts"]["shared"]["known_microusd"],
+            30
+        );
     }
 
     #[test]

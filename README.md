@@ -12,6 +12,8 @@ The tracker and search run locally on plain files. Optional PR checks, chat adap
 
 **[Один проект, личная доска, задачи из Jira и передача работы команде](docs/workspace.md)** · Пошаговые сценарии и ограничения.
 
+**[Как выбрать платную модель](docs/paid-results.md)** · Код и ревью на трёх проектах, стоимость проверенного результата и [отправка через CLI](docs/assignments.md#платная-проверка-условия).
+
 **[Как выбрать бесплатную модель OpenRouter](docs/free-routes.md)** · Замеры, ограничения и [короткие поручения через API и Qwen Code](docs/assignments.md).
 
 **[Открытые проекты](docs/oss.md)** · Платный менеджер, бесплатные исполнители через Qwen Code и [проверка на пяти PR в трёх проектах](docs/oss-results.md). [Исследование следующих итераций](docs/directions-2026-12.md).

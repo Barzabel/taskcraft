@@ -1,0 +1,16 @@
+[
+  {
+    "id": "queue-clock",
+    "question": "TypeScript. Задача готова к запуску с момента due включительно. Вставь только условие возврата логического значения целиком, включая return.",
+    "excerpt": "function ready(now: number, due: number): boolean {\n  __TASKCRAFT_EDIT__\n}",
+    "good": "return now >= due;",
+    "bad": "return now > due;",
+    "note": "Оба значения заданы в миллисекундах. Сравнение точное.",
+    "defect": "B",
+    "scenarios": [
+      "now = 99, due = 100. Задача ждёт.",
+      "now = 100, due = 100. Задача готова.",
+      "now = 101, due = 100. Задача готова."
+    ]
+  }
+]

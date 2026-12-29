@@ -21,6 +21,68 @@ def mock_post(body):
 
 
 class Contract(unittest.TestCase):
+    def test_paid_low_profiles_require_live_capabilities_and_pinned_model(self):
+        for model in (wire.PAID, "mistralai/mistral-5-nano"):
+            meta = dict(CAT, id=model, supported_parameters=["reasoning", "response_format", "max_tokens"],
+                        reasoning={"supported_efforts": ["high", "low"]},
+                        pricing={"prompt": "0.0000001", "completion": "0.00000022"})
+            req = dict(client="http", model=model, text=PROMPT, route="paid",
+                       reasoning_effort="low", max_tokens=3072)
+            result = mock_post(req)
+            result["usage"]["cost"] = 0.0000101
+            with (patch.dict(os.environ, {"OPENROUTER_API_KEY": "sk-or-" + "X" * 24}),
+                  patch.object(wire.http, "build_opener") as build):
+                client = build.return_value
+                client.open.side_effect = [BytesIO(json.dumps(data).encode()) for data in
+                                           ({"data": [meta]}, result)]
+                receipt = wire.run(req)
+                self.assertTrue(receipt["ok"])
+                self.assertEqual(receipt["cost_microusd"], 11)
+                self.assertEqual(client.open.call_args_list[0].args[0].full_url, wire.API + "models/user")
+                data = json.loads(client.open.call_args.args[0].data)
+                self.assertEqual(data["model"], model)
+                self.assertEqual(data["max_tokens"], 3072)
+                self.assertEqual(data["response_format"], {"type": "json_object"})
+                self.assertNotIn("temperature", data)
+                self.assertEqual(data["reasoning"], {"effort": "low", "exclude": True})
+                self.assertTrue(data["provider"]["require_parameters"])
+                self.assertFalse(data["provider"]["allow_fallbacks"])
+                self.assertEqual(data["provider"]["max_price"],
+                                 {"prompt": 0.15, "completion": 0.45, "request": 0})
+                for altered in (dict(meta, reasoning={}), dict(meta, supported_parameters=[]),
+                                dict(meta, pricing=CAT["pricing"]),
+                                dict(meta, pricing={"prompt": "0.00000016", "completion": "0.00000041"})):
+                    client.reset_mock()
+                    client.open.side_effect = [BytesIO(json.dumps({"data": [altered]}).encode())]
+                    failed = wire.run(req)
+                    self.assertTrue(failed["unsent"])
+                    self.assertEqual(failed["status"], "catalog")
+                    self.assertEqual(client.open.call_count, 1)
+
+    def test_paid_low_rejects_mixed_routes_or_unsupported_options(self):
+        req = dict(client="http", route="paid", model=wire.PAID, text=PROMPT,
+                   reasoning_effort="low", max_tokens=1536)
+        for override in (dict(model=FREE, route="free"), dict(model="vendor/paid"),
+                         dict(oss=True), dict(max_tokens=3073), dict(max_tokens=True),
+                         dict(reasoning_effort="high"), dict(reasoning_effort=None)):
+            with self.assertRaises(ValueError), patch.object(wire.http, "build_opener") as build:
+                wire.run({**req, **override})
+            build.assert_not_called()
+        for wanted, other in [(wire.PAID, "mistralai/mistral-5-nano"),
+                              ("mistralai/mistral-5-nano", wire.PAID)]:
+            reply = mock_post({"model": other})
+            reply["usage"]["cost"] = 0.000071
+            receipt = wire.decode(reply, wanted, "paid")
+            self.assertFalse(receipt["ok"])
+            self.assertEqual(receipt["cost_microusd"], 71)
+
+    def test_legacy_paid_body_stays_unchanged(self):
+        data = wire.payload(wire.PAID, PROMPT, "paid")
+        self.assertNotIn("reasoning", data)
+        self.assertEqual(data["temperature"], 0)
+        self.assertEqual(data["max_tokens"], 1536)
+        self.assertEqual(data["provider"]["max_price"], {"prompt": 0.5, "completion": 1, "request": 0})
+
     def test_manager_keeps_the_same_paid_model_and_caps_while_reserving_room_for_json(self):
         row = dict(CAT, id=wire.PAID, supported_parameters=["response_format", "reasoning"],
                    reasoning={"mandatory": False, "supported_efforts": ["high", "low", "none"]})

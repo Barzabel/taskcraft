@@ -21,6 +21,8 @@ import urllib.request as http
 
 API = "https://openrouter.ai/api/v1/"
 PAID = "deepseek/deepseek-v4.1-flash-1214"
+PAID_MODELS = (PAID, "mistralai/mistral-5-nano")
+LOW_PRICES = {"prompt": 0.15, "completion": 0.45, "request": 0}
 FREE = re.compile(r"~?[a-z0-9._-]+/[a-zA-Z0-9._-]+:free\Z")
 
 
@@ -29,7 +31,7 @@ class NoRedirect(http.HTTPRedirectHandler):
         return None
 
 
-def verify(meta, model, route):
+def verify(meta, model, route, *, low=False):
     prices = meta.get("pricing", {})
     if not (meta.get("id") == model and "text" in meta["architecture"]["output_modalities"]
             and prices.get("prompt") is not None and prices.get("completion") is not None):
@@ -37,6 +39,16 @@ def verify(meta, model, route):
     if route == "free" and (FREE.fullmatch(model) or model == "openrouter/free"):
         if all(Decimal(str(v)) == 0 for v in prices.values() if v is not None):
             return
+    if route == "paid" and low and model in PAID_MODELS:
+        params = set(meta.get("supported_parameters") or [])
+        efforts = (meta.get("reasoning") or {}).get("supported_efforts") or []
+        caps = {**LOW_PRICES, "input_cache_read": LOW_PRICES["prompt"]}
+        if ({"response_format", "reasoning", "max_tokens"} <= params and "low" in efforts
+                and all(Decimal(str(prices[k])) > 0 for k in ("prompt", "completion"))
+                and all(0 <= Decimal(str(v)) * 1_000_000 <= Decimal(str(caps.get(k, 0)))
+                        for k, v in prices.items() if v is not None)):
+            return
+        raise ValueError("price_or_route")
     if route == "paid" and model == PAID:
         limits = dict(prompt="0.0000005", completion="0.000001", input_cache_read="0.0000005")
         if all(0 <= Decimal(str(v)) <= Decimal(limits.get(k, 0))
@@ -101,10 +113,18 @@ def tune_oss(body, meta):
             body["reasoning"] = {"effort": effort}
 
 
-def payload(model, prompt, route):
+def payload(model, prompt, route, *, effort=None, max_tokens=None):
     if not isinstance(prompt, str) or not 1 <= len(prompt.encode()) <= 12000:
         raise ValueError("invalid input")
     paid = route == "paid"
+    if effort is not None or max_tokens is not None:
+        if (not paid or model not in PAID_MODELS or effort != "low"
+                or type(max_tokens) is not int or max_tokens not in (1536, 3072)):
+            raise ValueError("paid_options")
+        return dict(model=model, messages=[dict(role="user", content=prompt)], stream=False,
+                    max_tokens=max_tokens, response_format={"type": "json_object"},
+                    reasoning=dict(effort="low", exclude=True),
+                    provider=dict(max_price=LOW_PRICES, allow_fallbacks=False, require_parameters=True))
     if not ((paid and model == PAID) or (route == "free" and
             (FREE.fullmatch(model) or model == "openrouter/free"))):
         raise ValueError("model")
@@ -128,7 +148,7 @@ def decode(response, requested, route):
         matching = bool(FREE.fullmatch(actual)) and (requested == actual
             or requested == "openrouter/free" or requested.startswith("~"))
     else:
-        matching = actual == requested == PAID
+        matching = route == "paid" and actual == requested and requested in PAID_MODELS
     choice = (response.get("choices") or [{}])[0]
     message = choice.get("message") or {}
     reason = choice.get("finish_reason")
@@ -309,7 +329,10 @@ def run(request):
         model, prompt, route, client = (request[k] for k in ("model", "text", "route", "client"))
         if client not in ("http", "qwen"):
             raise ValueError("client")
-        body = payload(model, prompt, route)
+        if request.get("oss") and ("reasoning_effort" in request or "max_tokens" in request):
+            raise ValueError("paid_options")
+        body = payload(model, prompt, route, effort=request.get("reasoning_effort"),
+                       max_tokens=request.get("max_tokens"))
     key = os.environ.get("OPENROUTER_API_KEY", "")
     if not re.fullmatch(r"sk-or-[a-zA-Z0-9._-]{18,192}", key):
         return dict(ok=False, cost_microusd=0, status="missing_key", unsent=True)
@@ -330,8 +353,13 @@ def run(request):
                 raise ValueError("quota")
             return dict(ok=True, models=free_models(rows), remaining=quota["remaining"])
         oss = request.get("oss") is True
-        meta = oss_model(opener, model) if oss else next(m for m in catalog(opener) if m["id"] == model)
-        verify(meta, model, route)
+        low = request.get("reasoning_effort") == "low"
+        if oss:
+            meta = oss_model(opener, model)
+        else:
+            rows = catalog(opener, key) if low else catalog(opener)
+            meta = next(m for m in rows if m["id"] == model)
+        verify(meta, model, route, low=low)
         if oss:
             tune_oss(body, meta)
     except (OSError, KeyError, StopIteration, ValueError, TypeError, ArithmeticError, AttributeError):

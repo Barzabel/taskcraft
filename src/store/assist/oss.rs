@@ -54,6 +54,8 @@ fn request(model: &str, purpose: &str, question: &str, excerpt: &str) -> Request
         question: Some(question.into()),
         excerpt: Some(excerpt.into()),
         model: Some(model.into()),
+        reasoning_effort: None,
+        max_tokens: None,
         public: true,
         oss: true,
         packet: None,
