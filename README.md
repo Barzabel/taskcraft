@@ -14,6 +14,8 @@ The tracker and search run locally on plain files. Optional PR checks, chat adap
 
 **[Автовыбор платного исполнителя](docs/auto-routing.md)** · TaskCraft учитывает тип задания, проверенные ответы, цену и время. [Результаты на трёх проектах](docs/routing-results.md). [Цена повторных попыток и время приёмки](docs/delegation-results.md).
 
+**[Codex самостоятельно, с DeepSeek и с Qwen Code](docs/modes-results.md)** · Время до приёмки, расходы и качество на трёх одинаковых заданиях. [Как читать очередь PR](docs/oss.md#цикл-работы-с-qwen-code).
+
 **[Как выбрать платную модель](docs/paid-results.md)** · Код и ревью на трёх проектах, стоимость проверенного результата и [отправка через CLI](docs/assignments.md#платная-проверка-условия).
 
 **[Как выбрать бесплатную модель OpenRouter](docs/free-routes.md)** · Замеры, ограничения и [короткие поручения через API и Qwen Code](docs/assignments.md).

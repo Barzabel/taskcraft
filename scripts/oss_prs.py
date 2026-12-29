@@ -126,6 +126,36 @@ def link_threads(data, report):
         row["open_thread_urls"] = links
 
 
+def review_plan(report):
+    order = {"thread": 0, "changes": 1, "conflict": 2, "unknown": 3}
+    items = []
+    for pr in report["prs"]:
+        reasons = []
+        if pr["open_threads"] > 0:
+            reasons.append("thread")
+        if pr["number"] in report["changes_requested"]:
+            reasons.append("changes")
+        if pr["number"] in report["conflicts"]:
+            reasons.append("conflict")
+        if pr["number"] in report["unknown_mergeability"]:
+            reasons.append("unknown")
+        if reasons:
+            items.append({"number": pr["number"], "reasons": reasons, "urls": list(pr["open_thread_urls"])})
+    items.sort(key=lambda i: order[i["reasons"][0]])
+    rs = {r for i in items for r in i["reasons"]}
+    if not report["complete"]:
+        action = "rescan"
+    elif rs - {"unknown"}:
+        action = "review"
+    elif "unknown" in rs:
+        action = "refresh"
+    elif report["below_limit"]:
+        action = "feature_candidate"
+    else:
+        action = "at_limit"
+    return {"action": action, "items": items}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("repo", help="owner/repository")
@@ -135,6 +165,7 @@ def main():
         data = fetch(args.repo)
         report = inventory(data, args.limit)
         link_threads(data, report)
+        report["review_plan"] = review_plan(report)
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
         sys.exit("Cannot read the public queue. Check owner/repository, gh auth status and API limits.")
     print(json.dumps(report, indent=2))

@@ -120,6 +120,31 @@ class ReviewLinks(unittest.TestCase):
         self.assertEqual(first["latest_comment"], "unrelated")
         self.assertEqual(second["open_thread_urls"], [links["b"]])
 
+    def test_incomplete_plan_keeps_a_thread_without_a_link(self):
+        report, _ = self.run_queue(self.queue([self.thread("lost")]),
+                                   [{"data": {"nodes": []}}], "Incomplete")
+        self.assertEqual(report["review_plan"], {"action": "rescan", "items": [
+            {"number": 1, "reasons": ["thread"], "urls": []}
+        ]})
+
+    def test_review_plan_includes_status_without_extra_requests(self):
+        data = self.queue([], [self.thread("current")])
+        data["active"]["nodes"][0].update(mergeable="UNKNOWN")
+        data["active"]["nodes"][1].update(reviewDecision="CHANGES_REQUESTED")
+        report, requests = self.run_queue(data, [{"data": {"nodes": [self.details("current", "url")]}}])
+        self.assertEqual(len(requests), 2)
+        self.assertEqual(report["review_plan"], {"action": "review", "items": [
+            {"number": 2, "reasons": ["thread", "changes"], "urls": ["url"]},
+            {"number": 1, "reasons": ["unknown"], "urls": []}
+        ]})
+
+    def test_clean_report_can_suggest_a_feature_only_under_limit(self):
+        for size, action in [(19, "feature_candidate"), (20, "at_limit")]:
+            with self.subTest(count=size):
+                report, requests = self.run_queue(source(size), [])
+                self.assertEqual(len(requests), 1)
+                self.assertEqual(report["review_plan"], {"action": action, "items": []})
+
     def test_no_followup_without_unresolved_threads(self):
         report, requests = self.run_queue(self.queue([self.thread("done", True)]), [])
         self.assertEqual(report["prs"][0]["open_thread_urls"], [])
