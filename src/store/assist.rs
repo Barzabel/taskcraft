@@ -11,6 +11,7 @@ use std::path::Path;
 
 mod cooldown;
 pub(crate) mod oss;
+mod routing;
 mod send;
 
 pub(crate) const DEFAULT_FREE: &str = "nvidia/nemotron-3.5-super-vl:free";
@@ -27,6 +28,8 @@ pub(crate) struct Request {
     question: Option<String>,
     excerpt: Option<String>,
     model: Option<String>,
+    priority: Option<String>,
+    verification: Option<routing::Verification>,
     reasoning_effort: Option<String>,
     max_tokens: Option<u16>,
     #[serde(default)]
@@ -59,6 +62,12 @@ struct Opinion {
     reasoning_effort: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     max_tokens: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    measurement: Option<routing::Measurement>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    verification: Option<routing::Verification>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    verified_at: Option<String>,
     attempt: Option<u64>,
     at: String,
     reply: Reply,
@@ -83,6 +92,18 @@ fn load(dir: &Path) -> Result<Vec<Opinion>> {
         }
         _ => Err(unavailable()),
     }
+}
+
+fn save_opinions(folder: &Path, rows: &[Opinion]) -> Result<()> {
+    // Don't publish a successful update that the next history read would reject.
+    if serde_json::to_vec_pretty(rows)
+        .map_err(|_| unavailable())?
+        .len()
+        >= 8 * 1024 * 1024
+    {
+        return Err(invalid("Сохраните архив локального журнала мнений."));
+    }
+    write_json_atomic(folder, "opinions.json", &rows).map_err(|_| unavailable())
 }
 
 fn bounded(value: &str, limit: usize) -> bool {
@@ -158,7 +179,14 @@ fn prepare_snapshot(
 ) -> Result<Value> {
     let route = req.route.as_deref().unwrap_or("subscription");
     let purpose = req.purpose.as_deref().unwrap_or("review");
+    if req.verification.is_some() {
+        return Err(invalid(
+            "Проверку можно записать только после получения ответа.",
+        ));
+    }
+    let selection = routing::choose(store, req, purpose)?;
     let model = match (route, req.model.as_deref()) {
+        ("paid", Some("auto")) => selection.as_ref().ok_or_else(unavailable)?.model,
         ("subscription", None) => "Qwen Code",
         ("free", None) if matches!(purpose, "review" | "triage") => FREE_REVIEW,
         ("free", None) => DEFAULT_FREE,
@@ -169,6 +197,7 @@ fn prepare_snapshot(
         _ => return Err(invalid("Неизвестный маршрут или модель.")),
     };
     let limit = match (req.reasoning_effort.as_deref(), req.max_tokens) {
+        _ if selection.is_some() => Some(req.max_tokens.unwrap_or(1536)),
         (None, None) if model != PAID_NANO => None,
         (effort, cap)
             if route == "paid"
@@ -271,11 +300,29 @@ fn prepare_snapshot(
         view["reasoning_effort"] = json!("low");
         view["max_tokens"] = json!(cap);
     }
+    if let Some(selected) = selection {
+        view["selection"] = selected.view;
+        view["selection"]["request_id"] = json!(packet);
+        view["packet"] = json!(routing::confirmation(
+            &packet,
+            req.priority.as_deref().unwrap_or("balanced")
+        ));
+    }
     Ok(view)
 }
 
 impl Store {
     pub(crate) fn assist(&self, project: &str, id: u64, req: Request) -> Result<Value> {
+        if req.action == "verify" {
+            return routing::verify(self, project, id, req);
+        }
+        if req.verification.is_some()
+            || (req.action == "save" && req.model.as_deref() == Some("auto"))
+        {
+            return Err(invalid(
+                "Для автовыбора нужна отправка через agent send и отдельная проверка.",
+            ));
+        }
         self.save_advice(project, id, req, None)
     }
 
@@ -284,10 +331,26 @@ impl Store {
         project: &str,
         id: u64,
         req: Request,
-        actual: Option<&str>,
+        receipt: Option<(&str, Option<routing::Measurement>)>,
     ) -> Result<Value> {
         if req.action == "prepare" && req.reply.is_none() && req.packet.is_none() {
             let mut packet = prepare(self, project, id, &req)?;
+            if packet.get("selection").is_some() {
+                let folder = self
+                    .local_dir(project)?
+                    .join("opinions")
+                    .join(id.to_string());
+                if local_entry(&folder)? != LocalEntry::Missing {
+                    let _guard = station::guard(&folder).map_err(|_| unavailable())?;
+                    if let Some(op) = load(&folder)?
+                        .iter()
+                        .rev()
+                        .find(|r| routing::pending(r, packet["stamp"].as_str().unwrap_or_default()))
+                    {
+                        packet["selection"]["pending_packet"] = json!(op.packet);
+                    }
+                }
+            }
             // Timing is local metadata, never part of the confirmed text or its hash.
             if let Some(wait) = cooldown::current(self, &packet)? {
                 packet["cooldown"] = wait;
@@ -300,12 +363,15 @@ impl Store {
             .join(id.to_string());
         if req.action == "history" {
             let snap = self.brief(project, id, None)?;
-            let records = if local_entry(&folder)? == LocalEntry::Missing {
+            let mut records = if local_entry(&folder)? == LocalEntry::Missing {
                 vec![]
             } else {
                 let _guard = station::guard(&folder).map_err(|_| unavailable())?;
                 load(&folder)?
             };
+            // A new manual answer must never hide the check required to unblock auto.
+            let stamp = snap["stamp"].as_str().ok_or_else(focus::changed)?;
+            records.sort_by_key(|r| routing::pending(r, stamp));
             let items = records
                 .into_iter()
                 .rev()
@@ -313,13 +379,16 @@ impl Store {
                 .map(|op| {
                     let mut v = json!(op);
                     v["current"] = json!(v["stamp"] == snap["stamp"]);
+                    if op.measurement.is_some() {
+                        v["usable"] = json!(v["current"] == true && routing::usable(&op));
+                    }
                     v
                 })
                 .collect::<Vec<_>>();
             return Ok(json!({"items":items}));
         }
         if req.action != "save" {
-            return Err(invalid("Поддерживаются prepare, save и history."));
+            return Err(invalid("Поддерживаются prepare, save, history и verify."));
         }
         let reply = req
             .reply
@@ -348,7 +417,12 @@ impl Store {
             .packet
             .as_deref()
             .ok_or_else(|| invalid("Укажите идентификатор пакета."))?;
-        if prompt["packet"] != packet {
+        let id_for_model = prompt["packet"].as_str().ok_or_else(focus::changed)?;
+        let priority = receipt
+            .as_ref()
+            .and_then(|(_, m)| m.as_ref()?.priority.as_deref());
+        let approved = priority.map(|mode| routing::confirmation(id_for_model, mode));
+        if approved.as_deref().unwrap_or(id_for_model) != packet {
             return Err(focus::changed());
         }
         let _guard = station::guard(&folder).map_err(|_| unavailable())?;
@@ -358,7 +432,7 @@ impl Store {
         // invalidates the response, even when updated_at has not advanced.
         self.brief(project, id, Some(stamp))?;
         if let Some(old) = rows.iter().find(|r| r.packet == packet) {
-            if old.reply != *reply {
+            if old.reply != *reply || (receipt.is_some() && old.actual.is_none()) {
                 return Err(StoreError::WorkspaceConflict(
                     "У пакета уже есть другой ответ.".into(),
                 ));
@@ -372,7 +446,10 @@ impl Store {
             route: prompt["route"].as_str().unwrap().into(),
             purpose: prompt["purpose"].as_str().unwrap().into(),
             model: prompt["model"].as_str().unwrap().into(),
-            actual: actual.map(str::to_owned),
+            actual: receipt.as_ref().map(|(model, _)| (*model).to_owned()),
+            measurement: receipt.and_then(|(_, m)| m),
+            verification: None,
+            verified_at: None,
             reasoning_effort: prompt["reasoning_effort"].as_str().map(str::to_owned),
             max_tokens: prompt["max_tokens"].as_u64().map(|n| n as u16),
             at: now(),
@@ -383,7 +460,7 @@ impl Store {
                 "Сохраните архив локального журнала мнений.".into(),
             ));
         }
-        write_json_atomic(&folder, "opinions.json", &rows).map_err(|_| unavailable())?;
+        save_opinions(&folder, &rows)?;
         Ok(json!({"replay":false,"advisory":true}))
     }
 }

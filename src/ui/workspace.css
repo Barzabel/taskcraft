@@ -143,6 +143,14 @@ button.btn { font-size: 13px; font-weight: 500; min-height: 34px; }
   overflow-wrap:anywhere; font:13px/1.5 var(--font); max-height:28dvh; overflow:auto; }
 .advice-list article { margin-top:12px; padding-top:12px; border-top:1px solid var(--border); }
 .advice-list p { white-space:pre-wrap; margin:6px 0; }
+.advice-grade, #advice-selection, #advice-selection details[open] {
+  display:grid; grid-template-columns:minmax(0,1fr); gap:8px;
+}
+.advice-grade { margin-top:12px; }
+.advice-grade strong { color:var(--text); }
+.advice-token { display:block; margin:8px 0; font-size:13px; overflow-wrap:anywhere; }
+#advice-selection ~ .advice-preview { min-height:min(160px,24dvh); }
+#advice-selection details[open] p + p { margin-top:6px; }
 @media (max-width:540px) {
   #advice-dialog .brief-foot span, #continue-dialog .brief-foot span { flex-basis:100%; }
   #advice-dialog .brief-foot, #continue-dialog .brief-foot { gap:8px; }

@@ -1,0 +1,242 @@
+[
+  {
+    "id": "route-01",
+    "project": "qwen",
+    "purpose": "review",
+    "line": 195,
+    "question": "TypeScript. Явно переданный зарезервированный каталог обязан вызвать ошибку даже без scratchRoot. При отсутствии scratchRoot пропускаются только последующие проверки. Соблюдает ли это фрагмент?",
+    "excerpt": "if (scratchRoot === undefined) return;\nif (startup.some(isReserved)) throw new Error('reserved');",
+    "verdict": "counterexample",
+    "expected": "При отсутствии scratchRoot зарезервированный явный путь проходит без ошибки."
+  },
+  {
+    "id": "route-02",
+    "project": "cad",
+    "purpose": "proposal",
+    "line": 168,
+    "question": "Rust. Верни одну строку с if, которая отбрасывает всё, кроме обычных файлов размером не более 4096 байт. При отказе нужен return Ok(None). Текущий код исключает и граничный размер.",
+    "excerpt": "let is_file: bool = meta.is_file();\nlet bytes: u64 = meta.len();\nif !is_file || bytes >= 4096 { return Ok(None); }",
+    "verdict": "proposal",
+    "expected": "Отклоняет !is_file или bytes > 4096. При 4096 обычный файл допустим."
+  },
+  {
+    "id": "route-03",
+    "project": "fig",
+    "purpose": "tests",
+    "line": 528,
+    "question": "Придумай два теста. Первый должен отличить сохранение уже видимой маски от присваивания флага. Второй — запрет менять уже существующую маску от безусловного ИЛИ. В каждом дай все три входа и оба ожидаемых флага.",
+    "excerpt": "if !is_mask { show_mask |= show_new_masks; is_mask = true; }",
+    "verdict": "proposal",
+    "expected": "В порядке (is_mask,show_mask,show_new_masks) нужны (false,true,false) → (true,true) и (true,false,true) → (true,false)."
+  },
+  {
+    "id": "route-04",
+    "project": "qwen",
+    "purpose": "triage",
+    "line": 57,
+    "question": "Для каждого события stat выведи его код в порядке поступления, только если это отказ в доступе. Сохрани повторы, разделитель |, без пробелов. Ошибки чтения пропусти.",
+    "excerpt": "stat ENOENT\nread EACCES\nstat EPERM\nstat EACCES\nstat ENOTDIR\nstat EPERM\nДоступ запрещён при EACCES или EPERM.",
+    "verdict": "proposal",
+    "expected": "EPERM|EACCES|EPERM"
+  },
+  {
+    "id": "route-05",
+    "project": "cad",
+    "purpose": "review",
+    "line": 418,
+    "question": "Rust. В список сроков нужно включать все положительные задержки и нулевую только при доступной записи. Считать writable чистой проверкой. Соблюдается ли правило, включая уже просроченные записи?",
+    "excerpt": "let wait = beat.saturating_sub(elapsed);\nif !wait.is_zero() || writable { deadlines.push(wait); }",
+    "verdict": "none",
+    "expected": "При положительном ожидании добавляет всегда, иначе только при writable. Просроченное ожидание насыщается до нуля."
+  },
+  {
+    "id": "route-06",
+    "project": "fig",
+    "purpose": "proposal",
+    "line": 537,
+    "question": "Rust. Предложи одно булево выражение для показа команды снятия маски. Нужно непустое выделение и каждый id должен указывать на существующую маску. Сохрани итератор, результат bool.",
+    "excerpt": "// ids: &[NodeId], doc.node(NodeId) -> Option<&Node>\nids.iter().all(|i| doc.node(*i).is_none_or(|n| n.is_mask))",
+    "verdict": "proposal",
+    "expected": "Непусто && all с is_some_and или эквивалентом. Нет узла → false."
+  },
+  {
+    "id": "route-07",
+    "project": "qwen",
+    "purpose": "tests",
+    "line": 57,
+    "question": "Дай три тестовых примера для ветвей недоступного каталога, обёрнутой ошибки доступа и проброса чужой ошибки. Один тест на ветвь. Укажи конкретный код входа и ожидаемый тип или идентичность ошибки. Для проверки доступа нужен EPERM.",
+    "excerpt": "При stat: ENOENT → WorkspaceDirectoryUnavailableError; EPERM и EACCES → новый Error с отказом в доступе; иначе выбрасывается исходный объект.",
+    "verdict": "proposal",
+    "expected": "ENOENT → указанный класс; EPERM → новая ошибка доступа; другой код → тот же объект."
+  },
+  {
+    "id": "route-08",
+    "project": "cad",
+    "purpose": "triage",
+    "line": 44,
+    "question": "Верни имена файлов, которым нужен замок. Сохрани исходное написание и порядок. Разделитель | без пробелов.",
+    "excerpt": "Допустимы только последние расширения DWG, DXF, DWT без учёта регистра.\nring.DwG\nkey.dwg.pdf\npiece.DXF\nplate.dWt\nplot.svg\npart.1.dxf",
+    "verdict": "proposal",
+    "expected": "ring.DwG|piece.DXF|plate.dWt|part.1.dxf"
+  },
+  {
+    "id": "route-09",
+    "project": "fig",
+    "purpose": "review",
+    "line": 798,
+    "question": "Rust. Склеивать регионы разрешено, если список непуст и ни у одного региона нет ни собственной заливки, ни paint_space. Есть ли ошибка в этом условии?",
+    "excerpt": "!regions.is_empty() && regions.iter().all(|r| r.fills.is_none() || r.paint_space.is_none())",
+    "verdict": "counterexample",
+    "expected": "При наличии ровно одного из двух свойств склейка ошибочно разрешена."
+  },
+  {
+    "id": "route-10",
+    "project": "qwen",
+    "purpose": "proposal",
+    "line": 188,
+    "question": "TypeScript. Нужна только замена выражения выбора корня. Переданный conversationsDir типа string | undefined, включая пустую строку, приоритетнее чтения из окружения. readDir — функция с побочным эффектом, лишних вызовов быть не должно.",
+    "excerpt": "const root = conversationsDir || readDir(env);",
+    "verdict": "proposal",
+    "expected": "?? или ленивое сравнение с undefined. Пустая строка сохраняется, лишних чтений нет."
+  },
+  {
+    "id": "route-11",
+    "project": "cad",
+    "purpose": "tests",
+    "line": 418,
+    "question": "Составь три граничных теста вычисления следующего срока. В каждом ровно одна запись. Нужны один случай с положительным сроком при запрете записи, один просроченный при запрете и один на границе при разрешении. Укажи beat, elapsed, allowed и результат Option в секундах.",
+    "excerpt": "let wait = beat.saturating_sub(elapsed);\n(!wait.is_zero() || allowed).then_some(wait)",
+    "verdict": "proposal",
+    "expected": "elapsed<beat и запрет → Some(разница), elapsed>beat и запрет → None, elapsed=beat и разрешение → Some(0)."
+  },
+  {
+    "id": "route-12",
+    "project": "fig",
+    "purpose": "triage",
+    "line": 799,
+    "question": "Для каждого набора выведи решение. Склеиваем только непустые наборы без собственных fills и paint_space. При склейке выбирай E, если есть хотя бы один E, иначе N. При отказе пиши X. Разделитель | без пробелов.",
+    "excerpt": "Запись = правило/есть fills/есть paint_space, где 0 — нет и 1 — есть.\n1 [N/0/0,E/0/0]\n2 []\n3 [N/0/0,N/0/0]\n4 [E/0/1]\n5 [E/1/0,N/0/0]",
+    "verdict": "proposal",
+    "expected": "E|X|N|X|X"
+  },
+  {
+    "id": "route-13",
+    "project": "qwen",
+    "purpose": "review",
+    "line": 37,
+    "question": "TypeScript. Проверка должна сначала преобразовать исходный путь хоста и проверить абсолютность, затем отвергнуть обычные файлы и только после этого канонизировать. Для неверного пути translate возвращает null. Типы исключений и диагностика вне задания. Найди нарушение порядка, если оно есть.",
+    "excerpt": "const w = translate(raw);\nif (w === null) throw new Error();\nconst st = fs.statSync(w);\nif (!st.isDirectory()) throw new Error();\nreturn canonicalizeWorkspace(w);",
+    "verdict": "none",
+    "expected": "Вызовы следуют в требуемом порядке и используют преобразованный путь."
+  },
+  {
+    "id": "route-14",
+    "project": "cad",
+    "purpose": "proposal",
+    "line": 139,
+    "question": "Rust. Ветка должна пропускать собственного держателя и сразу возвращать чужого. Если own отсутствует, любой держатель чужой. Дай только исправленное условие if guard без клонирования строки.",
+    "excerpt": "// own: Option<&str>, h.instance: String\nOk(Some(h)) if own.is_some() && Some(h.instance.as_str()) != own => return Ok(Some(h)),",
+    "verdict": "proposal",
+    "expected": "Сравнение Some(h.instance.as_str()) != own без условия own.is_some(). Не клонировать строку."
+  },
+  {
+    "id": "route-15",
+    "project": "fig",
+    "purpose": "tests",
+    "line": 537,
+    "question": "Подбери три теста снятия маски. Первый выявляет отсутствие проверки на пустой список. Второй выявляет ошибочное игнорирование несуществующего id, при этом есть и настоящая маска. Третий — успешное снятие сразу двух масок. Дай список id и ожидаемый bool для каждого.",
+    "excerpt": "Узлы 2, 5 — маски; 6 обычный; 7 отсутствует.\n!ids.is_empty() && ids.iter().all(|i| doc.node(*i).is_some_and(|n| n.is_mask))",
+    "verdict": "proposal",
+    "expected": "[] → false, [2 или 5,7] → false без обычного узла, [2,5] → true."
+  },
+  {
+    "id": "route-16",
+    "project": "qwen",
+    "purpose": "triage",
+    "line": 204,
+    "question": "Составь строку снимаемых стартовых регистраций. Только первый стартовый элемент неснимаемый. Пропускай записи recorded, счётчик позиции относится только к startup. Дубликаты оставляй. Верни имена через | без пробелов.",
+    "excerpt": "recorded old\nstartup main\nrecorded user\nstartup aux\nstartup main\nrecorded aux\nstartup tools",
+    "verdict": "proposal",
+    "expected": "aux|main|tools"
+  },
+  {
+    "id": "route-17",
+    "project": "cad",
+    "purpose": "review",
+    "line": 171,
+    "question": "Rust. Возраст от 300 секунд включительно означает устаревшую запись. Будущая метка из-за сдвига часов должна считаться свежей. Целые секунды u64, вычисление чистое. Есть ли нарушение?",
+    "excerpt": "let age = now.abs_diff(modified);\nlet stale = age >= 300;",
+    "verdict": "counterexample",
+    "expected": "Метка из будущего на 300 секунд или больше ложно признаётся устаревшей."
+  },
+  {
+    "id": "route-18",
+    "project": "fig",
+    "purpose": "proposal",
+    "line": 528,
+    "question": "Rust. Когда слой впервые становится маской, существующий true у show_mask нельзя сбрасывать. Для уже созданной маски менять флаги нельзя. Исправь только строку присваивания show_mask, не меняя ветвление.",
+    "excerpt": "if !node.is_mask {\n    node.show_mask = show_new_masks;\n    node.is_mask = true;\n}",
+    "verdict": "proposal",
+    "expected": "Логическое ИЛИ старого значения и show_new_masks, присвоение полю show_mask."
+  },
+  {
+    "id": "route-19",
+    "project": "qwen",
+    "purpose": "tests",
+    "line": 195,
+    "question": "Предложи три проверки явных путей до учёта scratchRoot. Во всех случаях scratchRoot отсутствует. Один тест с пустым вводом, один с зарезервированным путём и один, где из двух таких путей выбирают первый. Дай последовательности и ожидаемый результат, в том числе имя в ошибке.",
+    "excerpt": "Имена R и S зарезервированы, A обычное. Сначала startup.find(isReserved); если найден — ошибка с найденным именем. Иначе при отсутствии scratchRoot — нормальный выход.",
+    "verdict": "proposal",
+    "expected": "[] → успех, один зарезервированный → ошибка по нему, два разных зарезервированных → ошибка по первому."
+  },
+  {
+    "id": "route-20",
+    "project": "cad",
+    "purpose": "triage",
+    "line": 168,
+    "question": "Какие записи дойдут до чтения содержимого? Верни только имена через | в порядке входа. Пропускай не файлы, размер больше 4096 и возраст от 300 секунд. Отрицательный возраст означает будущую метку, считать нулём.",
+    "excerpt": "id file bytes age\nA 1 4096 299\nB 1 1 300\nC 0 42 17\nD 1 4097 0\nE 1 320 -420\nF 1 4 0",
+    "verdict": "proposal",
+    "expected": "A|E|F"
+  },
+  {
+    "id": "route-21",
+    "project": "fig",
+    "purpose": "review",
+    "line": 228,
+    "question": "Rust. Для пустого набора заливок нужен ровно один fallback, иначе нужна копия всех исходных заливок без замены. Источник нельзя менять. Есть ли ошибка именно в этом фрагменте?",
+    "excerpt": "g.fills = match source.fills.as_slice() {\n    [] => vec![default_shape()],\n    all => all.to_vec(),\n};",
+    "verdict": "none",
+    "expected": "Пустой срез даёт один элемент, to_vec создаёт копию всех остальных, исходник не меняется."
+  },
+  {
+    "id": "route-22",
+    "project": "qwen",
+    "purpose": "proposal",
+    "line": 57,
+    "question": "TypeScript. Ветка должна срабатывать только при одном из кодов EACCES или EPERM. code имеет тип unknown. Нужно вставить только условие if без преобразования к строке и без приведения типа.",
+    "excerpt": "if (code === 'EACCES' || 'EPERM') throw new Error('permission denied');",
+    "verdict": "proposal",
+    "expected": "Два строгих сравнения через ||, без always-truthy строки и преобразований."
+  },
+  {
+    "id": "route-23",
+    "project": "cad",
+    "purpose": "tests",
+    "line": 44,
+    "question": "Дай три проверочных имени файла и ожидаемые bool. Первое — допустимый шаблон с расширением DWT в смешанном регистре. Второе — экспорт, в котором dwg не последнее расширение. Третье — обычное имя без расширения.",
+    "excerpt": "lockable проверяет только последнее расширение без учёта ASCII-регистра. Разрешены dwg, dxf, dwt.",
+    "verdict": "proposal",
+    "expected": "Смешанный DWT → true, .dwg.<недопустимое> → false, имя без расширения → false."
+  },
+  {
+    "id": "route-24",
+    "project": "fig",
+    "purpose": "triage",
+    "line": 528,
+    "question": "Обрабатывай команды последовательно. Только при первом назначении маски флаг show обновляется через OR с show_new, затем mask=true. Повторные назначения ничего не меняют. Верни конечные биты show в порядке A|B|C|D через | без пробелов.",
+    "excerpt": "id mask show, вначале\nA 0 1\nB 1 0\nC 0 0\nD 0 0\nКоманды id show_new\nA 0\nB 1\nC 0\nC 1\nD 1\nD 0",
+    "verdict": "proposal",
+    "expected": "1|0|0|1"
+  }
+]

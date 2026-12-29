@@ -49,6 +49,65 @@ async page=>{
     await p.locator('#advice-reply').fill(JSON.stringify({verdict:'counterexample',evidence:'n=0',check:'test(0)'}));
     await p.locator('#advice-go').click();
     await p.locator('.advice-list').filter({hasText:'n=0'}).waitFor();
+    // Real paid preview, no model or browser-side dispatch.
+    await p.locator('#advice-route').selectOption('paid');
+    const paid=p.locator('#advice-paid');
+    assert(await paid.inputValue()==='default','legacy paid default');
+    await paid.selectOption('balanced');
+    await p.locator('#advice-go').click();
+    const auto=p.locator('#advice-selection');
+    await auto.waitFor({timeout:4500});
+    assert((await auto.innerText()).includes('Mistral'),'review default');
+    assert(!await p.locator('#advice-reply').count(),'copied answers must not train routing');
+    assert(await p.locator('#advice-dialog').evaluate(e=>e.scrollWidth<=e.clientWidth+1),'preview overflow');
+    await p.getByRole('button',{name:'Скопировать JSON'}).click();
+    await p.locator('#advice-note').filter({hasText:'JSON скопирован'}).waitFor();
+    const request=JSON.parse(await p.evaluate(()=>navigator.clipboard.readText()));
+    assert(request.route==='paid'&&request.model==='auto'&&request.priority==='balanced'&&!request.public,'CLI request');
+    await p.getByRole('button',{name:'Изменить вопрос'}).click();
+    await p.locator('#advice-purpose').selectOption('proposal');
+    await p.locator('#advice-go').click();
+    await auto.filter({hasText:'DeepSeek'}).waitFor();
+    assert((await auto.locator('strong').first().innerText()).includes('DeepSeek'),'proposal default');
+    await p.getByRole('button',{name:'Изменить вопрос'}).click();
+    await p.locator('#advice-purpose').selectOption('review');
+    await paid.selectOption('cost');
+    await p.locator('#advice-go').click();
+    await auto.waitFor();
+    assert((await auto.locator('strong').first().innerText()).includes('DeepSeek'),'cost choice');
+    await p.getByRole('button',{name:'Изменить вопрос'}).click();
+    // Only the history fixture is simulated so the test cannot spend money.
+    const demo={current:true,packet:'a'.repeat(64),at:new Date().toISOString(),purpose:'review',
+      route:'paid',model:'mistralai/mistral-5-nano',actual:'mistralai/mistral-5-nano',
+      measurement:{priority:'balanced',cost_microusd:84,elapsed_ms:1000},
+      reply:{verdict:'counterexample',evidence:'Boundary case',check:'Run example'}};
+    let grades=0;
+    await p.route('**/api/assist',async route=>{
+      const q=route.request().postDataJSON();
+      if(q.action==='history')return route.fulfill({json:{items:[demo]}});
+      if(q.action==='verify'){
+        assert(q.packet===demo.packet&&q.verification.method==='test'&&q.verification.passed===true
+          &&q.verification.evidence==='Checked boundary using fixture','feedback body');
+        demo.verification=q.verification;
+        demo.usable=true;
+        grades++;
+        return route.fulfill({json:{usable:true,replay:false,status:'passed'}});
+      }
+      return route.continue();
+    });
+    const details=p.locator('#advice-body details').first();
+    if(await details.evaluate(e=>e.open))await details.locator('summary').click();
+    await details.locator('summary').click();
+    const evidence=p.locator('.advice-list textarea');
+    await evidence.waitFor();
+    await p.getByRole('button',{name:'Подтвердить ответ'}).click();
+    assert(grades===0,'empty input graded');
+    await evidence.fill('Checked boundary using fixture');
+    await p.getByRole('button',{name:'Подтвердить ответ'}).click();
+    await p.locator('.advice-list').filter({hasText:'Ответ подтверждён'}).waitFor();
+    assert(grades===1&&!await evidence.count(),'non-idempotent verification');
+    await p.unroute('**/api/assist');
+    await details.locator('summary').click();
     await p.locator('#advice-route').selectOption('free');
     const routeLabel=await p.locator('#advice-route').evaluate(e=>{
       const s=getComputedStyle(e), canvas=document.createElement('canvas'), ctx=canvas.getContext('2d');

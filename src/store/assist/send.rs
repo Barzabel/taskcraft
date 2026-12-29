@@ -138,6 +138,20 @@ impl Store {
         &self,
         project: &str,
         id: u64,
+        req: Request,
+        confirm: &str,
+        client: &str,
+        submit: impl FnOnce(Value) -> Result<Value>,
+    ) -> Result<Value> {
+        let mut out = self.send_once(project, id, req, confirm, client, submit)?;
+        routing::note_unusable(self, project, id, &mut out);
+        Ok(out)
+    }
+
+    fn send_once(
+        &self,
+        project: &str,
+        id: u64,
         mut req: Request,
         confirm: &str,
         client: &str,
@@ -166,6 +180,7 @@ impl Store {
         if let Some(blocked) = checked(self, &p, confirm, client)? {
             return Ok(blocked);
         }
+        let request_id = p["selection"]["request_id"].as_str().unwrap_or(confirm);
         let folder = self
             .local_dir(project)?
             .join("opinions")
@@ -173,7 +188,20 @@ impl Store {
         {
             let _guard = station::guard(&folder).map_err(|_| unavailable())?;
             let rows = load(&folder)?;
-            if rows.len() >= 512 || rows.iter().any(|op| op.packet == confirm) {
+            if p.get("selection").is_some()
+                && rows
+                    .iter()
+                    .any(|op| routing::pending(op, p["stamp"].as_str().unwrap_or_default()))
+            {
+                return Err(invalid(
+                    "Сначала проверьте предыдущий ответ автовыбора на текущей версии задачи.",
+                ));
+            }
+            if rows.len() >= 512
+                || rows
+                    .iter()
+                    .any(|op| op.packet == confirm || op.packet == request_id)
+            {
                 return Err(invalid(
                     "Пакет уже получил ответ или журнал заполнен. Проверьте историю.",
                 ));
@@ -182,7 +210,7 @@ impl Store {
         let paid = p["route"] == "paid";
         let charge = if paid {
             let h = self
-                .reserve_account(project, id, None, confirm, ENDPOINT, Some(MAX_PAID))?
+                .reserve_account(project, id, None, request_id, ENDPOINT, Some(MAX_PAID))?
                 .ok_or_else(unavailable)?;
             if let Err(e) = self.reserve_advice(project, id, &h.id, MAX_PAID) {
                 self.cancel_account(&h)?;
@@ -203,6 +231,7 @@ impl Store {
             data["max_tokens"] = p["max_tokens"].clone();
         }
         let receipt = submit(data)?;
+        let elapsed_ms = started.elapsed().as_millis() as u64;
         let cost = receipt["cost_microusd"].as_u64();
         if let Some(h) = &charge {
             if receipt["unsent"] == true && cost == Some(0) && receipt["ok"] != true {
@@ -217,7 +246,7 @@ impl Store {
             "purpose":p["purpose"],"client":client,"route":p["route"],"requested":p["model"],
             "actual":receipt["actual"],"cost_microusd":cost,"input_tokens":receipt["input_tokens"],
             "output_tokens":receipt["output_tokens"],"qwen_exit":receipt["qwen_exit"],"qwen_echo":receipt["qwen_echo"],
-            "elapsed_ms":started.elapsed().as_millis(),"advisory":true});
+            "elapsed_ms":elapsed_ms,"advisory":true});
         if p.get("reasoning_effort").is_some() {
             out["reasoning_effort"] = p["reasoning_effort"].clone();
             out["max_tokens"] = p["max_tokens"].clone();
@@ -263,11 +292,32 @@ impl Store {
         req.action = "save".into();
         req.packet = Some(confirm.into());
         req.reply = Some(reply.clone());
-        match self.save_advice(project, id, req, Some(model)) {
+        let automatic = p.get("selection").is_some();
+        let measurement = (paid && p["reasoning_effort"] == "low").then(|| routing::Measurement {
+            priority: p["selection"]["priority"].as_str().map(str::to_owned),
+            cost_microusd: cost.expect("validated receipt"),
+            elapsed_ms,
+        });
+        if automatic {
+            // The chosen worker can change while a request is in flight. Validate the
+            // reply against the confirmed model and snapshot, never a new winner.
+            req.model = Some(requested.to_owned());
+            req.priority = None;
+            req.reasoning_effort = Some("low".into());
+            req.max_tokens = p["max_tokens"].as_u64().map(|cap| cap as u16);
+            out["selection"] = p["selection"].clone();
+        }
+        match self.save_advice(project, id, req, Some((model, measurement))) {
             Ok(_) => {
                 out["reply"] = json!(reply);
-                out["ok"] = json!(true);
+                out["ok"] = json!(!automatic);
                 out["saved"] = json!(true);
+                if paid && p["reasoning_effort"] == "low" {
+                    out["usable"] = json!(false);
+                }
+                if automatic {
+                    out["status"] = json!("verification_required");
+                }
             }
             Err(StoreError::InvalidQuery(_)) => out["status"] = json!("invalid_reply"),
             Err(StoreError::WorkspaceConflict(_)) => out["status"] = json!("stale"),
@@ -281,6 +331,8 @@ impl Store {
 mod tests {
     use super::*;
     use tempfile::{TempDir, tempdir};
+
+    mod auto_tests;
     fn setup() -> (TempDir, Store) {
         let root = tempdir().unwrap();
         let db = Store::new(root.path());

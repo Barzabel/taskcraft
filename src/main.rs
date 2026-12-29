@@ -196,7 +196,7 @@ enum AgentCmd {
         #[arg(long, requires = "settle")]
         cost_microusd: Option<u64>,
     },
-    /// Prepare, save or list independent advice. Read one JSON request from stdin.
+    /// Prepare, save, verify or list independent advice. Read one JSON request from stdin.
     Assist { project: String, id: u64 },
     /// Preview a public batch from stdin. Confirm to use a paid manager and only free Qwen Code workers.
     Oss {
@@ -208,7 +208,7 @@ enum AgentCmd {
         #[arg(long)]
         confirm: Option<String>,
     },
-    /// Send only the exact packet previewed with agent assist. Reads the same JSON on stdin.
+    /// Send the packet from agent assist. Automatic choices require a separate verify action.
     Send {
         project: String,
         id: u64,
