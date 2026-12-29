@@ -8,6 +8,8 @@ Local-first task tracker for AI agent teams and humans. One Rust binary, three f
 
 The tracker and search run locally on plain files. Optional PR checks, chat adapters and model providers use their configured services.
 
+**[Запуск менеджера одной командой](docs/manager-quickstart.md)** · `tc-manager qwen` открывает Codex с очередью PR. Для текущей папки без GitHub используйте `tc-manager --local .`. Добавьте `--check` для просмотра задания без запуска моделей.
+
 **[Как найти аналитику, собрать контекст и передать задачу агенту](docs/agent-context.md)** · CLI, доска и MCP с примерами на русском языке.
 
 **[Один проект, личная доска, задачи из Jira и передача работы команде](docs/workspace.md)** · Пошаговые сценарии и ограничения.

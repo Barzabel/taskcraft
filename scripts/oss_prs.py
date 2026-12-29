@@ -156,16 +156,21 @@ def review_plan(report):
     return {"action": action, "items": items}
 
 
+def scan(repo, limit):
+    data = fetch(repo)
+    report = inventory(data, limit)
+    link_threads(data, report)
+    report["review_plan"] = review_plan(report)
+    return report
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("repo", help="owner/repository")
     parser.add_argument("--limit", type=int, default=20, help="strict threshold for starting a feature")
     args = parser.parse_args()
     try:
-        data = fetch(args.repo)
-        report = inventory(data, args.limit)
-        link_threads(data, report)
-        report["review_plan"] = review_plan(report)
+        report = scan(args.repo, args.limit)
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
         sys.exit("Cannot read the public queue. Check owner/repository, gh auth status and API limits.")
     print(json.dumps(report, indent=2))

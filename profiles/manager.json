@@ -1,0 +1,17 @@
+{
+  "manager": "codex",
+  "interactive": {
+    "client": "qwen",
+    "model": "qwen4-max",
+    "effort": "high",
+    "mode": "interactive"
+  },
+  "assist": {
+    "action": "prepare",
+    "route": "paid",
+    "model": "deepseek/deepseek-v4.1-flash-1214",
+    "reasoning_effort": "low",
+    "max_tokens": 3072
+  },
+  "pr_limit": 20
+}
