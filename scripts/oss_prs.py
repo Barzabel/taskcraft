@@ -14,7 +14,7 @@ query($owner:String!, $name:String!, $active:String!, $merged:String!) {
     nodes {
       ... on PullRequest {
         number headRefOid updatedAt mergeable reviewDecision
-        reviewThreads(first:100) { totalCount nodes { isResolved isOutdated } }
+        reviewThreads(first:100) { totalCount nodes { id isResolved isOutdated } }
         reviews(last:1) { nodes { url state commit { oid } } }
         comments(last:1) { nodes { url } }
       }
@@ -33,13 +33,50 @@ def fetch(repo):
     prefix = f"repo:{repo} is:public is:pr author:@me "
     variables = dict(owner=owner, name=name, active=prefix + "is:open sort:updated-desc",
                      merged=prefix + "is:merged sort:updated-desc")
+    return graphql(QUERY, variables)
+
+
+def graphql(query, variables):
     response = subprocess.run(["gh", "api", "graphql", "--input", "-"],
-                              input=json.dumps(dict(query=QUERY, variables=variables)),
+                              input=json.dumps(dict(query=query, variables=variables)),
                               encoding="utf-8", capture_output=True, timeout=60, check=True)
     doc = json.loads(response.stdout)
     if doc.get("errors"):
         raise ValueError("incomplete GitHub response")
     return doc["data"]
+
+
+def thread_urls(ids):
+    query = '''query($ids: [ID!]!) {
+      nodes(ids: $ids) {
+        ... on PullRequestReviewThread {
+          id
+          isResolved
+          comments(first: 1) {
+            nodes { url }
+          }
+        }
+      }
+    }'''
+    unique = list(dict.fromkeys(ids))
+    result = {}
+    for i in range(0, len(unique), 100):
+        batch = unique[i:i + 100]
+        batch_set = set(batch)
+        data = graphql(query, {"ids": batch})
+        for node in data.get("nodes") or []:
+            if not node or node.get("isResolved") is not False:
+                continue
+            node_id = node.get("id")
+            if node_id not in batch_set:
+                continue
+            comments = (node.get("comments") or {}).get("nodes") or []
+            if not comments or not comments[0]:
+                continue
+            url = comments[0].get("url")
+            if isinstance(url, str) and url:
+                result[node_id] = url
+    return result
 
 
 def inventory(data, limit):
@@ -74,13 +111,30 @@ def inventory(data, limit):
     return report
 
 
+def link_threads(data, report):
+    groups = [[t["id"] for t in p["reviewThreads"]["nodes"] if not t["isResolved"]] for p in data["active"]["nodes"]]
+    ids = list(dict.fromkeys(i for g in groups for i in g))
+    urls = thread_urls(ids) if ids else {}
+    for row, group in zip(report["prs"], groups):
+        links = []
+        for tid in group:
+            url = urls.get(tid)
+            if url:
+                links.append(url)
+            else:
+                report["complete"] = False
+        row["open_thread_urls"] = links
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("repo", help="owner/repository")
     parser.add_argument("--limit", type=int, default=20, help="strict threshold for starting a feature")
     args = parser.parse_args()
     try:
-        report = inventory(fetch(args.repo), args.limit)
+        data = fetch(args.repo)
+        report = inventory(data, args.limit)
+        link_threads(data, report)
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
         sys.exit("Cannot read the public queue. Check owner/repository, gh auth status and API limits.")
     print(json.dumps(report, indent=2))

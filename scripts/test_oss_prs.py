@@ -1,4 +1,8 @@
 """Offline checks for the GitHub inventory. No git changes or API requests."""
+import io
+import json
+import subprocess
+import sys
 import unittest
 from unittest.mock import patch
 
@@ -62,6 +66,102 @@ class Inventory(unittest.TestCase):
             with self.assertRaises(ValueError):
                 oss_prs.fetch("repo/one is:private")
             call.assert_not_called()
+
+
+class ReviewLinks(unittest.TestCase):
+    @staticmethod
+    def thread(key, resolved=False, outdated=False):
+        return dict(id=key, isResolved=resolved, isOutdated=outdated)
+
+    @staticmethod
+    def details(key, url):
+        return dict(id=key, isResolved=False,
+                    comments=dict(nodes=[dict(url=url, body="private reviewer text")]))
+
+    def queue(self, *groups):
+        result = source(len(groups))
+        for pr, group in zip(result["active"]["nodes"], groups):
+            pr["reviewThreads"] = dict(nodes=group, totalCount=len(group))
+        return result
+
+    def run_queue(self, data, replies, error=None):
+        def answer(body):
+            return subprocess.CompletedProcess([], 0, stdout=json.dumps(body))
+        answers = [answer({"data": data})] + [answer(doc) for doc in replies]
+        with patch.object(oss_prs.subprocess, "run", side_effect=answers) as call, \
+                patch.object(sys, "argv", ["oss_prs.py", "owner/project"]), \
+                patch("sys.stdout", new_callable=io.StringIO) as stdout:
+            if error:
+                with self.assertRaisesRegex(SystemExit, error):
+                    oss_prs.main()
+            else:
+                oss_prs.main()
+        requests = [json.loads(c.kwargs["input"]) for c in call.call_args_list]
+        self.assertTrue(all(c.args[0] == ["gh", "api", "graphql", "--input", "-"]
+                            for c in call.call_args_list))
+        return (json.loads(stdout.getvalue()) if stdout.getvalue() else None), requests
+
+    def test_links_follow_their_threads_across_prs(self):
+        data = self.queue([self.thread("a"), self.thread("skip", True), self.thread("old", outdated=True)],
+                          [self.thread("b")])
+        data["active"]["nodes"][0]["comments"]["nodes"] = [{"url": "unrelated"}]
+        links = {k: "https://github.com/owner/project/pull/" + n + "#discussion_r" + i
+                 for k, n, i in [("a", "1", "123"), ("old", "1", "124"), ("b", "2", "333")]}
+        reply = [self.details(k, links[k]) for k in ("b", "old", "a")]
+        report, requests = self.run_queue(data, [{"data": {"nodes": reply}}])
+        self.assertEqual(len(requests), 2)
+        self.assertEqual(set(requests[1]["variables"]["ids"]), set(links))
+        self.assertNotIn("body", str(requests))
+        self.assertNotIn("private reviewer text", str(report))
+        self.assertEqual(report["open_threads"], 3)
+        first, second = report["prs"]
+        self.assertEqual(first["open_thread_urls"], [links["a"], links["old"]])
+        self.assertEqual(first["outdated_open"], 1)
+        self.assertEqual(first["latest_comment"], "unrelated")
+        self.assertEqual(second["open_thread_urls"], [links["b"]])
+
+    def test_no_followup_without_unresolved_threads(self):
+        report, requests = self.run_queue(self.queue([self.thread("done", True)]), [])
+        self.assertEqual(report["prs"][0]["open_thread_urls"], [])
+        self.assertEqual(len(requests), 1)
+        self.assertNotIn("comments(first:1)", "".join(requests[0]["query"].split()))
+
+    def test_missing_or_changed_threads_keep_counts_but_mark_incomplete(self):
+        for nodes in ([], [None], [self.details("not-it", "unrelated")],
+                      [dict(id="a", comments=dict(nodes=[dict(url="unchecked")]))],
+                      [dict(id="a", isResolved=False, comments=dict(nodes=[]))],
+                      [dict(self.details("a", "link"), isResolved=True)]):
+            with self.subTest(nodes=nodes):
+                data = self.queue([self.thread("a")])
+                report, _ = self.run_queue(data, [{"data": {"nodes": nodes}}], "Incomplete")
+                self.assertFalse(report["complete"])
+                self.assertEqual(report["open_threads"], 1)
+                self.assertEqual(report["prs"][0]["open_thread_urls"], [])
+
+    def test_batched_query_does_not_repeat_the_initial_scan(self):
+        keys = [f"thread-{i}" for i in range(101)]
+        data = self.queue([self.thread(k) for k in keys[:100]], [self.thread(keys[-1])])
+        responses = [{"data": {"nodes": [self.details(k, "url-" + k) for k in group]}}
+                     for group in (keys[:100], keys[100:])]
+        report, requests = self.run_queue(data, responses)
+        self.assertEqual([len(r["variables"]["ids"]) for r in requests[1:]], [100, 1])
+        self.assertEqual(report["prs"][1]["open_thread_urls"], ["url-thread-100"])
+
+    def test_out_of_batch_result_cannot_replace_the_final_state(self):
+        keys = [f"thread-{i}" for i in range(101)]
+        data = self.queue([self.thread(k) for k in keys[:100]], [self.thread(keys[-1])])
+        first = [self.details(k, "url-" + k) for k in keys]
+        closed = dict(first[-1], isResolved=True)
+        replies = [{"data": {"nodes": first}}, {"data": {"nodes": [closed]}}]
+        report, _ = self.run_queue(data, replies, "Incomplete")
+        self.assertFalse(report["complete"])
+        self.assertEqual(len(report["prs"][0]["open_thread_urls"]), 100)
+        self.assertEqual(report["prs"][1]["open_thread_urls"], [])
+
+    def test_lookup_error_does_not_publish_a_complete_report(self):
+        data = self.queue([self.thread("a")])
+        report, _ = self.run_queue(data, [{"errors": [{"message": "failure"}]}], "Cannot read")
+        self.assertIsNone(report)
 
 
 if __name__ == "__main__":

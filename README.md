@@ -12,7 +12,7 @@ The tracker and search run locally on plain files. Optional PR checks, chat adap
 
 **[Один проект, личная доска, задачи из Jira и передача работы команде](docs/workspace.md)** · Пошаговые сценарии и ограничения.
 
-**[Автовыбор платного исполнителя](docs/auto-routing.md)** · TaskCraft учитывает тип задания, проверенные ответы, цену и время. [Результаты на трёх проектах](docs/routing-results.md).
+**[Автовыбор платного исполнителя](docs/auto-routing.md)** · TaskCraft учитывает тип задания, проверенные ответы, цену и время. [Результаты на трёх проектах](docs/routing-results.md). [Цена повторных попыток и время приёмки](docs/delegation-results.md).
 
 **[Как выбрать платную модель](docs/paid-results.md)** · Код и ревью на трёх проектах, стоимость проверенного результата и [отправка через CLI](docs/assignments.md#платная-проверка-условия).
 
